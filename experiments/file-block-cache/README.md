@@ -13,3 +13,5 @@ cargo test --locked --offline -p cache-model --test file_block_cache
 ```
 
 The ignored restart helper is started by its parent test. This target needs no WinSpd package, VM, raw device or new dependency.
+
+For an opt-in Windows test that inspects the read buffer in a separate user-mode process, see the [private-pipe client readback experiment](client-readback/README.md).
