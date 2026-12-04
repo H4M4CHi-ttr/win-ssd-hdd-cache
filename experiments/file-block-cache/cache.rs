@@ -1,10 +1,12 @@
-//! A two-slot read cache over two ordinary files, used by the integration test only.
+//! A bounded, direct-mapped read cache over two ordinary files for host experiments.
 use cache_types::range::{LineSize, checked_range, line_span};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 const BLOCK_BYTES: usize = 4096;
-const SLOTS: usize = 2;
+const DEFAULT_CACHE_BYTES: u64 = 2 * BLOCK_BYTES as u64;
+// Experiment limit: at most 2^20 volatile metadata entries for 4 KiB lines.
+const MAX_CACHE_BYTES: u64 = 1 << 32;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum ReadFrom {
@@ -59,9 +61,9 @@ struct FileCache {
     origin: File,
     cache: File,
     capacity: u64,
-    visible: [Option<u64>; SLOTS],
+    visible: Vec<Option<u64>>,
     // Meaningful only while the corresponding block is visible.
-    checksums: [u32; SLOTS],
+    checksums: Vec<u32>,
     pending: Option<Fill>,
     counts: Counts,
 }
@@ -126,12 +128,8 @@ fn line_checksum(block: u64, bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn slot(block: u64) -> usize {
-    (block % SLOTS as u64) as usize
-}
-
 fn slot_offset(slot: usize) -> u64 {
-    (slot * BLOCK_BYTES) as u64
+    slot as u64 * BLOCK_BYTES as u64
 }
 
 fn read_at(file: &mut File, offset: u64, length: usize) -> io::Result<Vec<u8>> {
@@ -147,6 +145,19 @@ fn invalid_range() -> io::Error {
 
 impl FileCache {
     fn new(origin: File, cache: File) -> io::Result<Self> {
+        Self::with_cache_bytes(origin, cache, DEFAULT_CACHE_BYTES)
+    }
+
+    fn with_cache_bytes(origin: File, cache: File, cache_bytes: u64) -> io::Result<Self> {
+        let line_bytes = BLOCK_BYTES as u64;
+        if !(line_bytes..=MAX_CACHE_BYTES).contains(&cache_bytes)
+            || !cache_bytes.is_multiple_of(line_bytes)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid cache byte budget",
+            ));
+        }
         let original = origin.metadata()?;
         if !original.is_file() || !cache.metadata()?.is_file() {
             return Err(io::Error::new(
@@ -154,15 +165,33 @@ impl FileCache {
                 "expected ordinary files",
             ));
         }
+        // Slots above the last origin block are unreachable. Keep one for empty
+        // origins, whose range checks reject all reads before slot selection.
+        let reachable = original.len().div_ceil(line_bytes).max(1);
+        let slots = (cache_bytes / line_bytes).min(reachable) as usize;
+        let mut visible = Vec::new();
+        let mut checksums = Vec::new();
+        visible
+            .try_reserve_exact(slots)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        checksums
+            .try_reserve_exact(slots)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        visible.resize(slots, None);
+        checksums.resize(slots, 0);
         Ok(Self {
             origin,
             cache,
             capacity: original.len(),
-            visible: [None; SLOTS],
-            checksums: [0; SLOTS],
+            visible,
+            checksums,
             pending: None,
             counts: Counts::default(),
         })
+    }
+
+    fn slot(&self, block: u64) -> usize {
+        (block % self.visible.len() as u64) as usize
     }
 
     fn sector_io(
@@ -296,7 +325,7 @@ impl FileCache {
     }
 
     fn store(&mut self, fill: &Fill) -> io::Result<Publication> {
-        let slot = slot(fill.block);
+        let slot = self.slot(fill.block);
         // A failed or partial physical write makes the former contents unusable.
         self.visible[slot] = None;
         let write = self
@@ -318,7 +347,7 @@ impl FileCache {
 
     fn read_block(&mut self, block: u64) -> io::Result<BlockRead> {
         let (offset, length) = self.block_range(block)?;
-        let slot = slot(block);
+        let slot = self.slot(block);
         if self.visible[slot] == Some(block) {
             self.counts.cache_reads += 1;
             match read_at(&mut self.cache, slot_offset(slot), length) {
@@ -354,7 +383,8 @@ impl FileCache {
         }
         let (offset, length) = self.block_range(block)?;
         let fill = self.sample(block, offset, length)?;
-        self.visible[slot(block)] = None;
+        let slot = self.slot(block);
+        self.visible[slot] = None;
         self.pending = Some(fill);
         Ok(())
     }
@@ -384,9 +414,13 @@ impl FileCache {
             return Ok(());
         }
         let blocks = span.first..span.first + span.count;
-        for tag in &mut self.visible {
-            if tag.is_some_and(|block| blocks.contains(&block)) {
-                *tag = None;
+        // Visit only slots this span can reach, once each even if it wraps.
+        // A colliding slot may hold a different, unaffected origin block.
+        let visits = span.count.min(self.visible.len() as u64);
+        for offset_in_lines in 0..visits {
+            let slot = self.slot(span.first + offset_in_lines);
+            if self.visible[slot].is_some_and(|block| blocks.contains(&block)) {
+                self.visible[slot] = None;
             }
         }
         if let Some(fill) = &mut self.pending

@@ -493,3 +493,6 @@ mod checksum_cases;
 
 #[path = "workload_checks.rs"]
 mod workload_checks;
+
+#[path = "capacity_checks.rs"]
+mod capacity_checks;
