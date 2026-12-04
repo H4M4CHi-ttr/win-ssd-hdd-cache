@@ -24,6 +24,7 @@ name = "cache-model"
 version = "0.1.0"
 dependencies = [
  "cache-types",
+ "serde_json",
 ]
 
 [[package]]
