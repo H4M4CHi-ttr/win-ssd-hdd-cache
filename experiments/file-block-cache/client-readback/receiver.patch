@@ -1,0 +1,80 @@
+--- a/experiments/file-block-cache/winspd/pipe_broker.c
++++ b/experiments/file-block-cache/winspd/pipe_broker.c
+@@ -37,0 +38,2 @@
++    {L"ro-client-clean",L"RR",2,TRUE,FALSE}, {L"ro-client-repair",L"RR",2,TRUE,FALSE},
++    {L"ro-client-origin-error",L"RR",2,TRUE,FALSE}, {L"ro-client-bad-delivery",L"RR",2,TRUE,FALSE},
+@@ -56 +58,5 @@
+-static BOOL abrupt_test, protected_geometry;
++#include <fcntl.h>
++#include <io.h>
++#include "crc_expected.h"
++#include "crc_receiver.h"
++static BOOL abrupt_test, protected_geometry, check_client_frame, change_delivery;
+@@ -125 +131 @@
+-static BOOL start_client(const wchar_t *pipe_name, const Scenario *s, PROCESS_INFORMATION *pi, HANDLE *log) {
++static BOOL start_client(const wchar_t *pipe_name, const wchar_t *guid, const Scenario *s, PROCESS_INFORMATION *pi, HANDLE *log) {
+@@ -129,4 +135,12 @@
+-    wchar_t *base = wcsrchr(app, L'\\');
+-    if (!base || wcscpy_s(base + 1, ARRAYSIZE(app) - (size_t)(base + 1 - app), L"stgtest-x64.exe")) return FALSE;
+-    if (swprintf_s(cmd, ARRAYSIZE(cmd), L"stgtest-x64.exe -s 41 %ls %lu %ls 7 2",
+-                   pipe_name, s->count, s->ops) < 0) return FALSE;
++    (void)guid;
++#ifdef FILE_CACHE_SDK
++    if (wcsncmp(s->name, L"ro-client-", 10) == 0) {
++        if (swprintf_s(cmd, ARRAYSIZE(cmd), L"crc-reader --receive %ls %lu", guid, GetCurrentProcessId()) < 0) return FALSE;
++    } else
++#endif
++    {
++        wchar_t *base = wcsrchr(app, L'\\');
++        if (!base || wcscpy_s(base + 1, ARRAYSIZE(app) - (size_t)(base + 1 - app), L"stgtest-x64.exe")) return FALSE;
++        if (swprintf_s(cmd, ARRAYSIZE(cmd), L"stgtest-x64.exe -s 41 %ls %lu %ls 7 2",
++                       pipe_name, s->count, s->ops) < 0) return FALSE;
++    }
+@@ -231,0 +246,13 @@
++#ifdef FILE_CACHE_SDK
++    if (check_client_frame) {
++        if (req.Kind != SpdIoctlTransactReadKind || req.Op.Read.BlockAddress != 7 ||
++            req.Op.Read.BlockCount != 2 || reply < FRAME) return FALSE;
++        if (frame[16] == 0) {
++            if (reply != FRAME + sizeof crc_expected || memcmp(frame + FRAME, crc_expected, sizeof crc_expected)) return FALSE;
++        } else if (reply != FRAME) return FALSE;
++        if (change_delivery && (DWORD)req.Hint == 1) {
++            if (frame[16] != 0 || reply != FRAME + sizeof crc_expected) return FALSE;
++            frame[FRAME + 73] ^= 1;
++        }
++    }
++#endif
+@@ -276,0 +304,8 @@
++#ifdef FILE_CACHE_SDK
++    if (argc == 4 && wcscmp(argv[1], L"--receive") == 0) {
++        if (_setmode(_fileno(stdout), _O_BINARY) == -1) return 2;
++        return crc_receiver(argv[2], argv[3]);
++    }
++    if (!crc_non_elevated()) return 2;
++    fputs("BROKER_TOKEN elevated=0\n", stderr);
++#endif
+@@ -307 +342 @@
+-    if (!start_client(name, s, &pi, &log)) goto end;
++    if (!start_client(name, guid, s, &pi, &log)) goto end;
+@@ -347,0 +383,2 @@
++    check_client_frame = wcsncmp(s->name, L"ro-client-", 10) == 0;
++    change_delivery = wcscmp(s->name, L"ro-client-bad-delivery") == 0;
+@@ -364,0 +402,5 @@
++#endif
++#ifdef FILE_CACHE_SDK
++    if (check_client_frame) {
++        if (crc_receiver_result(pi.hProcess, log, s->name)) result = 0;
++    } else
+--- a/experiments/file-block-cache/winspd/readonly_checks.rs
++++ b/experiments/file-block-cache/winspd/readonly_checks.rs
+@@ -4,0 +5,2 @@
++#[path = "receiver_cases.rs"]
++mod received;
+@@ -201,0 +204 @@
++    received::run_all()?;
+--- a/experiments/file-block-cache/winspd/run.ps1
++++ b/experiments/file-block-cache/winspd/run.ps1
+@@ -101,0 +102,3 @@
++    $brokerHash = (Get-FileHash -LiteralPath $broker -Algorithm SHA256).Hash.ToLowerInvariant()
++    $testHash = (Get-FileHash -LiteralPath $test -Algorithm SHA256).Hash.ToLowerInvariant()
++    Write-Output "PIPE_BINARY_SHA256 broker=$brokerHash test=$testHash"
