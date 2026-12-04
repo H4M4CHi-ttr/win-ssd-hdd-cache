@@ -1,0 +1,16 @@
+[package]
+name = "resume93"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+publish = false
+
+[lib]
+path = "mod.rs"
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "raw_value"] }
+
+[lints.rust]
+unsafe_code = "forbid"
