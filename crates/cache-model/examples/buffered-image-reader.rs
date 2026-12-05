@@ -7,7 +7,7 @@ mod cache;
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use std::io;
-    let args: Vec<_> = std::env::args_os().skip(1).take(4).collect();
+    let args: Vec<_> = std::env::args_os().skip(1).take(6).collect();
     let result = std::env::current_dir().and_then(|dir| {
         cache::read_stream::run(&args, &dir, io::stdin().lock(), io::stdout().lock())
     });

@@ -2,7 +2,7 @@
 
 This opt-in Windows Cargo example serves ordinary buffered reads from one protected session. It opens the existing `origin.img` in the process's **current working directory** for read access. Choose a trusted local directory you control and a nonempty ordinary image whose length is a multiple of 512 bytes. The final origin component cannot be a reparse point. This is not a validator for untrusted directory trees, remote drive mappings or changing ancestor links.
 
-The reader creates `buffered-reader.tmp` exclusively in that directory. An existing entry, including a hard link to the origin, makes startup fail. The newly created handle is passed straight to the cache with Windows delete-on-close; the program does not remove a file later by its name. The previous experiment's `cache.img` is not used. The directory must permit creation of the temporary backing file.
+The reader creates `buffered-reader.tmp` exclusively in the current directory by default. With `--cache-dir`, it creates the file only in the selected directory. An existing entry, including a hard link to the origin, makes startup fail. The newly created handle is passed straight to the cache with Windows delete-on-close; the program does not remove a file later by its name. The previous experiment's `cache.img` is not used. Only the scratch directory needs to permit file creation. A missing, occupied or unusable destination makes startup fail before `ready`. The reader never creates a directory or retries in another location.
 
 ## Run
 
@@ -21,7 +21,14 @@ READ 7 2
 QUIT
 ```
 
-`--serve` defaults to an 8 KiB direct-mapped cache. `--serve 1048576 two-way` selects a 1 MiB, two-way LRU cache. The size is in bytes and follows the ordinary-file experiment's 4 KiB alignment and 4 GiB ceiling. `--help` prints usage without opening an image. There are no file-path or device arguments.
+`--serve` defaults to an 8 KiB direct-mapped cache. `--serve 1048576 two-way` selects a 1 MiB, two-way LRU cache. The size is in bytes and follows the ordinary-file experiment's 4 KiB alignment and 4 GiB ceiling. `--help` prints usage without opening an image. To put the scratch file in another existing directory, append `--cache-dir` and its absolute drive-letter path. For example, from the directory containing the image:
+
+```powershell
+& $reader --serve --cache-dir 'D:\cache tests'
+& $reader --serve 1048576 two-way --cache-dir 'D:\cache tests'
+```
+
+Choose a trusted, caller-controlled local directory. The explicit path must start at a drive root and contain no parent components or alternate stream names. Each directory name must use ordinary Windows filename characters. Trailing spaces or dots, DOS device names (including extension forms), UNC and device namespace paths are rejected. See [Microsoft’s naming rules](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#naming-conventions). The selected directory itself must be an ordinary directory. The caller must ensure the drive mapping and ancestors refer to trusted local storage and stay stable throughout the session. A drive letter alone does not establish which physical device backs it. The image always comes from the working directory. Two readers may share an origin with different scratch directories; only one reader can own a scratch name at a time.
 
 ## Protocol
 
@@ -42,4 +49,4 @@ cargo test --locked --offline -p cache-model --test file_block_cache read_stream
 python -B experiments/file-block-cache/client-stdio/check_example.py $reader
 ```
 
-The second command launches the actual executable, uses only new synthetic fixtures, compares response bytes with the original image, and checks origin sharing, fresh-name refusal, cleanup and both cache mappings. It terminates one of its own child processes to check handle cleanup on exit. These are local ordinary-file results.
+The second command launches the actual executable, uses only new synthetic fixtures, compares response bytes with the original image, and checks origin sharing, fresh-name refusal, cleanup and both cache mappings. It terminates one of its own child processes to check handle cleanup on exit. It also checks two scratch destinations on the same test volume, an occupied destination, readback from the original directory, and preservation of pre-existing entries. These are local ordinary-file results.
