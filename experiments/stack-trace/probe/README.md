@@ -65,3 +65,18 @@ transparency; it does not make attachment to an existing special-use path safe.
 The product driver, cache-engine integration, service, Tauri GUI, signing,
 installation, performance and runtime qualification remain separate work. No
 D01/D04/D10/F08/F09/G1 or owner approval follows from a successful source build.
+
+### Check whether a disk model can be singled out
+
+Before designing a device-specific Models entry, check whether Windows reports a hardware ID for the proposed disk that matches only that disk in the current PnP inventory. Run this on the designated lab Windows computer, with its existing Python 3 and an ordinary user token. PnPUtil must support `/enum-devices /deviceids /format xml` and `/deviceid`. From the repository root:
+
+```powershell
+python -B experiments/stack-trace/probe/tools/disk_model_scope.py --survey
+$verifiedDiskInstanceId | python -B experiments/stack-trace/probe/tools/disk_model_scope.py --target-stdin
+```
+
+The first command prints counts for the connected disks. For the second, supply the exact instance ID already privately bound to the lab specimen, its volume and its use. Pass exactly one line via a private pipe. The target instance ID stays out of command arguments. Candidate hardware IDs are passed to the local PnPUtil process and may appear in local process auditing. Do not share raw logs. The tool selects no physical disk by model, disk number or drive letter.
+
+For each examined disk, the check compares literal enumerator-qualified hardware IDs with **both** ID arrays of every other registered disk, including disconnected entries. For a remaining candidate it asks Windows for matching devices across classes. A witness requires just the intended instance in that response and matching disk inventories at the beginning and end. Only aggregate counts are printed. In target mode, `with_singleton_hardware_id: 1` supports considering one model for further design. A zero count means the check found no witness among the IDs it considered. Exit 2 or `inconclusive` supplies no decision. Exit 0 only reports a completed observation.
+
+A repeated model, replug or a later install can change applicability. Two equal snapshots do not lock PnP or other installers. This check supplies no NTFS, HDD, boot-use, INF applicability, attachment-order or runtime evidence. Select and bind the intended data disk independently before using the result. Keep any existing NO-GO intact. There is no filter, package staging or restart operation in this tool. [Microsoft's Models matching rules](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-models-section) and [PnPUtil syntax](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/pnputil-command-syntax#enum-devices).
