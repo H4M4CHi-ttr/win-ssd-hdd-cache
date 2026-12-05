@@ -506,3 +506,7 @@ mod identity_checks;
 #[cfg(windows)]
 #[path = "buffered_read_checks.rs"]
 mod buffered_read_checks;
+
+#[cfg(windows)]
+#[path = "read_stream_checks.rs"]
+mod read_stream_checks;

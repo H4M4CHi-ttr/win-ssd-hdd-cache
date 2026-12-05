@@ -35,3 +35,5 @@ cargo test --locked --offline -p cache-model --test file_block_cache buffered_re
 ```
 
 The parent test starts its ignored helper as a second process. The helper probes independent write and delete opens without truncating or deleting by name. A post-release update writes one byte via an explicitly inherited fixture handle. See [Windows file sharing](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew) and [Rust OpenOptionsExt](https://doc.rust-lang.org/std/os/windows/fs/trait.OpenOptionsExt.html#tymethod.share_mode).
+
+For a standalone consumer, see the [Windows buffered image reader](client-stdio/README.md). It serves multiple sector reads over standard input and output and uses a newly created scratch file for one session.
