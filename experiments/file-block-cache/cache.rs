@@ -1,4 +1,4 @@
-//! A bounded, direct-mapped read cache over two ordinary files for host experiments.
+//! A bounded read cache over two ordinary files for host experiments.
 use cache_types::range::{LineSize, checked_range, line_span};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -7,6 +7,12 @@ const BLOCK_BYTES: usize = 4096;
 const DEFAULT_CACHE_BYTES: u64 = 2 * BLOCK_BYTES as u64;
 // Experiment limit: at most 2^20 volatile metadata entries for 4 KiB lines.
 const MAX_CACHE_BYTES: u64 = 1 << 32;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum Mapping {
+    Direct,
+    TwoWayLru,
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum ReadFrom {
@@ -53,6 +59,7 @@ struct Counts {
 
 struct Fill {
     block: u64,
+    slot: usize,
     bytes: Vec<u8>,
     publishable: bool,
 }
@@ -64,6 +71,9 @@ struct FileCache {
     visible: Vec<Option<u64>>,
     // Meaningful only while the corresponding block is visible.
     checksums: Vec<u32>,
+    // Empty for direct mapping (including a one-slot cache). Otherwise there is
+    // one least-recently-used way per set. A trailing singleton never consults it.
+    victim_way: Vec<u8>,
     pending: Option<Fill>,
     counts: Counts,
 }
@@ -149,6 +159,15 @@ impl FileCache {
     }
 
     fn with_cache_bytes(origin: File, cache: File, cache_bytes: u64) -> io::Result<Self> {
+        Self::with_mapping(origin, cache, cache_bytes, Mapping::Direct)
+    }
+
+    fn with_mapping(
+        origin: File,
+        cache: File,
+        cache_bytes: u64,
+        mapping: Mapping,
+    ) -> io::Result<Self> {
         let line_bytes = BLOCK_BYTES as u64;
         if !(line_bytes..=MAX_CACHE_BYTES).contains(&cache_bytes)
             || !cache_bytes.is_multiple_of(line_bytes)
@@ -177,6 +196,14 @@ impl FileCache {
         checksums
             .try_reserve_exact(slots)
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let mut victim_way = Vec::new();
+        if mapping == Mapping::TwoWayLru && slots > 1 {
+            let sets = slots.div_ceil(2);
+            victim_way
+                .try_reserve_exact(sets)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            victim_way.resize(sets, 0);
+        }
         visible.resize(slots, None);
         checksums.resize(slots, 0);
         Ok(Self {
@@ -185,13 +212,42 @@ impl FileCache {
             capacity: original.len(),
             visible,
             checksums,
+            victim_way,
             pending: None,
             counts: Counts::default(),
         })
     }
 
+    fn set_count(&self) -> usize {
+        if self.victim_way.is_empty() {
+            self.visible.len()
+        } else {
+            self.victim_way.len()
+        }
+    }
+
+    fn set_slots(&self, block: u64) -> std::ops::Range<usize> {
+        let set = (block % self.set_count() as u64) as usize;
+        let ways = if self.victim_way.is_empty() { 1 } else { 2 };
+        let start = set * ways;
+        start..(start + ways).min(self.visible.len())
+    }
+
     fn slot(&self, block: u64) -> usize {
-        (block % self.visible.len() as u64) as usize
+        let ways = self.set_slots(block);
+        if ways.len() == 1 {
+            return ways.start;
+        }
+        ways.clone()
+            .find(|&s| self.visible[s] == Some(block))
+            .or_else(|| ways.clone().find(|&s| self.visible[s].is_none()))
+            .unwrap_or_else(|| ways.start + usize::from(self.victim_way[ways.start / 2]))
+    }
+
+    fn record_use(&mut self, slot: usize) {
+        if let Some(victim) = self.victim_way.get_mut(slot / 2) {
+            *victim = (1 - slot % 2) as u8;
+        }
     }
 
     fn sector_io(
@@ -314,18 +370,20 @@ impl FileCache {
         Ok((offset, length as usize))
     }
 
-    fn sample(&mut self, block: u64, offset: u64, length: usize) -> io::Result<Fill> {
+    fn sample(&mut self, block: u64, offset: u64, length: usize, slot: usize) -> io::Result<Fill> {
         self.counts.origin_reads += 1;
         let bytes = read_at(&mut self.origin, offset, length)?;
         Ok(Fill {
             block,
+            slot,
             bytes,
             publishable: true,
         })
     }
 
     fn store(&mut self, fill: &Fill) -> io::Result<Publication> {
-        let slot = self.slot(fill.block);
+        // A delayed fill completes in the physical way reserved at capture.
+        let slot = fill.slot;
         // A failed or partial physical write makes the former contents unusable.
         self.visible[slot] = None;
         let write = self
@@ -339,6 +397,7 @@ impl FileCache {
         if fill.publishable {
             self.checksums[slot] = line_checksum(fill.block, &fill.bytes);
             self.visible[slot] = Some(fill.block);
+            self.record_use(slot);
             Ok(Publication::Published)
         } else {
             Ok(Publication::Stale)
@@ -352,6 +411,7 @@ impl FileCache {
             self.counts.cache_reads += 1;
             match read_at(&mut self.cache, slot_offset(slot), length) {
                 Ok(bytes) if line_checksum(block, &bytes) == self.checksums[slot] => {
+                    self.record_use(slot);
                     return Ok(BlockRead {
                         bytes,
                         from: ReadFrom::Cache,
@@ -362,7 +422,7 @@ impl FileCache {
             }
             self.visible[slot] = None;
         }
-        let fill = self.sample(block, offset, length)?;
+        let fill = self.sample(block, offset, length, slot)?;
         if self.pending.is_none() {
             // The origin read has already succeeded. Cache storage is best effort.
             let _ = self.store(&fill);
@@ -382,8 +442,8 @@ impl FileCache {
             ));
         }
         let (offset, length) = self.block_range(block)?;
-        let fill = self.sample(block, offset, length)?;
         let slot = self.slot(block);
+        let fill = self.sample(block, offset, length, slot)?;
         self.visible[slot] = None;
         self.pending = Some(fill);
         Ok(())
@@ -414,13 +474,14 @@ impl FileCache {
             return Ok(());
         }
         let blocks = span.first..span.first + span.count;
-        // Visit only slots this span can reach, once each even if it wraps.
-        // A colliding slot may hold a different, unaffected origin block.
-        let visits = span.count.min(self.visible.len() as u64);
+        // Visit each affected set once, including both ways. Check the tag so
+        // a colliding origin block outside the write range stays readable.
+        let visits = span.count.min(self.set_count() as u64);
         for offset_in_lines in 0..visits {
-            let slot = self.slot(span.first + offset_in_lines);
-            if self.visible[slot].is_some_and(|block| blocks.contains(&block)) {
-                self.visible[slot] = None;
+            for slot in self.set_slots(span.first + offset_in_lines) {
+                if self.visible[slot].is_some_and(|block| blocks.contains(&block)) {
+                    self.visible[slot] = None;
+                }
             }
         }
         if let Some(fill) = &mut self.pending
