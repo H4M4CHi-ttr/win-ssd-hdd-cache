@@ -187,6 +187,19 @@ fn require_distinct_backings(origin: (u64, u128), cache: (u64, u128)) -> io::Res
     Ok(())
 }
 
+fn check_cache_bytes(cache_bytes: u64) -> io::Result<()> {
+    let line_bytes = BLOCK_BYTES as u64;
+    if !(line_bytes..=MAX_CACHE_BYTES).contains(&cache_bytes)
+        || !cache_bytes.is_multiple_of(line_bytes)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid cache byte budget",
+        ));
+    }
+    Ok(())
+}
+
 impl FileCache {
     fn new(origin: File, cache: File) -> io::Result<Self> {
         Self::with_cache_bytes(origin, cache, DEFAULT_CACHE_BYTES)
@@ -203,14 +216,7 @@ impl FileCache {
         mapping: Mapping,
     ) -> io::Result<Self> {
         let line_bytes = BLOCK_BYTES as u64;
-        if !(line_bytes..=MAX_CACHE_BYTES).contains(&cache_bytes)
-            || !cache_bytes.is_multiple_of(line_bytes)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid cache byte budget",
-            ));
-        }
+        check_cache_bytes(cache_bytes)?;
         let original = origin.metadata()?;
         let backing = cache.metadata()?;
         if !original.is_file() || !backing.is_file() {
@@ -541,3 +547,7 @@ mod tests;
 #[cfg(windows)]
 #[path = "buffered_read.rs"]
 mod buffered_read;
+
+#[cfg(windows)]
+#[path = "read_stream.rs"]
+pub(crate) mod read_stream;
