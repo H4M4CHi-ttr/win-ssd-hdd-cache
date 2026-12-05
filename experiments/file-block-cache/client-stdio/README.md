@@ -30,6 +30,21 @@ QUIT
 
 Choose a trusted, caller-controlled local directory. The explicit path must start at a drive root and contain no parent components or alternate stream names. Each directory name must use ordinary Windows filename characters. Trailing spaces or dots, DOS device names (including extension forms), UNC and device namespace paths are rejected. See [Microsoft’s naming rules](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#naming-conventions). The selected directory itself must be an ordinary directory. The caller must ensure the drive mapping and ancestors refer to trusted local storage and stay stable throughout the session. A drive letter alone does not establish which physical device backs it. The image always comes from the working directory. Two readers may share an origin with different scratch directories; only one reader can own a scratch name at a time.
 
+## One-time reads
+
+Use `READ-ONCE LBA COUNT` for a range you want to scan without displacing blocks used by normal `READ` commands. Both commands return the same data frame and accept 1–128 sectors. For example, with an 8 KiB cache and an image of at least 48 sectors:
+
+```text
+READ 0 1
+READ 8 1
+READ-ONCE 16 32
+READ 0 1
+READ 8 1
+QUIT
+```
+
+The 16 KiB scan reads the requested range from the protected origin handle. It skips cache lookup, fill and replacement bookkeeping, even for a resident block. After the scan the final two reads still hit. An origin read failure ends the session without a data frame for that request. Each valid `READ-ONCE` counts one logical origin read attempt, independent of how many file-system operations it takes. Windows file buffering still applies. The command requests no synchronization or FUA.
+
 ## Protocol
 
 Standard input is a stream of LF- or CRLF-terminated ASCII records, at most 64 bytes per record including the line ending. Command names are case sensitive. Use unsigned decimal integers; the first sector is zero-based and the count is 1–128. Stdout is one flushed JSON object per line:

@@ -149,7 +149,15 @@ impl BufferedReadSession {
     }
 
     pub(super) fn read_sectors(&mut self, first: u64, count: u32) -> io::Result<Vec<u8>> {
-        match self.cache.sector_io(first, count, false, SectorOp::Read)? {
+        self.read_data(first, count, SectorOp::Read)
+    }
+
+    pub(super) fn read_once(&mut self, first: u64, count: u32) -> io::Result<Vec<u8>> {
+        self.read_data(first, count, SectorOp::ReadOnce)
+    }
+
+    fn read_data(&mut self, first: u64, count: u32, op: SectorOp<'_>) -> io::Result<Vec<u8>> {
+        match self.cache.sector_io(first, count, false, op)? {
             SectorReply::Data(bytes) => Ok(bytes),
             _ => Err(io::Error::other("buffered read returned a non-read reply")),
         }

@@ -272,3 +272,43 @@ fn explicit_cache_paths_require_a_drive_and_root_before_any_io() {
     assert!(explicit_cache_path(Path::new(r"D:\COM10\file.nul")));
     assert!(explicit_cache_path(Path::new(r"D:\data cache\一時")));
 }
+
+#[test]
+fn read_once_preserves_hot_lines_during_a_scan() -> io::Result<()> {
+    let original: Vec<u8> = (0..64 * 512)
+        .map(|i| ((i / 512 * 19 + i % 251) % 253) as u8)
+        .collect();
+    let images = Images::new(&original)?;
+    for mapping in ["direct", "two-way"] {
+        for (scan, counts) in [
+            ("READ-ONCE", [(1, 0), (2, 0), (3, 0), (3, 1), (3, 2)]),
+            ("READ", [(1, 0), (2, 0), (6, 0), (7, 0), (8, 0)]),
+        ] {
+            let input = format!("READ 0 1\nREAD 8 1\n{scan} 16 32\nREAD 0 1\nREAD 8 1\nQUIT\n");
+            let (r, out) = invoke(&images, &["--serve", "8192", mapping], input.as_bytes());
+            r?;
+            let frames = frames(&out);
+            assert_eq!(frames.len(), 7);
+            for ((row, (first, count)), (reads, attempts)) in frames[1..6]
+                .iter()
+                .zip([(0, 1), (8, 1), (16, 32), (0, 1), (8, 1)])
+                .zip(counts)
+            {
+                let expected: String = original[first * 512..(first + count) * 512]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                assert_eq!(row["hex"], expected);
+                assert_eq!(
+                    (
+                        row["origin_reads"].as_u64(),
+                        row["cache_read_attempts"].as_u64()
+                    ),
+                    (Some(reads), Some(attempts))
+                );
+            }
+            assert_eq!(frames[6]["event"], "closed");
+        }
+    }
+    Ok(())
+}
