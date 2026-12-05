@@ -502,3 +502,7 @@ mod mapping_checks;
 
 #[path = "identity_checks.rs"]
 mod identity_checks;
+
+#[cfg(windows)]
+#[path = "buffered_read_checks.rs"]
+mod buffered_read_checks;
