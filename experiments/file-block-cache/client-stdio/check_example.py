@@ -181,6 +181,37 @@ def check_separate_cache(exe, directory):
             "source_sentinel_preserved": True, "failed_destination_no_fallback": True}
 
 
+
+def check_read_once(exe, directory):
+    result = {}
+    for mapping in ("direct", "two-way"):
+        for command, expected in (
+            ("READ", [(1, 0), (2, 0), (6, 0), (7, 0), (8, 0)]),
+            ("READ-ONCE", [(1, 0), (2, 0), (3, 0), (3, 1), (3, 2)]),
+        ):
+            trace = [("READ", 0, 1), ("READ", 8, 1), (command, 16, 32), ("READ", 0, 1), ("READ", 8, 1)]
+            request = "".join(f"{op} {lba} {count}\n" for op, lba, count in trace) + "QUIT\n"
+            child = once(exe, directory, ["--serve", "8192", mapping], request.encode("ascii"))
+            rows = [json.loads(line) for line in child.stdout.splitlines()]
+            assert child.returncode == 0 and [r["event"] for r in rows] == ["ready", *["data"] * 5, "closed"]
+            observed = []
+            for row, (_, lba, count) in zip(rows[1:-1], trace, strict=True):
+                assert (row["lba"], row["count"]) == (lba, count)
+                assert bytes.fromhex(row["hex"]) == ORIGIN[lba * 512:(lba + count) * 512]
+                observed.append((row["origin_reads"], row["cache_read_attempts"]))
+            assert observed == expected
+            result[f"{mapping}/{command}"] = observed
+    max_read = once(exe, directory, ["--serve"], b"READ-ONCE 3 128\nQUIT\n")
+    rows = [json.loads(line) for line in max_read.stdout.splitlines()]
+    assert max_read.returncode == 0 and [r["event"] for r in rows] == ["ready", "data", "closed"]
+    assert bytes.fromhex(rows[1]["hex"]) == ORIGIN[1536:] and rows[1]["origin_reads"] == 1
+    for request in (b"READ-ONCE 0 129\n", b"READ-ONCE 130 2\n", b"READ-ONCE 0 0\n", b"READ-ONCE 0 1"):
+        child = once(exe, directory, ["--serve"], request)
+        assert child.returncode == 2 and [json.loads(r)["event"] for r in child.stdout.splitlines()] == ["ready"]
+        free_scratch(directory / SCRATCH)
+    return result
+
+
 def main():
     if not __debug__ or os.name != "nt" or len(sys.argv) != 2:
         raise SystemExit("usage: python check_example.py <built Windows buffered-image-reader.exe> (no -O)")
@@ -220,6 +251,8 @@ def main():
                                    "concurrent_start_rejected": True, "closed_and_name_reusable": True}
 
         results["separate_cache"] = check_separate_cache(exe, directory)
+
+        results["read_once"] = check_read_once(exe, directory)
 
         layout_counts = {}
         for size, policy, wanted in (("8192", "direct", (4, 0)), ("8192", "two-way", (2, 2)), ("16384", "direct", (2, 2))):

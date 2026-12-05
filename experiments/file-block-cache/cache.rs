@@ -29,6 +29,7 @@ struct BlockRead {
 #[derive(Debug)]
 enum SectorOp<'a> {
     Read,
+    ReadOnce,
     Write(&'a [u8]),
     Flush,
     Unmap,
@@ -360,7 +361,9 @@ impl FileCache {
                 sync_origin(&self.origin)?;
                 return Ok(SectorReply::Flushed);
             }
-            SectorOp::Read | SectorOp::Write(_) if !(1..=MAX_SECTORS).contains(&count) => {
+            SectorOp::Read | SectorOp::ReadOnce | SectorOp::Write(_)
+                if !(1..=MAX_SECTORS).contains(&count) =>
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "invalid sector count",
@@ -380,14 +383,17 @@ impl FileCache {
                 }
                 return Ok(SectorReply::Written);
             }
-            SectorOp::Read if force_unit_access => {
-                self.counts.origin_syncs += 1;
-                sync_origin(&self.origin)?;
+            SectorOp::Read if !force_unit_access => {}
+            SectorOp::ReadOnce if force_unit_access => return Err(invalid_range()),
+            SectorOp::Read | SectorOp::ReadOnce => {
+                if force_unit_access {
+                    self.counts.origin_syncs += 1;
+                    sync_origin(&self.origin)?;
+                }
                 self.counts.origin_reads += 1;
                 return read_at(&mut self.origin, range.start, length as usize)
                     .map(SectorReply::Data);
             }
-            SectorOp::Read => {}
             SectorOp::Unmap => return Err(io::ErrorKind::Unsupported.into()),
         }
         let mut output = Vec::with_capacity(length as usize);

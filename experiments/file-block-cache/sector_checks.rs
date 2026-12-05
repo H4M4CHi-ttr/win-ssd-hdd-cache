@@ -373,3 +373,103 @@ fn both_warm_lines_are_revoked_before_the_lower_writer_can_return() -> io::Resul
     assert!(fs::read(images.dir.join("origin.img"))? == original);
     Ok(())
 }
+
+#[test]
+fn read_once_leaves_cache_contents_and_replacement_order_intact() -> io::Result<()> {
+    let origin = sector_data(131, 27);
+    let images = Images::new(&origin)?;
+    for mapping in [Mapping::Direct, Mapping::TwoWayLru] {
+        let mut c = FileCache::with_mapping(
+            images.open("origin.img", true, false)?,
+            images.open("cache.img", true, true)?,
+            8192,
+            mapping,
+        )?;
+        for first in [0, 8] {
+            expect_data(
+                c.sector_io(first, 1, false, SectorOp::Read)?,
+                &origin[first as usize * 512..(first as usize + 1) * 512],
+            );
+        }
+        let before = images.cache_bytes(0, 8192)?;
+        for first in [0, 16] {
+            expect_data(
+                c.sector_io_with_sync(first, 1, false, SectorOp::ReadOnce, |_| {
+                    panic!("unexpected sync")
+                })?,
+                &origin[first as usize * 512..(first as usize + 1) * 512],
+            );
+        }
+        assert_eq!(images.cache_bytes(0, 8192)?, before);
+        assert_eq!(
+            (
+                c.counts.origin_reads,
+                c.counts.cache_reads,
+                c.counts.origin_syncs
+            ),
+            (4, 0, 0)
+        );
+        // A cached read of block 2 must miss and evict block 0. Block 1 must still hit.
+        expect_data(
+            c.sector_io(16, 1, false, SectorOp::Read)?,
+            &origin[8192..8704],
+        );
+        expect_data(
+            c.sector_io(8, 1, false, SectorOp::Read)?,
+            &origin[4096..4608],
+        );
+        assert_eq!((c.counts.origin_reads, c.counts.cache_reads), (5, 1));
+    }
+    Ok(())
+}
+
+#[test]
+fn read_once_checks_bounds_and_propagates_errors_even_for_a_resident_line() -> io::Result<()> {
+    let origin = sector_data(131, 9);
+    let images = Images::new(&origin)?;
+    let mut c = images.session()?;
+    for (first, count, fua) in [
+        (0, 0, false),
+        (0, 129, false),
+        (130, 2, false),
+        (u64::MAX, 1, false),
+        (0, 1, true),
+    ] {
+        assert_eq!(
+            c.sector_io(first, count, fua, SectorOp::ReadOnce)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    assert_eq!(
+        (
+            c.counts.origin_reads,
+            c.counts.cache_reads,
+            c.counts.origin_syncs
+        ),
+        (0, 0, 0)
+    );
+    expect_data(
+        c.sector_io(3, 128, false, SectorOp::ReadOnce)?,
+        &origin[1536..],
+    );
+    expect_data(c.sector_io(0, 1, false, SectorOp::Read)?, &origin[..512]);
+    // Truncate our private fixture after warming it, so an origin read cannot return a full sector.
+    c.origin.set_len(27)?;
+    assert_eq!(
+        c.sector_io(0, 1, false, SectorOp::ReadOnce)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        (
+            c.counts.origin_reads,
+            c.counts.cache_reads,
+            c.counts.origin_syncs
+        ),
+        (3, 0, 0)
+    );
+    Ok(())
+}

@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
 const MAX_LINE: u64 = 64; // Includes LF (and CR when present).
-const USAGE: &str = "buffered-image-reader --serve [CACHE_BYTES direct|two-way] [--cache-dir ABSOLUTE_DIR]\nReads origin.img in the current trusted local directory. Commands: READ LBA COUNT, QUIT.";
+const USAGE: &str = "buffered-image-reader --serve [CACHE_BYTES direct|two-way] [--cache-dir ABSOLUTE_DIR]\nReads origin.img in the current trusted local directory. Commands: READ LBA COUNT, READ-ONCE LBA COUNT, QUIT.";
 
 fn invalid() -> io::Error {
     io::Error::new(
@@ -78,10 +78,14 @@ pub(crate) fn run(
         let mut fields = text.split_ascii_whitespace();
         match (fields.next(), fields.next(), fields.next(), fields.next()) {
             (Some("QUIT"), None, None, None) => break,
-            (Some("READ"), Some(first), Some(count), None) => {
+            (Some(cmd @ ("READ" | "READ-ONCE")), Some(first), Some(count), None) => {
                 let first = decimal(first)?;
                 let count = u32::try_from(decimal(count)?).map_err(|_| invalid())?;
-                let bytes = session.read_sectors(first, count)?;
+                let bytes = if cmd == "READ-ONCE" {
+                    session.read_once(first, count)?
+                } else {
+                    session.read_sectors(first, count)?
+                };
                 let mut hex = String::with_capacity(bytes.len() * 2);
                 const HEX: &[u8; 16] = b"0123456789abcdef";
                 for byte in bytes {
