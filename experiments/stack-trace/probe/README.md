@@ -65,3 +65,32 @@ transparency; it does not make attachment to an existing special-use path safe.
 The product driver, cache-engine integration, service, Tauri GUI, signing,
 installation, performance and runtime qualification remain separate work. No
 D01/D04/D10/F08/F09/G1 or owner approval follows from a successful source build.
+
+## Synthetic fixed-selector build
+
+The lab build defines `P04_LAB_FIXED_SELECTOR` and links one extra data object.
+The fixed source names a fictional device instance. Its single read-only PE
+section, `.p04id`, contains two little-endian 32-bit fields (REG_SZ type and byte
+count including the terminator), then 512 UTF-16 code units. `AddDevice`
+validates the record and passes its text in place to `RtlEqualUnicodeString`.
+The default build continues to use the service's existing registry selector.
+
+On an existing Windows x64 MSVC developer host, from this directory:
+
+```text
+node --test tools/test-read-fixed-selector.mjs
+node tools/test-fixed-host.mjs
+```
+
+The independent reader checks the linked image layout, section permissions,
+expected fixture ID, bounds, length and terminator. The host comparison spy
+checks the actual pointer against image base + the independently extracted
+payload RVA. Linking an alternate data object changes the accepted synthetic
+PDO from A to B with the same executable code bytes. Malformed data controls
+must produce zero attachments and zero control devices.
+
+The Windows build-only job also checks the fixed native SYS and records its
+hash and reference evidence. SYS images are kept inside the ephemeral job.
+This experiment has no real device ID input. Real-device model matching,
+catalog membership, signing, registration, attachment order and recovery
+require separate evidence.
