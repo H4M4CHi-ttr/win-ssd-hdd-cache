@@ -537,3 +537,7 @@ impl FileCache {
 #[cfg(test)]
 #[path = "checks.rs"]
 mod tests;
+
+#[cfg(windows)]
+#[path = "buffered_read.rs"]
+mod buffered_read;
