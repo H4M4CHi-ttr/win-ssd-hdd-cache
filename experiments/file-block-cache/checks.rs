@@ -499,3 +499,6 @@ mod capacity_checks;
 
 #[path = "mapping_checks.rs"]
 mod mapping_checks;
+
+#[path = "identity_checks.rs"]
+mod identity_checks;

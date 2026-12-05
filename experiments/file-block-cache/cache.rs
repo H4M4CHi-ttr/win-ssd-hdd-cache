@@ -153,6 +153,40 @@ fn invalid_range() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "range outside origin file")
 }
 
+// Both file handles stay open while their keys are compared. No path is reopened.
+#[cfg(unix)]
+fn backing_key(_: &File, metadata: &std::fs::Metadata) -> io::Result<(u64, u128)> {
+    use std::os::unix::fs::MetadataExt;
+    Ok((metadata.dev(), u128::from(metadata.ino())))
+}
+
+#[cfg(windows)]
+fn backing_key(file: &File, _: &std::fs::Metadata) -> io::Result<(u64, u128)> {
+    let id = fs_id::FileID::new(file)?;
+    Ok((id.storage_id(), id.internal_file_id()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn backing_key(_: &File, _: &std::fs::Metadata) -> io::Result<(u64, u128)> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn require_distinct_backings(origin: (u64, u128), cache: (u64, u128)) -> io::Result<()> {
+    if origin.1 == 0 || cache.1 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file identity unavailable",
+        ));
+    }
+    if origin == cache {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "origin and cache refer to the same file",
+        ));
+    }
+    Ok(())
+}
+
 impl FileCache {
     fn new(origin: File, cache: File) -> io::Result<Self> {
         Self::with_cache_bytes(origin, cache, DEFAULT_CACHE_BYTES)
@@ -178,12 +212,17 @@ impl FileCache {
             ));
         }
         let original = origin.metadata()?;
-        if !original.is_file() || !cache.metadata()?.is_file() {
+        let backing = cache.metadata()?;
+        if !original.is_file() || !backing.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "expected ordinary files",
             ));
         }
+        require_distinct_backings(
+            backing_key(&origin, &original)?,
+            backing_key(&cache, &backing)?,
+        )?;
         // Slots above the last origin block are unreachable. Keep one for empty
         // origins, whose range checks reject all reads before slot selection.
         let reachable = original.len().div_ceil(line_bytes).max(1);
