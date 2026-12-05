@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
 const MAX_LINE: u64 = 64; // Includes LF (and CR when present).
-const USAGE: &str = "buffered-image-reader --serve [CACHE_BYTES direct|two-way]\nReads origin.img in the current trusted local directory. Commands: READ LBA COUNT, QUIT.";
+const USAGE: &str = "buffered-image-reader --serve [CACHE_BYTES direct|two-way] [--cache-dir ABSOLUTE_DIR]\nReads origin.img in the current trusted local directory. Commands: READ LBA COUNT, QUIT.";
 
 fn invalid() -> io::Error {
     io::Error::new(
@@ -35,8 +35,14 @@ pub(crate) fn run(
     mut input: impl BufRead,
     mut out: impl Write,
 ) -> io::Result<()> {
+    if matches!(args, [help] if help == "--help") {
+        return writeln!(out, "{USAGE}");
+    }
+    let (args, scratch_dir) = match args {
+        [rest @ .., flag, path] if flag == "--cache-dir" => (rest, Some(Path::new(path))),
+        _ => (args, None),
+    };
     let (cache_bytes, mapping, name) = match args {
-        [help] if help == "--help" => return writeln!(out, "{USAGE}"),
         [serve] if serve == "--serve" => (DEFAULT_CACHE_BYTES, Mapping::Direct, "direct"),
         [serve, size, layout] if serve == "--serve" => {
             let size = decimal(size.to_str().ok_or_else(invalid)?)?;
@@ -48,7 +54,8 @@ pub(crate) fn run(
         }
         _ => return Err(invalid()),
     };
-    let mut session = BufferedReadSession::open_with_scratch(dir, cache_bytes, mapping)?;
+    let mut session =
+        BufferedReadSession::open_with_scratch(dir, scratch_dir, cache_bytes, mapping)?;
     emit(
         &mut out,
         json!({"event":"ready","sectors":session.sectors(),"cache_bytes":cache_bytes,"mapping":name}),

@@ -207,3 +207,68 @@ fn a_prior_origin_writer_blocks_ready_and_late_errors_do_not_emit_data() -> io::
     assert!(!images.dir.join(SCRATCH).try_exists()?);
     Ok(())
 }
+
+#[test]
+fn selected_cache_directory_keeps_the_origin_directory_untouched() -> io::Result<()> {
+    let (images, original) = fixture()?;
+    let (other, _) = fixture()?;
+    fs::write(images.dir.join(SCRATCH), b"keep original directory entry")?;
+    let args = [
+        OsString::from("--serve"),
+        OsString::from("--cache-dir"),
+        other.dir.clone().into_os_string(),
+    ];
+    let mut out = Vec::new();
+    let result = read_stream::run(
+        &args,
+        &images.dir,
+        Cursor::new(b"READ 0 1\nQUIT\n"),
+        &mut out,
+    );
+    let sentinel = fs::read(images.dir.join(SCRATCH));
+    fs::remove_file(images.dir.join(SCRATCH))?;
+    result?;
+    assert_eq!(
+        frames(&out)[1]["hex"],
+        original[..512]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    assert_eq!(sentinel?, b"keep original directory entry");
+    assert!(!other.dir.join(SCRATCH).try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn explicit_cache_paths_require_a_drive_and_root_before_any_io() {
+    use crate::cache::buffered_read::explicit_cache_path;
+    use std::path::Path;
+    for path in [
+        "",
+        ".",
+        "relative",
+        r"D:relative",
+        r"\rooted",
+        r"\\server\share\cache",
+        r"\\.\PhysicalDrive0",
+        r"\\?\D:\cache",
+        r"\\?\UNC\server\share\cache",
+        r"D:\base\..\other",
+        r"D:\cache:stream",
+        r"D:\cache.",
+        r"D:\base \cache",
+        r"D:\.. \cache",
+        r"D:\NUL",
+        r"D:\nUl .txt\cache",
+        r"D:\a\CONOUT$",
+        r"D:\COM1",
+        r"D:\lpt³.txt",
+        r"D:\COM¹.txt",
+        r"D:\a?\cache",
+    ] {
+        assert!(!explicit_cache_path(Path::new(path)), "{path}");
+    }
+    assert!(explicit_cache_path(Path::new(r"D:\COM10\file.nul")));
+    assert!(explicit_cache_path(Path::new(r"D:\data cache\一時")));
+}

@@ -18,6 +18,47 @@ fn origin_options() -> OpenOptions {
     options
 }
 
+fn ordinary_cache_component(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    if name.ends_with([' ', '.'])
+        || name.contains(|c: char| {
+            c.is_ascii_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+        })
+    {
+        return false;
+    }
+    // DOS device names also apply before an extension, including superscript port digits.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return false;
+    }
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    !matches!(
+        port,
+        Some("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
+}
+
+/// Caller controls the drive mapping and the complete directory tree during the session.
+pub(super) fn explicit_cache_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        && parts.next() == Some(Component::RootDir)
+        && parts
+            .all(|part| matches!(part, Component::Normal(name) if ordinary_cache_component(name)))
+}
+
 impl BufferedReadSession {
     pub(super) fn open_in(dir: &Path, cache_bytes: u64, mapping: Mapping) -> io::Result<Self> {
         let origin = origin_options().open(dir.join("origin.img"))?;
@@ -34,6 +75,7 @@ impl BufferedReadSession {
     /// Fresh backing for the stdio example; never open an existing cache for writing.
     pub(super) fn open_with_scratch(
         dir: &Path,
+        scratch_dir: Option<&Path>,
         cache_bytes: u64,
         mapping: Mapping,
     ) -> io::Result<Self> {
@@ -53,6 +95,28 @@ impl BufferedReadSession {
         const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const REPARSE_POINT: u32 = 0x400;
         const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+        let normalized;
+        let scratch_dir = if let Some(path) = scratch_dir {
+            if !explicit_cache_path(path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a drive-rooted cache directory",
+                ));
+            }
+            // Check the selected directory itself even with a trailing separator or dot.
+            normalized = path.components().collect::<std::path::PathBuf>();
+            let entry = std::fs::symlink_metadata(&normalized)?;
+            if !entry.is_dir() || entry.file_attributes() & REPARSE_POINT != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cache directory must be an existing ordinary directory",
+                ));
+            }
+            normalized.as_path()
+        } else {
+            dir
+        };
 
         let origin = origin_options()
             .custom_flags(OPEN_REPARSE_POINT)
@@ -74,7 +138,7 @@ impl BufferedReadSession {
             .create_new(true)
             .share_mode(0)
             .custom_flags(DELETE_ON_CLOSE | OPEN_REPARSE_POINT)
-            .open(dir.join("buffered-reader.tmp"))?;
+            .open(scratch_dir.join("buffered-reader.tmp"))?;
         Ok(Self {
             cache: FileCache::with_mapping(origin, scratch, cache_bytes, mapping)?,
         })

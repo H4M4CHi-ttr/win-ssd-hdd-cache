@@ -104,6 +104,83 @@ def check_reparse(exe, directory):
     return "final origin and scratch symlinks rejected"
 
 
+
+def check_separate_cache(exe, directory):
+    # The two roots live on the same test volume. A sentinel catches fallback to cwd.
+    cache = directory / "作業 cache"
+    cache.mkdir()
+    decoy = cache / "origin.img"
+    decoy.write_bytes(b"unused origin")
+    source_scratch = directory / SCRATCH
+    chosen_scratch = cache / SCRATCH
+    source_scratch.write_bytes(b"keep at source")
+    args = ["--serve", "--cache-dir", str(cache)]
+    with Peer(exe, directory, *args) as peer:
+        assert peer.frame() == {"event": "ready", "sectors": 131, "cache_bytes": 8192, "mapping": "direct"}
+        assert write_access(chosen_scratch) == 32
+        for expected in ((2, 0), (2, 2)):
+            peer.send(b"READ 7 2\n")
+            frame = peer.frame()
+            assert (frame["event"], frame["lba"], frame["count"]) == ("data", 7, 2)
+            assert bytes.fromhex(frame["hex"]) == ORIGIN[3584:4608]
+            assert (frame["origin_reads"], frame["cache_read_attempts"]) == expected
+        other = once(exe, directory, args, b"")
+        assert other.returncode != 0 and not other.stdout
+        with tempfile.TemporaryDirectory(dir=directory) as second:
+            with Peer(exe, directory, "--serve", "16384", "two-way", "--cache-dir", second) as independent:
+                assert independent.frame() == {"event": "ready", "sectors": 131, "cache_bytes": 16384, "mapping": "two-way"}
+                assert write_access(Path(second) / SCRATCH) == 32
+                peer.send(b"QUIT\n")
+                assert peer.frame() == {"event": "closed"}
+                peer.finish(0)
+                free_scratch(chosen_scratch)
+                assert write_access(directory / "origin.img") == 32
+                independent.child.stdin.close()
+                assert independent.frame() == {"event": "closed"}
+                independent.finish(0)
+            free_scratch(Path(second) / SCRATCH)
+    assert write_access(directory / "origin.img") == 0
+    assert source_scratch.read_bytes() == b"keep at source" and decoy.read_bytes() == b"unused origin"
+    source_scratch.unlink()  # A fallback to the now free name would succeed.
+    for target in (cache / "absent", decoy):
+        child = once(exe, directory, ["--serve", "--cache-dir", str(target)], b"QUIT\n")
+        assert child.returncode != 0 and not child.stdout and not source_scratch.exists()
+    assert not (cache / "absent").exists()
+    for suffix in (".", " "):
+        response = once(exe, directory, ["--serve", "--cache-dir", str(cache) + suffix], b"QUIT\n")
+        assert response.returncode == 2 and not response.stdout
+        assert not chosen_scratch.exists() and not source_scratch.exists()
+    os.link(directory / "origin.img", chosen_scratch)
+    child = once(exe, directory, args, b"QUIT\n")
+    assert child.returncode != 0 and not child.stdout and not source_scratch.exists()
+    assert chosen_scratch.samefile(directory / "origin.img") and chosen_scratch.read_bytes() == ORIGIN
+    chosen_scratch.unlink()
+    # At maximum valid arity an extra argument must still reach the parser.
+    child = once(exe, directory, ["--serve", "8192", "direct", "--cache-dir", str(cache), "extra"], b"")
+    assert child.returncode == 2 and not child.stdout
+    child = once(exe, directory, args, b"BAD\n")
+    assert child.returncode == 2 and [json.loads(r)["event"] for r in child.stdout.splitlines()] == ["ready"]
+    free_scratch(chosen_scratch)
+    link = directory / "linked cache"
+    try:
+        os.symlink(cache, link, target_is_directory=True)
+    except OSError as exc:
+        if exc.winerror != 1314:
+            raise
+        directory_link = "not exercised (1314)"
+    else:
+        try:
+            for value in (str(link), str(link) + os.sep + "."):
+                response = once(exe, directory, ["--serve", "--cache-dir", value], b"")
+                assert response.returncode == 2 and not response.stdout
+            directory_link = "rejected"
+        finally:
+            link.rmdir()
+    return {"directory_symlink": directory_link, "bytes_per_read": 1024, "origin_then_cache": [[2, 0], [2, 2]],
+            "shared_destination_rejected": True, "independent_destinations_active": 2,
+            "source_sentinel_preserved": True, "failed_destination_no_fallback": True}
+
+
 def main():
     if not __debug__ or os.name != "nt" or len(sys.argv) != 2:
         raise SystemExit("usage: python check_example.py <built Windows buffered-image-reader.exe> (no -O)")
@@ -141,6 +218,8 @@ def main():
                 results[policy] = {"data_bytes_checked": 2048, "counters": counters,
                                    "active_writer_error": 32, "after_close_writer_error": 0,
                                    "concurrent_start_rejected": True, "closed_and_name_reusable": True}
+
+        results["separate_cache"] = check_separate_cache(exe, directory)
 
         layout_counts = {}
         for size, policy, wanted in (("8192", "direct", (4, 0)), ("8192", "two-way", (2, 2)), ("16384", "direct", (2, 2))):
