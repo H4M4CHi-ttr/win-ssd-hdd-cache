@@ -496,3 +496,6 @@ mod workload_checks;
 
 #[path = "capacity_checks.rs"]
 mod capacity_checks;
+
+#[path = "mapping_checks.rs"]
+mod mapping_checks;
