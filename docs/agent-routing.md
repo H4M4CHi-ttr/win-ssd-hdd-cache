@@ -35,7 +35,7 @@
 4. 一つのbranch/PRで一つの独立受入単位を扱う。共有manifestの追加は短い統合順で直列化する。
 5. 下位依存にないscopeを発見したら、関連Issueを追加/更新してレビューする。隠れた前提を作らない。
 
-製品driverは未実装。host基盤とD02はmain統合済み。D01は資料調査まで統合済みで、実traceと受入は別承認のWindows lab待ち。次のreadyはbacklogの依存・受入状態を正本とする。二OS host試験はhost課題の受入gateであり、kernel runtime/実機の未実施は必ず明記する。
+製品driverは未実装。host基盤とD02はmain統合済み。D01には[隔離Windowsでの限定証拠](contracts/io-coverage.md)がある。捕捉位置の採択とD01全体の受入は未完。次のreadyはbacklogの依存・受入状態を正本とする。二OS host試験はhost課題の受入gateであり、kernel runtime/実機の未実施は必ず明記する。
 
 ## 3. Luna課題の標準完了条件
 
