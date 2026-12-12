@@ -64,6 +64,8 @@ The Windows buffered reader requests the same stop on the first cache-file seek,
 
 The Windows stdio example also has an [explicit cold restart](client-stdio/README.md#restart-with-an-empty-cache) option. After all previous work has ended and the scratch file has been released, the reader can create a fresh backing while holding the same read-only origin. Failure preserves origin-only reads. The existing-file constructor offers no restart. This ordinary-file experiment does not establish physical device ownership or a Windows driver restart protocol.
 
+To [start without a scratch file](client-stdio/README.md#start-with-the-cache-off), pass `--start-cache-off` to the Windows reader. This lets an inactive reader serve origin data while a different reader owns the cache name. It must request a fresh cache explicitly after the other reader has released it.
+
 ## Buffered reads with a stable origin on Windows
 
 Holding a read-only file handle alone does not prevent a different handle from writing the origin. A CRC over the cached copy cannot detect a change to the origin behind that copy.

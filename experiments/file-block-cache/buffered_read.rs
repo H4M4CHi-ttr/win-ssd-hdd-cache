@@ -1,7 +1,6 @@
-//! Windows buffered reads from two existing files in a caller-controlled local fixture directory.
+//! Protected Windows buffered reads from an ordinary file in a caller-controlled directory.
 use super::{
-    CacheFile, ColdStorage, Counts, FileCache, Mapping, SectorOp, SectorReply, background::Worker,
-    backing_key,
+    ColdStorage, Counts, FileCache, Mapping, SectorOp, SectorReply, background::Worker, backing_key,
 };
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -12,6 +11,13 @@ const FILE_SHARE_READ: u32 = 1;
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const REPARSE_POINT: u32 = 0x400;
 type FileKey = (u64, u128);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Startup {
+    Active,
+    Restartable,
+    Off,
+}
 
 struct Restart {
     directory: PathBuf,
@@ -128,7 +134,7 @@ impl BufferedReadSession {
         scratch_dir: Option<&Path>,
         cache_bytes: u64,
         mapping: Mapping,
-        allow_restart: bool,
+        startup: Startup,
     ) -> io::Result<Self> {
         use std::path::{Component, Prefix};
 
@@ -179,14 +185,18 @@ impl BufferedReadSession {
                 "origin.img must be a nonempty ordinary image of whole sectors",
             ));
         }
-        let guard = allow_restart
+        let guard = (startup != Startup::Active)
             .then(|| check_directory(scratch_dir))
             .transpose()?;
         let restart = if let Some((_, directory_key)) = &guard {
+            let origin_key = backing_key(&origin, &m)?;
+            if origin_key.1 == 0 {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
             Some(Restart {
                 directory: scratch_dir.to_owned(),
                 directory_key: *directory_key,
-                origin_key: backing_key(&origin, &m)?,
+                origin_key,
                 cache_bytes,
                 mapping,
                 background: false,
@@ -194,11 +204,15 @@ impl BufferedReadSession {
         } else {
             None
         };
-        let scratch = create_scratch(scratch_dir)?;
+        let cache = if startup == Startup::Off {
+            // Deliberately do not probe or create the scratch name.
+            FileCache::origin_only(origin, m.len())
+        } else {
+            FileCache::with_mapping(origin, create_scratch(scratch_dir)?, cache_bytes, mapping)?
+        };
         drop(guard);
         Ok(Self {
-            cache: FileCache::with_mapping(origin, scratch, cache_bytes, mapping)?
-                .with_io_error_bypass(),
+            cache: cache.with_io_error_bypass(),
             restart,
         })
     }
@@ -221,10 +235,7 @@ impl BufferedReadSession {
             return Err(io::ErrorKind::Unsupported.into());
         };
         let cache = &mut self.cache;
-        if !matches!(cache.cache, CacheFile::Off)
-            || cache.pending.is_some()
-            || cache.background.is_some()
-        {
+        if !cache.stopped_and_idle() {
             return Ok(false);
         }
         let origin = cache.origin.metadata()?;
@@ -247,11 +258,7 @@ impl BufferedReadSession {
         let worker = plan.background.then(start).transpose()?;
         // The guarded origin, error policy, counters and read mode never move.
         // No fallible operation remains once the fresh state becomes visible.
-        cache.visible = storage.visible;
-        cache.checksums = storage.checksums;
-        cache.victim_way = storage.victim_way;
-        cache.background = worker;
-        cache.cache = CacheFile::Active(storage.file);
+        cache.install_storage(storage, worker);
         Ok(true)
     }
 
@@ -276,11 +283,18 @@ impl BufferedReadSession {
     }
 
     pub(super) fn enable_background(&mut self) -> io::Result<()> {
-        self.cache.enable_background()?;
+        // While starting off, remember the policy without creating a worker.
+        if !(self.cache.stopped_and_idle() && self.restart.is_some()) {
+            self.cache.enable_background()?;
+        }
         if let Some(plan) = &mut self.restart {
             plan.background = true;
         }
         Ok(())
+    }
+
+    pub(super) fn background_requested(&self) -> bool {
+        self.background_enabled() || self.restart.as_ref().is_some_and(|plan| plan.background)
     }
 
     pub(super) fn background_enabled(&self) -> bool {

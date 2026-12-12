@@ -191,7 +191,7 @@ fn blocked_background_write_allows_data_and_holds_both_handles_through_all_exits
             None,
             8192,
             Mapping::Direct,
-            false,
+            crate::cache::buffered_read::Startup::Active,
         )?;
         let (began, writing) = sync_channel(1);
         let (release, go) = sync_channel(1);
@@ -659,8 +659,13 @@ fn a_grouped_cache_error_discards_the_prefix_before_emitting_data() -> io::Resul
     use crate::cache::buffered_read::BufferedReadSession;
     let (images, origin) = fixture()?;
     for fail_origin in [false, true] {
-        let mut session =
-            BufferedReadSession::open_with_scratch(&images.dir, None, 8192, Mapping::Direct, true)?;
+        let mut session = BufferedReadSession::open_with_scratch(
+            &images.dir,
+            None,
+            8192,
+            Mapping::Direct,
+            crate::cache::buffered_read::Startup::Restartable,
+        )?;
         session.enable_read_coalescing();
         assert_eq!(session.read_sectors(0, 16)?, origin);
         // The first requested sector is still readable but the second line is short.

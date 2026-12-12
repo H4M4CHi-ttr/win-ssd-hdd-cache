@@ -316,19 +316,40 @@ impl FileCache {
         mapping: Mapping,
     ) -> io::Result<Self> {
         let storage = ColdStorage::prepare(&origin, cache, cache_bytes, mapping)?;
-        Ok(Self {
+        let mut session = Self::origin_only(origin, storage.capacity);
+        session.install_storage(storage, None);
+        Ok(session)
+    }
+
+    fn origin_only(origin: File, capacity: u64) -> Self {
+        Self {
             background: None,
             origin,
-            cache: CacheFile::Active(storage.file),
+            cache: CacheFile::Off,
             bypass_on_io_error: false,
             grouping: ReadGrouping::Default,
-            capacity: storage.capacity,
-            visible: storage.visible,
-            checksums: storage.checksums,
-            victim_way: storage.victim_way,
+            capacity,
+            visible: Vec::new(),
+            checksums: Vec::new(),
+            victim_way: Vec::new(),
             pending: None,
             counts: Counts::default(),
-        })
+        }
+    }
+
+    fn stopped_and_idle(&self) -> bool {
+        matches!(self.cache, CacheFile::Off) && self.pending.is_none() && self.background.is_none()
+    }
+
+    // Preparation must have finished before the new state is made visible.
+    fn install_storage(&mut self, storage: ColdStorage, worker: Option<Box<background::Worker>>) {
+        debug_assert!(self.stopped_and_idle());
+        debug_assert_eq!(storage.capacity, self.capacity);
+        self.visible = storage.visible;
+        self.checksums = storage.checksums;
+        self.victim_way = storage.victim_way;
+        self.background = worker;
+        self.cache = CacheFile::Active(storage.file);
     }
 
     // The guarded reader opts out of retrying a failing cache. The lower-level

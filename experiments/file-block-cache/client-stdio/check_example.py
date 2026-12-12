@@ -539,6 +539,64 @@ def check_cold_restart(exe, directory):
     return results
 
 
+def check_start_cache_off(exe, directory):
+    """A reader waiting for a busy cache name must never displace the active reader."""
+    origin = directory / "origin.img"
+    with tempfile.TemporaryDirectory(prefix="cache owner ", dir=directory) as folder:
+        scratch = Path(folder) / SCRATCH
+        active = ["--serve", "65536", "two-way", "--coalesce-reads", "--cache-dir", folder]
+        off = ["--serve", "65536", "two-way", "--background-fill", "--coalesce-reads",
+               "--start-cache-off", "--cache-dir", folder]
+
+        def read(peer, expected, pending=False):
+            peer.send(b"READ 0 128\n")
+            row = peer.frame()
+            assert row["event"] == "data" and bytes.fromhex(row["hex"]) == ORIGIN[:65536]
+            assert (row["origin_reads"], row["cache_read_attempts"], row["cache_hit_lines"]) == expected
+            assert row.get("fill_pending", False) is pending
+
+        # Starting off must leave even an available scratch name untouched.
+        with Peer(exe, directory, *off) as standby:
+            assert standby.frame()["cache_active"] is False
+            read(standby, (1, 0, 0))
+            assert not scratch.exists() and write_access(origin) == 32
+            with Peer(exe, directory, *active) as first:
+                assert first.frame()["event"] == "ready"
+                read(first, (1, 0, 0))
+                assert write_access(scratch) == 32
+                blocked = once(exe, directory, active, b"QUIT\n")
+                assert blocked.returncode != 0 and not blocked.stdout
+                # A second inactive process can still start with the same destination.
+                with Peer(exe, directory, *off) as other:
+                    assert other.frame()["cache_active"] is False
+                    read(other, (1, 0, 0))
+                    other.send(b"QUIT\n")
+                    assert other.frame() == {"event": "closed"}
+                    other.finish(0)
+                standby.send(b"CACHE-ON\n")
+                assert standby.frame() == {"event": "cache_on_rejected", "reason": "unavailable"}
+                read(standby, (2, 0, 0))
+                read(first, (1, 1, 16))
+                first.send(b"QUIT\n")
+                assert first.frame() == {"event": "closed"}
+                first.finish(0)
+            assert not scratch.exists() and write_access(origin) == 32
+            read(standby, (3, 0, 0))
+            assert not scratch.exists()
+            standby.send(b"CACHE-ON\n")
+            assert standby.frame() == {"event": "cache_on", "cold": True}
+            read(standby, (4, 0, 0), pending=True)
+            standby.send(b"WAIT-FILL\n")
+            assert standby.frame() == {"event": "fill_idle"}
+            read(standby, (4, 1, 16))
+            standby.send(b"QUIT\n")
+            assert standby.frame() == {"event": "closed"}
+            standby.finish(0)
+        assert not scratch.exists() and write_access(origin) == 0 and origin.read_bytes() == ORIGIN
+    return {"busy_name_rejected": True, "owner_hot_lines": 16, "inactive_reads": 3,
+            "first_new_read_hits": 0, "second_new_read_hits": 16}
+
+
 def main():
     if not __debug__ or os.name != "nt" or len(sys.argv) != 2:
         raise SystemExit("usage: python check_example.py <built Windows buffered-image-reader.exe> (no -O)")
@@ -587,6 +645,7 @@ def main():
         results["coalesced"] = check_coalesced(exe, directory)
         results["grouped_hits"] = check_grouped_hits(exe, directory)
         results["cold_restart"] = check_cold_restart(exe, directory)
+        results["start_cache_off"] = check_start_cache_off(exe, directory)
 
         layout_counts = {}
         for size, policy, wanted in (("8192", "direct", (4, 0)), ("8192", "two-way", (2, 2)), ("16384", "direct", (2, 2))):

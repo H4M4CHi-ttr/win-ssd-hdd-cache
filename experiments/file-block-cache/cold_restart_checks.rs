@@ -3,6 +3,117 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn start_cache_off_owns_no_worker_or_storage_until_activation() -> io::Result<()> {
+    use crate::cache::buffered_read::Startup;
+    let (images, old) = fixture()?;
+    let mut s = BufferedReadSession::open_with_scratch(
+        &images.dir,
+        None,
+        8192,
+        Mapping::TwoWayLru,
+        Startup::Off,
+    )?;
+    s.enable_background()?;
+    assert!(s.background_requested());
+    for _ in 0..2 {
+        s.wait_fill();
+        let state = s.test_state();
+        assert!(state.stopped_and_idle());
+        assert_eq!(state.visible.capacity(), 0);
+        assert_eq!(state.checksums.capacity(), 0);
+        assert_eq!(state.victim_way.capacity(), 0);
+        assert!(!images.dir.join(SCRATCH).try_exists()?);
+        assert_eq!(s.read_sectors(0, 16)?, old);
+        assert_eq!(s.counts().cache_reads, 0);
+        assert!(s.restart_cache()?);
+        assert!(s.background_enabled());
+        assert_eq!(s.test_cache_file()?.metadata()?.len(), 0);
+        assert_eq!(s.read_sectors(0, 16)?, old);
+        s.stop_cache()?;
+    }
+    assert_eq!(s.counts().origin_reads, 4);
+    Ok(())
+}
+
+#[test]
+fn start_cache_off_reads_even_while_the_scratch_name_is_occupied() -> io::Result<()> {
+    let (images, original) = fixture()?;
+    let mut owner = images.open("cache.img", true, true)?;
+    owner.write_all(b"prior cache owner")?;
+    let scratch = images.dir.join(SCRATCH);
+    fs::hard_link(images.dir.join("cache.img"), &scratch)?;
+    let args = [
+        "--serve",
+        "8192",
+        "two-way",
+        "--background-fill",
+        "--coalesce-reads",
+        "--start-cache-off",
+    ];
+    let commands = b"WAIT-FILL\nREAD 7 2\nCACHE-ON\nREAD 7 2\nREAD-ONCE 7 2\nCACHE-OFF\nQUIT\n";
+    let (r, out) = invoke(&images, &args, commands);
+    let untouched = fs::read(&scratch)?;
+    fs::remove_file(&scratch)?;
+    r?;
+    assert_eq!(&untouched[..17], b"prior cache owner");
+    assert_eq!(untouched.len(), 8192);
+    let f = frames(&out);
+    assert_eq!(f.len(), 8);
+    assert_eq!(
+        f[0],
+        json!({"event":"ready","cache_bytes":8192,"sectors":16,"mapping":"two-way",
+        "allow_cold_restart":true,"cache_active":false,"background_fill":true,
+        "coalesce_hits":true,"coalesce_misses":true})
+    );
+    assert_eq!(f[1], json!({"event":"fill_idle"}));
+    assert_eq!(
+        f[3],
+        json!({"event":"cache_on_rejected","reason":"unavailable"})
+    );
+    for (i, reads) in [(2, 1), (4, 2), (5, 3)] {
+        let hex: String = original[3584..4608]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            f[i],
+            json!({"event":"data","lba":7,"count":2,"hex":hex,
+            "origin_reads":reads,"cache_read_attempts":0,"cache_hit_lines":0,"fill_pending":false})
+        );
+    }
+    assert_eq!(f[6], json!({"event":"cache_off"}));
+    assert_eq!(f[7], json!({"event":"closed"}));
+    assert_eq!(fs::read(images.dir.join("origin.img"))?, original);
+    Ok(())
+}
+
+#[test]
+fn start_cache_off_still_checks_options_budget_geometry_and_writer_exclusion() -> io::Result<()> {
+    let (images, _) = fixture()?;
+    for args in [
+        vec!["--serve", "--start-cache-off", "--allow-cold-restart"],
+        vec!["--serve", "--allow-cold-restart", "--start-cache-off"],
+        vec!["--serve", "--start-cache-off", "--start-cache-off"],
+        vec!["--serve", "0", "direct", "--start-cache-off"],
+        vec!["--serve", "--start-cache-off", "--cache-dir", "relative"],
+    ] {
+        let (result, out) = invoke(&images, &args, b"QUIT\n");
+        assert!(result.is_err() && out.is_empty());
+    }
+    let args = ["--serve", "--start-cache-off"];
+    let writer = images.open("origin.img", true, true)?;
+    let (r, out) = invoke(&images, &args, b"READ 0 1\n");
+    assert_eq!(r.unwrap_err().raw_os_error(), Some(32));
+    assert!(out.is_empty());
+    writer.set_len(513)?;
+    drop(writer);
+    let (r, out) = invoke(&images, &args, b"READ 0 1\n");
+    assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(out.is_empty() && !images.dir.join(SCRATCH).try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn cold_restart_does_not_reuse_tags_or_reset_counts() -> io::Result<()> {
     let (images, original) = fixture()?;
     let hex: String = original.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -81,7 +192,13 @@ fn cold_restart_is_opt_in_and_takes_no_path_or_mode() -> io::Result<()> {
 use crate::cache::buffered_read::BufferedReadSession;
 
 fn restartable(images: &Images) -> io::Result<BufferedReadSession> {
-    BufferedReadSession::open_with_scratch(&images.dir, None, 8192, Mapping::TwoWayLru, true)
+    BufferedReadSession::open_with_scratch(
+        &images.dir,
+        None,
+        8192,
+        Mapping::TwoWayLru,
+        crate::cache::buffered_read::Startup::Restartable,
+    )
 }
 
 #[test]

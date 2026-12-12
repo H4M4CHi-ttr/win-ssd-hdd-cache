@@ -1,5 +1,5 @@
 //! Bounded stdio protocol for the Windows ordinary-file example.
-use super::buffered_read::BufferedReadSession;
+use super::buffered_read::{BufferedReadSession, Startup};
 use super::{Counts, DEFAULT_CACHE_BYTES, Mapping};
 use serde_json::json;
 use std::ffi::OsString;
@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
 const MAX_LINE: u64 = 64; // Includes LF (and CR when present).
-const USAGE: &str = "buffered-image-reader --serve [CACHE_BYTES direct|two-way] [--background-fill] [--coalesce-misses|--coalesce-reads] [--allow-cold-restart] [--cache-dir ABSOLUTE_DIR]\nReads origin.img in the current trusted local directory. Commands: READ LBA COUNT, READ-ONCE LBA COUNT, CACHE-OFF, QUIT. Background mode also accepts WAIT-FILL. With --allow-cold-restart, CACHE-ON can reopen a stopped cache cold.";
+const USAGE: &str = "buffered-image-reader --serve [CACHE_BYTES direct|two-way] [--background-fill] [--coalesce-misses|--coalesce-reads] [--allow-cold-restart|--start-cache-off] [--cache-dir ABSOLUTE_DIR]\nReads origin.img in the current trusted local directory. Commands: READ LBA COUNT, READ-ONCE LBA COUNT, CACHE-OFF, QUIT. Background mode also accepts WAIT-FILL. --start-cache-off defers scratch creation. Both restart options allow CACHE-ON after a complete stop.";
 
 fn invalid() -> io::Error {
     io::Error::new(
@@ -50,9 +50,10 @@ pub(crate) fn run(
         [rest @ .., flag, path] if flag == "--cache-dir" => (rest, Some(Path::new(path))),
         _ => (args, None),
     };
-    let (args, restart) = match args {
-        [rest @ .., flag] if flag == "--allow-cold-restart" => (rest, true),
-        _ => (args, false),
+    let (args, startup) = match args {
+        [rest @ .., flag] if flag == "--allow-cold-restart" => (rest, Startup::Restartable),
+        [rest @ .., flag] if flag == "--start-cache-off" => (rest, Startup::Off),
+        _ => (args, Startup::Active),
     };
     let (args, grouping) = match args {
         [rest @ .., flag] if flag == "--coalesce-reads" => (rest, super::ReadGrouping::Reads),
@@ -76,7 +77,7 @@ pub(crate) fn run(
         _ => return Err(invalid()),
     };
     let mut session =
-        BufferedReadSession::open_with_scratch(dir, scratch_dir, cache_bytes, mapping, restart)?;
+        BufferedReadSession::open_with_scratch(dir, scratch_dir, cache_bytes, mapping, startup)?;
     let mut ready = json!({"event":"ready","sectors":session.sectors(),"cache_bytes":cache_bytes,"mapping":name});
     if background {
         session.enable_background()?;
@@ -93,8 +94,11 @@ pub(crate) fn run(
     if grouping != super::ReadGrouping::Default {
         ready["coalesce_misses"] = json!(true);
     }
-    if restart {
+    if session.restart_allowed() {
         ready["allow_cold_restart"] = json!(true);
+    }
+    if startup == Startup::Off {
+        ready["cache_active"] = json!(false);
     }
     emit(&mut out, ready)?;
     serve(session, input, out)
@@ -105,7 +109,7 @@ pub(super) fn serve(
     mut input: impl BufRead,
     mut out: impl Write,
 ) -> io::Result<()> {
-    let background = session.background_enabled();
+    let background = session.background_requested();
     let mut line = Vec::with_capacity(MAX_LINE as usize + 1);
     loop {
         line.clear();

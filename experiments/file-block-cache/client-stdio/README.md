@@ -2,7 +2,7 @@
 
 This opt-in Windows Cargo example serves ordinary buffered reads from one protected session. It opens the existing `origin.img` in the process's **current working directory** for read access. Choose a trusted local directory you control and a nonempty ordinary image whose length is a multiple of 512 bytes. The final origin component cannot be a reparse point. This is not a validator for untrusted directory trees, remote drive mappings or changing ancestor links.
 
-The reader creates `buffered-reader.tmp` exclusively in the current directory by default. With `--cache-dir`, it creates the file only in the selected directory. An existing entry, including a hard link to the origin, makes startup fail. The newly created handle is passed straight to the cache with Windows delete-on-close; the program does not remove a file later by its name. The previous experiment's `cache.img` is not used. Only the scratch directory needs to permit file creation. A missing, occupied or unusable destination makes startup fail before `ready`. The reader never creates a directory or retries in another location.
+The scratch file is `buffered-reader.tmp` in the current directory, or in the directory selected with `--cache-dir`. By default the reader must create it exclusively before `ready`. With `--start-cache-off` it waits for `CACHE-ON` before trying to create it. Both paths refuse to replace an existing entry, including a hard link to the origin. Windows deletes only the scratch file created by the reader when its handle closes. The reader never removes a file by name, opens `cache.img`, creates a directory or tries a different destination.
 
 ## Run
 
@@ -133,9 +133,21 @@ QUIT
 
 After the complete `cache_off` response the reader has closed its cache handle. It keeps the same origin handle and sharing restrictions until the session ends. In the example the counters are `(1, 0)`, `(1, 2)` and `(2, 2)`. By default each subsequent valid `READ` or `READ-ONCE` goes to the origin, even if another file appears at the old scratch path. Repeating `CACHE-OFF` is harmless. The command never authorizes changes to the protected origin or removal of a storage device.
 
+## Start with the cache off
+
+Use `--start-cache-off` instead of `--allow-cold-restart` to defer cache creation. The session still requires a readable, trusted directory for its identity check, a valid cache budget and an ordinary protected origin. It does not open the scratch name, allocate the cache tables or start a fill worker until you explicitly request `CACHE-ON`. There is no automatic fallback on a normal startup error.
+
+```powershell
+& $reader --serve 65536 two-way --background-fill --coalesce-reads --start-cache-off
+```
+
+The ready frame includes `"cache_active":false` and `"allow_cold_restart":true`. The size, layout and background option describe the next activation. Both read commands use the origin directly. `WAIT-FILL` in background mode has no work to collect.
+
+If another reader holds the scratch name, a `CACHE-ON` attempt returns `cache_on_rejected` with reason `unavailable`. The active reader keeps its cache. When it exits, the waiting reader stays on the origin until you send a new `CACHE-ON`. Activation always starts empty.
+
 ## Restart with an empty cache
 
-To allow a restart, put `--allow-cold-restart` after any `--background-fill` and grouping flags, before `--cache-dir`. Without this option, `CACHE-ON` remains an invalid command. The option also requires permission to open the scratch directory for reading and query its file ID.
+To allow a restart, put `--allow-cold-restart` after any `--background-fill` and grouping flags, before `--cache-dir`. Without either startup option, `CACHE-ON` remains an invalid command. The option also requires permission to open the scratch directory for reading and query its file ID.
 
 ```powershell
 & $reader --serve 8192 two-way --background-fill --coalesce-misses --allow-cold-restart
@@ -170,7 +182,7 @@ Standard input is a stream of LF- or CRLF-terminated ASCII records, at most 64 b
 
 | Event | Meaning |
 |---|---|
-| `ready` | The guarded origin and fresh cache are open. `sectors`, `cache_bytes` and `mapping` describe the session. Only readers started with the restart option include `"allow_cold_restart":true`. |
+| `ready` | The reader holds the protected origin. `sectors`, `cache_bytes` and `mapping` describe the session. Both restart options report `"allow_cold_restart":true`. Only `--start-cache-off` reports `"cache_active":false` and defers creating the cache. |
 | `cache_off` | The cache handle is released. Origin reads remain available. |
 | `cache_on` | `"cold":true` confirms a fresh scratch file and empty cache. |
 | `cache_on_rejected` | `not_stopped` leaves the active or pending state unchanged. `unavailable` leaves the cache off. |
@@ -187,4 +199,4 @@ cargo test --locked --offline -p cache-model --test file_block_cache read_stream
 python -B experiments/file-block-cache/client-stdio/check_example.py $reader
 ```
 
-The second command launches the actual executable, uses only new synthetic fixtures, compares response bytes with the original image, and checks origin sharing, fresh-name refusal, cleanup and both cache mappings. It terminates one of its own child processes to check handle cleanup on exit. It also checks two scratch destinations on the same test volume, an occupied destination, readback from the original directory, and preservation of pre-existing entries. It also replaces the stopped cache directory, occupies the scratch name with a sentinel and an origin hard link, and exercises repeated cold starts. These are local ordinary-file results.
+The second command launches the actual executable on synthetic fixtures. It checks response bytes, origin sharing, destination ownership and cleanup, including termination of one of its own children. It tests both layouts, two scratch directories on the same volume, replacement of a stopped directory, occupied names and hard links. In the multi-process case it verifies that an inactive reader does not displace the active cache owner and must explicitly start cold when the name becomes free.
