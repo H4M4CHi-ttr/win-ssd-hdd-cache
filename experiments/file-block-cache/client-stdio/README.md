@@ -115,6 +115,8 @@ The first response reports one origin read and `"fill_pending":true`. The worker
 
 A normal `READ` checks for completion without waiting. If the worker still owns the scratch file, the request reads the requested sectors from the origin and queues no further work. `READ-ONCE` always uses the origin and leaves any pending completion for a later command. One batch may skip lines when two fills compete for the same physical slot.
 
+Combining `--background-fill` with `--coalesce-reads` also groups cache writes for consecutive reserved slots. The maximum per write is 64 KiB. A gap or a short tail starts a separate write. Visibility still waits for completion of the entire batch. A partly successful batch cannot publish even its completed prefix.
+
 Only this mode adds `"background_fill":true` to the ready frame, adds `fill_pending` to data frames, and accepts `WAIT-FILL`. A failed background write stops cache use. The first successful response that collects the failure carries `"cache_off_reason":"write_error"`, including a `fill_idle`, `cache_off` or `closed` response. The earlier origin data remains valid. After cache use stops, `WAIT-FILL` is harmless.
 
 `CACHE-OFF`, `QUIT` and clean EOF finish the pending work before acknowledging release. Malformed input or an output error also joins the worker during cleanup. A hung file operation can delay a wait or close indefinitely. This experiment makes no physical latency or device cancellation guarantee.

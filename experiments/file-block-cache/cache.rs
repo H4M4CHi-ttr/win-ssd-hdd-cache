@@ -534,7 +534,7 @@ impl FileCache {
         // The count check above guarantees a nonempty, end-exclusive range.
         let first_block = range.start / BLOCK_BYTES as u64;
         let last_block = (range.end - 1) / BLOCK_BYTES as u64;
-        let mut batch = Vec::new();
+        let mut batch = background::Batch::default();
         // Preserve the original single-allocation cold path for both modes.
         if first_block < last_block
             && range.start.is_multiple_of(BLOCK_BYTES as u64)
@@ -624,7 +624,7 @@ impl FileCache {
         first: u64,
         end: u64,
         request_last: u64,
-        batch: &mut Vec<background::Line>,
+        batch: &mut background::Batch,
     ) -> io::Result<Vec<u8>> {
         let (offset, _) = self.block_range(first)?;
         let (last_offset, tail) = self.block_range(end)?;
@@ -707,7 +707,7 @@ impl FileCache {
     }
 
     fn read_block(&mut self, block: u64) -> io::Result<BlockRead> {
-        let mut batch = Vec::new();
+        let mut batch = background::Batch::default();
         let reply = self.read_block_through(block, block, &mut batch)?;
         self.submit_fills(batch);
         Ok(reply)
@@ -725,7 +725,7 @@ impl FileCache {
         &mut self,
         block: u64,
         last_block: u64,
-        batch: &mut Vec<background::Line>,
+        batch: &mut background::Batch,
     ) -> io::Result<BlockRead> {
         let (offset, length) = self.block_range(block)?;
         self.collect_fills(false);

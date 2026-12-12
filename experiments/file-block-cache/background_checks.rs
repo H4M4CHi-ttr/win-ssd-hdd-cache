@@ -6,6 +6,9 @@ use std::time::Duration;
 const LIMIT: Duration = Duration::from_secs(10);
 const LAYOUTS: [Mapping; 2] = [Mapping::Direct, Mapping::TwoWayLru];
 
+#[path = "fill_run_checks.rs"]
+mod fill_run_checks;
+
 #[test]
 fn rejected_or_one_time_reads_never_collect_a_pending_reply() -> io::Result<()> {
     let expected = bytes(18 * 4096);

@@ -1,21 +1,99 @@
 //! One optional, bounded transfer for the ordinary-file reader.
 //! The worker owns the cache file during a write. Only the caller owns tags.
 
-use super::{CacheFile, FileCache, line_checksum, write_cache_line};
+use super::{BLOCK_BYTES, CacheFile, FileCache, ReadGrouping, line_checksum, write_cache_line};
 use std::fs::File;
 use std::io;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread::{self, JoinHandle};
 
-pub(super) struct Line {
+const PER_IO: usize = 65536 / BLOCK_BYTES;
+const MAX_LINES: usize = PER_IO + 1;
+
+struct Line {
     block: u64,
     slot: usize,
-    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(super) struct Batch {
+    // Logical request order. Only the final entry may be short.
+    lines: Vec<Line>,
+    payload: Vec<u8>,
+}
+
+impl Batch {
+    fn push(&mut self, line: Line, bytes: &[u8], remaining: usize) -> io::Result<()> {
+        // Reserve once. Appending the 17th line must not double a 64 KiB Vec.
+        if self.lines.is_empty() {
+            let count = remaining.min(MAX_LINES);
+            self.lines
+                .try_reserve_exact(count)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            self.payload
+                .try_reserve_exact(count * BLOCK_BYTES)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        }
+        debug_assert!(self.lines.len() < MAX_LINES && self.lines.len() < self.lines.capacity());
+        debug_assert_eq!(self.payload.len(), self.lines.len() * BLOCK_BYTES);
+        debug_assert!(!bytes.is_empty() && bytes.len() <= BLOCK_BYTES);
+        debug_assert!(self.payload.len() + bytes.len() <= self.payload.capacity());
+        self.lines.push(line);
+        self.payload.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_to(
+        mut self,
+        file: &mut File,
+        group: bool,
+        write: &mut impl FnMut(&mut File, usize, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !group {
+            for (line, bytes) in self.lines.iter().zip(self.payload.chunks(BLOCK_BYTES)) {
+                write(file, line.slot, bytes)?;
+            }
+            return Ok(());
+        }
+        // Reservations stay with the caller in logical order. Reorder only
+        // the worker's private full lines, with at most one swap per position.
+        let (blocks, tail) = self.payload.as_chunks_mut::<BLOCK_BYTES>();
+        let (lines, short) = self.lines.split_at_mut(blocks.len());
+        for i in 0..lines.len() {
+            let mut next = i;
+            for j in i + 1..lines.len() {
+                if lines[j].slot < lines[next].slot {
+                    next = j;
+                }
+            }
+            if next != i {
+                lines.swap(i, next);
+                blocks.swap(i, next);
+            }
+        }
+        let mut start = 0;
+        while start < lines.len() {
+            let mut end = start + 1;
+            while end < lines.len()
+                && end - start < PER_IO
+                && lines[end].slot == lines[end - 1].slot + 1
+            {
+                end += 1;
+            }
+            write(file, lines[start].slot, blocks[start..end].as_flattened())?;
+            start = end;
+        }
+        if let Some(line) = short.first() {
+            write(file, line.slot, tail)?;
+        }
+        Ok(())
+    }
 }
 
 struct Transfer {
     file: File,
-    lines: Vec<Line>,
+    batch: Batch,
+    group: bool,
 }
 
 // These permissions live on the calling thread, including after the worker
@@ -57,13 +135,12 @@ impl Worker {
             .name("file-cache-fill".into())
             .spawn(move || {
                 for mut transfer in work {
-                    let result = transfer
-                        .lines
-                        .iter()
-                        .try_for_each(|line| write(&mut transfer.file, line.slot, &line.bytes));
-                    // Returning the file admits the next batch. Release all
-                    // payload bytes before making this completion observable.
-                    drop(transfer.lines);
+                    // write_to consumes the batch. Drop its private payload before
+                    // sending the reply which admits the next transfer.
+                    let result =
+                        transfer
+                            .batch
+                            .write_to(&mut transfer.file, transfer.group, &mut write);
                     let reply = result.map(|()| transfer.file);
                     if done.send(reply).is_err() {
                         break;
@@ -134,7 +211,7 @@ impl FileCache {
 
     pub(super) fn fill_or_queue(
         &mut self,
-        batch: &mut Vec<Line>,
+        batch: &mut Batch,
         block: u64,
         last_block: u64,
         preferred: usize,
@@ -153,23 +230,21 @@ impl FileCache {
         }
         // A 128-sector request intersects at most 17 lines. No physical way
         // may be written twice in this batch, even on wrap or a singleton set.
-        let free =
-            |slot: &usize| !needed_later(*slot) && !batch.iter().any(|line| line.slot == *slot);
+        let free = |slot: &usize| {
+            !needed_later(*slot) && !batch.lines.iter().any(|line| line.slot == *slot)
+        };
         if let Some(slot) = std::iter::once(preferred)
             .chain(self.set_slots(block))
             .find(free)
         {
-            batch.push(Line {
-                block,
-                slot,
-                bytes: bytes.to_vec(),
-            });
+            let remaining = (last_block - block + 1).min(self.visible.len() as u64) as usize;
+            batch.push(Line { block, slot }, bytes, remaining)?;
         }
         Ok(())
     }
 
-    pub(super) fn submit_fills(&mut self, batch: Vec<Line>) {
-        if batch.is_empty() {
+    pub(super) fn submit_fills(&mut self, batch: Batch) {
+        if batch.lines.is_empty() {
             return;
         }
         // A later line in the same request may already have triggered bypass.
@@ -182,16 +257,17 @@ impl FileCache {
         // One exclusive borrow covers the first origin sample through this
         // handoff. All subsequent origin writes can revoke these permissions.
         debug_assert!(worker.reservations.is_empty());
-        for line in &batch {
+        for (line, bytes) in batch.lines.iter().zip(batch.payload.chunks(BLOCK_BYTES)) {
             self.visible[line.slot] = None;
             worker.reservations.push(Reservation {
                 block: line.block,
                 slot: line.slot,
-                checksum: line_checksum(line.block, &line.bytes),
+                checksum: line_checksum(line.block, bytes),
             });
         }
         let sender = worker.input.as_ref().expect("live worker");
-        if sender.try_send(Transfer { file, lines: batch }).is_err() {
+        let group = self.grouping == ReadGrouping::Reads;
+        if sender.try_send(Transfer { file, batch, group }).is_err() {
             self.counts.cache_write_errors += 1;
             self.begin_stop();
         }
