@@ -27,6 +27,36 @@ CASES = {
 }
 
 
+# The client sees the same two READs. A short cache must either fall back
+# completely or return the expected medium error with no data.
+EXACT = "1 data exact payload=1024"
+MEDIUM_ERROR = "1 medium_error 03/11 payload=0"
+# second read, client exit, origin reads, file attempts, hit lines, CRC failures, read errors
+GROUPED = {
+    "grouped-clean": (EXACT, 0, 1, 1, 2, 0, 0),
+    "grouped-repair": (EXACT, 0, 2, 2, 1, 1, 0),
+    "grouped-origin-error": (MEDIUM_ERROR, 43, 2, 2, 0, 1, 0),
+    "grouped-bad-delivery": ("1 data differences=1 first=73 payload=1024", 42, 1, 1, 2, 0, 0),
+    "grouped-short": (EXACT, 0, 2, 1, 0, 0, 1),
+    "grouped-short-error": (MEDIUM_ERROR, 43, 2, 1, 0, 0, 1),
+}
+
+
+def verify_grouped(receipts):
+    expected = []
+    for name, (second, code, origins, attempts, hits, crc, errors) in GROUPED.items():
+        expected.extend([
+            f"CLIENT {name} RECEIVED 0 data exact payload=1024",
+            f"CLIENT {name} RECEIVED {second}",
+            f"CLIENT {name} RECEIVER_REAPED code={code}",
+            f"BACKEND {name} origin_reads={origins} cache_attempts={attempts} hit_lines={hits} "
+            f"mismatches={crc} read_errors={errors} stopped={errors} "
+            "origin_unchanged=1 broker_elevated=0 client_elevated=0",
+        ])
+    if receipts != expected:
+        raise ValueError("grouped client, exit or backend receipts differ")
+
+
 def sha(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
@@ -76,6 +106,9 @@ def main():
             (wire / n).write_bytes(data)
         if sha(wire / "run.ps1") != "e54637e060d26b07f4bc883cc7be1e48c9922e75d06f6938c290bc72d86f5709":
             raise ValueError("unexpected staging script")
+        # The checkout supplies the peer harness. The selected commit supplies the cache.
+        harness_files = ("run.py", "crc_receiver.h", "receiver_cases.rs", "receiver.patch")
+        harness = {name: sha(HERE / name) for name in harness_files}
         # The reviewed main does not build or run the external pipe suite by default.
         with (root / CACHE / "checks.rs").open("a", encoding="utf8", newline="\n") as f:
             f.write('\n#[path = "winspd/pipe_checks.rs"]\nmod winspd;\n')
@@ -84,6 +117,8 @@ def main():
             subprocess.run(["git", "apply", "--no-index", "--unidiff-zero", *flags, str(patch)], cwd=root, check=True)
         for n in ("crc_receiver.h", "receiver_cases.rs"):
             shutil.copyfile(HERE / n, wire / n)
+            if sha(wire / n) != harness[n]:
+                raise ValueError("staged receiver differs from the selected test")
         # Build a separate expected buffer for the peer. No fixture file or backend response is an oracle input.
         start = 7 * 512
         expected = bytes((i % 251 + (i // 512) * 47) % 256 for i in range(start, start + 1024))
@@ -127,21 +162,26 @@ def main():
             required.extend([f"CLIENT {name} RECEIVED 0 data exact payload=1024", f"CLIENT {name} RECEIVED {second}",
                              f"CLIENT {name} RECEIVER_REAPED code={code}",
                              f"BACKEND {name} origin_reads={origins} cache_attempts=2 mismatches={mismatches} origin_unchanged=1 broker_elevated=0 client_elevated=0"])
-        if raw != required:
+        if raw[:len(required)] != required:
             raise ValueError("client, exit or backend receipts differ")
+        grouped = raw[len(required):]
+        verify_grouped(grouped)
         binary, = (root / "target/debug/deps").glob("file_block_cache-*.exe")
         binary_pair, = [m.groups() for line in lines if (m := re.fullmatch(
             r"PIPE_BINARY_SHA256 broker=([0-9a-f]{64}) test=([0-9a-f]{64})", line))]
         if binary_pair[1] != sha(binary):
             raise ValueError("Rust executable in staging differs from the compiled test binary")
-        result = {"scope": "four client-side assertions on synthetic data over private local pipes",
+        if any(sha(HERE / name) != value for name, value in harness.items()):
+            raise ValueError("client inputs changed during the run")
+        result = {"scope": "four per-line and six grouped cases on synthetic data over private local pipes",
                   "candidate_commit": rev, "cache_rs_sha256": sha(root / CACHE / "cache.rs"), "transport_commit": TRANSPORT, "official_package_sha256": PACKAGE,
-                  "fixture_golden_sha256": GOLDEN, "source_sha256": {
-                      n: sha(HERE / n) for n in ("run.py", "crc_receiver.h", "receiver_cases.rs", "receiver.patch")},
+                  "fixture_golden_sha256": GOLDEN, "source_sha256": harness,
+                  "hit_runs_sha256": sha(root / CACHE / "hit_runs.rs"),
                   "compiled_broker_source_sha256": sha(wire / "pipe_broker.c"), "broker_and_peer_binary_sha256": binary_pair[0],
                   "rust_test_binary_sha256": binary_pair[1],
                   "rustc": rust_version[0],
-                  "official_client_cases":stock, "test_peer_receipts":raw}
+                  "official_client_cases": stock, "test_peer_receipts": raw[:len(required)],
+                  "grouped_peer_receipts": grouped}
     with a.result.open("x", encoding="utf8", newline="\n") as f:
         json.dump(result, f, indent=2)
         f.write("\n")
