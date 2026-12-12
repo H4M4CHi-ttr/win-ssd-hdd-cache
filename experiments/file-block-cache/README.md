@@ -36,6 +36,14 @@ Slot selection, line checksums and replacement order are still applied one line 
 
 Run `cargo test --locked --offline -p cache-model --test file_block_cache coalesce -- --nocapture` for deterministic mixed reads, partial writes, blocked fills and error cases. The comparison checks both the returned bytes against an independent image and the final file and tag state against the default mode.
 
+## Verified cache read runs
+
+The [Windows reader](client-stdio/README.md#group-adjacent-cache-slots) can opt into `--coalesce-reads`. This includes miss grouping. The reader looks ahead up to 16 resident blocks for the longest prefix that occupies a continuous span of cache slots. Slots 0 and 2 alone require separate reads. Slots 0, 2, 1 can be read together and returned in logical order. A short final line must be the highest physical slot in a group to avoid reading its padding. The maximum read is 64 KiB, even when an unaligned request touches 17 lines.
+
+Block number, logical length and the full line contents still enter each CRC. Only after every CRC in a group passes does the reader use that group and update replacement state in logical order. On a mismatch it invalidates the bad tags before another lookup. A reported cache read error, including a short read, switches to the protected origin for the complete request and drops all queued but unsubmitted work. Busy fills, forced reads, `READ-ONCE` and a stopped cache keep their previous paths.
+
+Run `cargo test --locked --offline -p cache-model --test file_block_cache coalesce -- --nocapture`. The mixed workload compares all three modes over 1,792 requests with interleaved writes. It checks the bytes against an independent image, then compares tags, checksums, replacement choices and final files. It drains each background batch before the next operation. Separate failure tests inject a wrong prefix with a matching checksum to detect incomplete origin retries. They also cover origin failure, CRC damage outside the returned slice and an unaligned maximum request.
+
 ## Background fills over ordinary files
 
 The [Windows reader](client-stdio/README.md#background-fills) has an opt-in `--background-fill` mode. The default is synchronous. On a miss, the foreground still reads the origin. A single worker can then write cache lines while the reader returns the origin data. This moves only the optional cache write off the response path.

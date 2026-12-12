@@ -267,6 +267,14 @@ impl BufferedReadSession {
         self.cache.enable_miss_coalescing();
     }
 
+    pub(super) fn enable_read_coalescing(&mut self) {
+        self.cache.enable_read_coalescing();
+    }
+
+    pub(super) fn coalesces_hits(&self) -> bool {
+        self.cache.grouping == super::ReadGrouping::Reads
+    }
+
     pub(super) fn enable_background(&mut self) -> io::Result<()> {
         self.cache.enable_background()?;
         if let Some(plan) = &mut self.restart {

@@ -75,6 +75,31 @@ QUIT
 
 The first full read has four hits and three groups of four misses. Each tag still requires a checksum check. For the same comparison with background fills, add `--background-fill` before `--coalesce-misses` and send `WAIT-FILL` after each read. A read while the worker owns the scratch file still goes directly to the origin. These counters describe logical reads within the example. They do not establish device command counts, latency or throughput.
 
+## Group adjacent cache slots
+
+Use `--coalesce-reads` in place of `--coalesce-misses` to group both misses and verified hits. The two options are mutually exclusive. The default layout, read limits and the previous modes' responses stay unchanged. For example, start with an image of at least 128 sectors.
+
+```powershell
+& $reader --serve 65536 two-way --coalesce-reads
+```
+
+```text
+READ 0 128
+READ 0 128
+QUIT
+```
+
+The first read returns 64 KiB from the origin. With an intact cache, the second returns 16 verified lines with one logical cache file read in either layout. When using background fills, send `WAIT-FILL` after the first read to wait for publication.
+
+| Mode | Cumulative origin reads | Cache file attempts | Verified hit lines reported |
+|---|---:|---:|---:|
+| Default or `--coalesce-misses` | 1 | 16 | Field omitted |
+| `--coalesce-reads` | 1 | 1 | 16 |
+
+Only the last mode reports `"coalesce_hits":true` alongside `"coalesce_misses":true` in the ready frame and `cache_hit_lines` in data frames. The line count includes only verified hits used to complete a successful sector request. A discarded read still counts as a file attempt. These are application-level counts. Filesystem caching and device splitting can change physical I/O.
+
+A run covers at most 16 consecutive logical lines whose slots have no gaps. The reader verifies every complete logical line before copying any bytes from the run. A mismatch evicts the affected tags and retries lookup. A cache file read error stops caching, discards the partial response and unsent fills, and rereads the **entire requested range** from the origin. An origin failure produces no data frame. See the [layout and fault checks](../README.md#verified-cache-read-runs).
+
 ## Background fills
 
 Use `--serve 65536 two-way --background-fill` to return a successful origin read without waiting for the cache write. Put the optional `--cache-dir` and its directory last. For an image with at least 128 sectors, send these commands in order.
@@ -110,7 +135,7 @@ After the complete `cache_off` response the reader has closed its cache handle. 
 
 ## Restart with an empty cache
 
-To allow a restart, put `--allow-cold-restart` after any `--background-fill` and `--coalesce-misses` flags, before `--cache-dir`. Without this option, `CACHE-ON` remains an invalid command. The option also requires permission to open the scratch directory for reading and query its file ID.
+To allow a restart, put `--allow-cold-restart` after any `--background-fill` and grouping flags, before `--cache-dir`. Without this option, `CACHE-ON` remains an invalid command. The option also requires permission to open the scratch directory for reading and query its file ID.
 
 ```powershell
 & $reader --serve 8192 two-way --background-fill --coalesce-misses --allow-cold-restart

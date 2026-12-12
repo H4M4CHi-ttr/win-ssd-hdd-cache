@@ -5,6 +5,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 #[path = "background.rs"]
 mod background;
+#[path = "hit_runs.rs"]
+mod hit_runs;
 
 const BLOCK_BYTES: usize = 4096;
 const DEFAULT_CACHE_BYTES: u64 = 2 * BLOCK_BYTES as u64;
@@ -15,6 +17,13 @@ const MAX_CACHE_BYTES: u64 = 1 << 32;
 enum Mapping {
     Direct,
     TwoWayLru,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum ReadGrouping {
+    Default,
+    Misses,
+    Reads,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -56,6 +65,7 @@ struct Counts {
     origin_reads: u64,
     origin_syncs: u64,
     cache_reads: u64,
+    cache_hit_lines: u64,
     cache_read_errors: u64,
     checksum_mismatches: u64,
     cache_write_errors: u64,
@@ -93,7 +103,7 @@ struct FileCache {
     cache: CacheFile,
     origin: File,
     bypass_on_io_error: bool,
-    coalesce_misses: bool,
+    grouping: ReadGrouping,
     capacity: u64,
     visible: Vec<Option<u64>>,
     // Meaningful only while the corresponding block is visible.
@@ -311,7 +321,7 @@ impl FileCache {
             origin,
             cache: CacheFile::Active(storage.file),
             bypass_on_io_error: false,
-            coalesce_misses: false,
+            grouping: ReadGrouping::Default,
             capacity: storage.capacity,
             visible: storage.visible,
             checksums: storage.checksums,
@@ -329,7 +339,12 @@ impl FileCache {
     }
 
     fn enable_miss_coalescing(&mut self) {
-        self.coalesce_misses = true;
+        self.grouping = ReadGrouping::Misses;
+    }
+
+    fn enable_read_coalescing(&mut self) {
+        self.grouping = ReadGrouping::Reads;
+        self.bypass_on_io_error = true;
     }
 
     fn stop_cache(&mut self) -> io::Result<()> {
@@ -515,15 +530,37 @@ impl FileCache {
         }
 
         let mut output = Vec::with_capacity(length as usize);
+        let mut hit_lines = 0;
         let mut pos = range.start;
         while pos < range.end {
             let block = pos / BLOCK_BYTES as u64;
             let within = (pos % BLOCK_BYTES as u64) as usize;
+            if let Some(run) = self.hit_run(block, last_block) {
+                match run.append(self, block, within, length as usize, &mut output) {
+                    Ok(verified) => {
+                        hit_lines += verified as u64;
+                        pos = range.start + output.len() as u64;
+                        continue;
+                    }
+                    Err(_) => {
+                        // Even a one-line hit is handled here. A cache I/O error
+                        // abandons the entire reply and any unsent fills.
+                        drop(batch);
+                        drop(output);
+                        self.counts.cache_read_errors += 1;
+                        self.begin_stop();
+                        self.counts.origin_reads += 1;
+                        return read_at(&mut self.origin, range.start, length as usize)
+                            .map(SectorReply::Data);
+                    }
+                }
+            }
             let bytes = match self.miss_run_end(block, last_block) {
                 Some(end) => self.read_origin_run(block, end, last_block, &mut batch)?,
                 None => {
-                    self.read_block_through(block, last_block, &mut batch)?
-                        .bytes
+                    let part = self.read_block_through(block, last_block, &mut batch)?;
+                    hit_lines += u64::from(part.from == ReadFrom::Cache);
+                    part.bytes
                 }
             };
             let part = bytes
@@ -535,13 +572,14 @@ impl FileCache {
             pos += take as u64;
         }
         self.submit_fills(batch);
+        self.counts.cache_hit_lines += hit_lines;
         Ok(SectorReply::Data(output))
     }
 
     // This is a tag lookup only. A resident tag ends the run even if its CRC
     // will fail. Its data must still take the normal verification/repair path.
     fn miss_run_end(&self, first: u64, last: u64) -> Option<u64> {
-        if !self.coalesce_misses
+        if self.grouping == ReadGrouping::Default
             || first == last
             || self.pending.is_some()
             || !matches!(self.cache, CacheFile::Active(_))

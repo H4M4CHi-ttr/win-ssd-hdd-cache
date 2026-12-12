@@ -655,6 +655,118 @@ fn read_once_preserves_hot_lines_during_a_scan() -> io::Result<()> {
 }
 
 #[test]
+fn a_grouped_cache_error_discards_the_prefix_before_emitting_data() -> io::Result<()> {
+    use crate::cache::buffered_read::BufferedReadSession;
+    let (images, origin) = fixture()?;
+    for fail_origin in [false, true] {
+        let mut session =
+            BufferedReadSession::open_with_scratch(&images.dir, None, 8192, Mapping::Direct, true)?;
+        session.enable_read_coalescing();
+        assert_eq!(session.read_sectors(0, 16)?, origin);
+        // The first requested sector is still readable but the second line is short.
+        session.test_cache_file()?.set_len(4096 + 37)?;
+        if fail_origin {
+            // A write-only ordinary fixture injects a real read failure.
+            session.test_state().origin = images.open("cache.img", false, true)?;
+        }
+        let mut bytes = Vec::new();
+        let result = read_stream::serve(
+            session,
+            Cursor::new(b"READ 7 2\nREAD 7 2\nCACHE-ON\nREAD 7 2\nREAD 7 2\nQUIT\n"),
+            &mut bytes,
+        );
+        assert!(!images.dir.join(SCRATCH).try_exists()?);
+        if fail_origin {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert!(bytes.is_empty());
+            continue;
+        }
+        result?;
+        let rows = frames(&bytes);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0]["cache_off_reason"], "read_error");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.get("cache_off_reason").is_some())
+                .count(),
+            1
+        );
+        assert_eq!(rows[2], serde_json::json!({"event":"cache_on","cold":true}));
+        let wanted: String = origin[3584..4608]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        for (index, reads, attempts, lines) in
+            [(0, 2, 1, 0), (1, 3, 1, 0), (3, 4, 1, 0), (4, 4, 2, 2)]
+        {
+            assert_eq!(rows[index]["hex"], wanted);
+            assert_eq!(rows[index]["origin_reads"], reads);
+            assert_eq!(rows[index]["cache_read_attempts"], attempts);
+            assert_eq!(rows[index]["cache_hit_lines"], lines);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn coalesced_reads_distinguish_file_attempts_from_verified_lines() -> io::Result<()> {
+    let bytes: Vec<u8> = (0..65536)
+        .map(|i| ((i * 23 + i / 4096) % 251) as u8)
+        .collect();
+    let images = Images::new(&bytes)?;
+    let expected: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    for layout in ["direct", "two-way"] {
+        for background in [false, true] {
+            for mode in ["--coalesce-misses", "--coalesce-reads"] {
+                let mut args = vec!["--serve", "65536", layout];
+                if background {
+                    args.push("--background-fill");
+                }
+                args.extend([mode, "--allow-cold-restart"]);
+                let wait = if background { "WAIT-FILL\n" } else { "" };
+                let commands = format!(
+                    "READ 0 128\n{wait}READ 0 128\nCACHE-OFF\nCACHE-ON\nREAD 0 128\n{wait}READ 0 128\nQUIT\n"
+                );
+                let (r, out) = invoke(&images, &args, commands.as_bytes());
+                r?;
+                let rows = frames(&out);
+                let grouped = mode == "--coalesce-reads";
+                assert_eq!(rows[0]["coalesce_misses"], true);
+                assert_eq!(rows[0].get("coalesce_hits").is_some(), grouped);
+                if grouped {
+                    assert_eq!(rows[0]["coalesce_hits"], true);
+                }
+                let reads: Vec<_> = rows.iter().filter(|r| r["event"] == "data").collect();
+                assert_eq!(reads.len(), 4);
+                for (i, row) in reads.iter().enumerate() {
+                    assert!(row["hex"] == expected);
+                    assert_eq!(row["origin_reads"], i / 2 + 1);
+                    let warm = i.div_ceil(2);
+                    assert_eq!(
+                        row["cache_read_attempts"],
+                        warm * if grouped { 1 } else { 16 }
+                    );
+                    if grouped {
+                        assert_eq!(row["cache_hit_lines"], warm * 16);
+                    } else {
+                        assert!(row.get("cache_hit_lines").is_none());
+                    }
+                }
+            }
+        }
+    }
+    for args in [
+        ["--serve", "--coalesce-misses", "--coalesce-reads"],
+        ["--serve", "--coalesce-reads", "--coalesce-misses"],
+        ["--serve", "--coalesce-reads", "--coalesce-reads"],
+    ] {
+        let (r, out) = invoke(&images, &args, b"QUIT\n");
+        assert!(r.is_err() && out.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn coalesce_misses_preserves_four_hits_in_a_mixed_read() -> io::Result<()> {
     let bytes: Vec<u8> = (0..65536)
         .map(|i| ((i * 47 + i / 4096) % 251) as u8)

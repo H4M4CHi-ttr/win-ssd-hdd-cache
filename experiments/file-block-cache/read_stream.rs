@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
 const MAX_LINE: u64 = 64; // Includes LF (and CR when present).
-const USAGE: &str = "buffered-image-reader --serve [CACHE_BYTES direct|two-way] [--background-fill] [--coalesce-misses] [--allow-cold-restart] [--cache-dir ABSOLUTE_DIR]\nReads origin.img in the current trusted local directory. Commands: READ LBA COUNT, READ-ONCE LBA COUNT, CACHE-OFF, QUIT. Background mode also accepts WAIT-FILL. With --allow-cold-restart, CACHE-ON can reopen a stopped cache cold.";
+const USAGE: &str = "buffered-image-reader --serve [CACHE_BYTES direct|two-way] [--background-fill] [--coalesce-misses|--coalesce-reads] [--allow-cold-restart] [--cache-dir ABSOLUTE_DIR]\nReads origin.img in the current trusted local directory. Commands: READ LBA COUNT, READ-ONCE LBA COUNT, CACHE-OFF, QUIT. Background mode also accepts WAIT-FILL. With --allow-cold-restart, CACHE-ON can reopen a stopped cache cold.";
 
 fn invalid() -> io::Error {
     io::Error::new(
@@ -54,9 +54,10 @@ pub(crate) fn run(
         [rest @ .., flag] if flag == "--allow-cold-restart" => (rest, true),
         _ => (args, false),
     };
-    let (args, coalesce) = match args {
-        [rest @ .., flag] if flag == "--coalesce-misses" => (rest, true),
-        _ => (args, false),
+    let (args, grouping) = match args {
+        [rest @ .., flag] if flag == "--coalesce-reads" => (rest, super::ReadGrouping::Reads),
+        [rest @ .., flag] if flag == "--coalesce-misses" => (rest, super::ReadGrouping::Misses),
+        _ => (args, super::ReadGrouping::Default),
     };
     let (args, background) = match args {
         [rest @ .., flag] if flag == "--background-fill" => (rest, true),
@@ -81,8 +82,15 @@ pub(crate) fn run(
         session.enable_background()?;
         ready["background_fill"] = json!(true);
     }
-    if coalesce {
-        session.enable_miss_coalescing();
+    match grouping {
+        super::ReadGrouping::Default => {}
+        super::ReadGrouping::Misses => session.enable_miss_coalescing(),
+        super::ReadGrouping::Reads => {
+            session.enable_read_coalescing();
+            ready["coalesce_hits"] = json!(true);
+        }
+    }
+    if grouping != super::ReadGrouping::Default {
         ready["coalesce_misses"] = json!(true);
     }
     if restart {
@@ -157,6 +165,9 @@ pub(super) fn serve(
                     "origin_reads":counts.origin_reads,"cache_read_attempts":counts.cache_reads});
                 if background {
                     frame["fill_pending"] = json!(session.fill_pending());
+                }
+                if session.coalesces_hits() {
+                    frame["cache_hit_lines"] = json!(counts.cache_hit_lines);
                 }
                 report_error(&mut frame, before, counts);
                 emit(&mut out, frame)?;

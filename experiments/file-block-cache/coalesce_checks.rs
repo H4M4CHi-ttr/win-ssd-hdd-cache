@@ -5,6 +5,9 @@ use std::time::Duration;
 
 const LAYOUTS: [Mapping; 2] = [Mapping::Direct, Mapping::TwoWayLru];
 
+#[path = "hit_run_checks.rs"]
+mod hit_run_checks;
+
 fn source(sectors: usize) -> Vec<u8> {
     (0..sectors * 512)
         .map(|i| ((i * 53 + i / 512 * 97 + i / BLOCK_BYTES) % 251) as u8)
@@ -277,12 +280,17 @@ fn mixed_traffic_matches_origin_bytes_and_legacy_placement() -> io::Result<()> {
     let mut requests = 0;
     let mut legacy_reads = 0;
     let mut grouped_reads = 0;
+    let mut individual_cache_reads = 0;
+    let mut grouped_cache_reads = 0;
     for layout in LAYOUTS {
         for slots in [1, 2, 3, 5, 16, 17, 64] {
             for background in [false, true] {
                 let mut data = source(259);
                 let a = Images::new(&data)?;
                 let b = Images::new(&data)?;
+                let d = Images::new(&data)?;
+                let mut both = session(&d, slots, layout)?;
+                both.enable_read_coalescing();
                 let mut cache = session(&a, slots, layout)?;
                 let mut legacy = FileCache::with_mapping(
                     b.open("origin.img", true, true)?,
@@ -293,12 +301,13 @@ fn mixed_traffic_matches_origin_bytes_and_legacy_placement() -> io::Result<()> {
                 if background {
                     cache.enable_background()?;
                     legacy.enable_background()?;
+                    both.enable_background()?;
                 }
                 for i in 0..64 {
                     if i % 5 == 3 {
                         let lba = (i * 71 + 7) % 257;
                         let change = [(i + 80) as u8; 1024];
-                        for reader in [&mut cache, &mut legacy] {
+                        for reader in [&mut cache, &mut legacy, &mut both] {
                             reader.sector_io(lba, 2, false, SectorOp::Write(&change))?;
                         }
                         let start = lba as usize * 512;
@@ -308,26 +317,41 @@ fn mixed_traffic_matches_origin_bytes_and_legacy_placement() -> io::Result<()> {
                     let first = (i * 79 + 23) % (260 - u64::from(count));
                     let (old_reads, old_hits) = checked(&mut legacy, first, count, &data)?;
                     let (new_reads, new_hits) = checked(&mut cache, first, count, &data)?;
+                    let previous_hits = both.counts.cache_hit_lines;
+                    let (both_reads, attempts) = checked(&mut both, first, count, &data)?;
                     assert_eq!(new_hits, old_hits);
+                    assert_eq!(both_reads, new_reads);
+                    assert_eq!(both.counts.cache_hit_lines - previous_hits, old_hits);
+                    assert!(attempts <= new_hits);
+                    individual_cache_reads += new_hits;
+                    grouped_cache_reads += attempts;
                     assert!(new_reads <= old_reads);
                     legacy_reads += old_reads;
                     grouped_reads += new_reads;
                     requests += 1;
-                    for reader in [&mut cache, &mut legacy] {
+                    for reader in [&mut cache, &mut legacy, &mut both] {
                         reader.collect_fills(true);
                     }
                     assert_eq!(cache.visible, legacy.visible);
                     assert_eq!(cache.victim_way, legacy.victim_way);
                     assert_eq!(cache.checksums, legacy.checksums);
+                    assert_eq!(both.visible, legacy.visible);
+                    assert_eq!(both.victim_way, legacy.victim_way);
+                    assert_eq!(both.checksums, legacy.checksums);
                 }
-                for files in [&a, &b] {
+                for files in [&a, &b, &d] {
                     assert!(fs::read(files.dir.join("origin.img"))? == data);
                 }
                 assert!(fs::read(a.dir.join("cache.img"))? == fs::read(b.dir.join("cache.img"))?);
+                assert!(fs::read(d.dir.join("cache.img"))? == fs::read(b.dir.join("cache.img"))?);
             }
         }
     }
     assert!(grouped_reads < legacy_reads);
+    assert!(grouped_cache_reads < individual_cache_reads);
+    println!(
+        "CACHE_READS verified_lines={individual_cache_reads} grouped_attempts={grouped_cache_reads}"
+    );
     println!(
         "COALESCED requests={requests} reference_reads={legacy_reads} grouped_reads={grouped_reads}"
     );

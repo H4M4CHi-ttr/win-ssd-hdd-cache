@@ -406,6 +406,51 @@ def check_coalesced(exe, directory):
     return report
 
 
+def check_grouped_hits(exe, directory):
+    """Exercise the complete counter contract at the process boundary."""
+    results = {}
+    for mapping in ("direct", "two-way"):
+        for background in (False, True):
+            args = ["--serve", "65536", mapping]
+            if background:
+                args.append("--background-fill")
+            args.extend(["--coalesce-reads", "--allow-cold-restart", "--cache-dir", str(directory)])
+            with Peer(exe, directory, *args) as peer:
+                ready = peer.frame()
+                assert ready["coalesce_hits"] is True and ready["coalesce_misses"] is True
+                assert ready["allow_cold_restart"] is True and ready["mapping"] == mapping
+
+                def read(first, count, want, command="READ"):
+                    peer.send(f"{command} {first} {count}\n".encode("ascii"))
+                    row = peer.frame()
+                    assert (row["event"], row["lba"], row["count"]) == ("data", first, count)
+                    assert bytes.fromhex(row["hex"]) == ORIGIN[512 * first:512 * (first + count)]
+                    assert (row["origin_reads"], row["cache_read_attempts"], row["cache_hit_lines"]) == want
+                    if background:
+                        peer.send(b"WAIT-FILL\n")
+                        assert peer.frame() == {"event": "fill_idle"}
+
+                read(0, 128, (1, 0, 0))
+                read(0, 128, (1, 1, 16))
+                read(1, 126, (1, 2, 32))
+                read(128, 3, (2, 2, 32), "READ-ONCE")
+                read(0, 128, (2, 3, 48))
+                peer.send(b"CACHE-OFF\n")
+                assert peer.frame() == {"event": "cache_off"}
+                read(0, 128, (3, 3, 48))
+                peer.send(b"CACHE-ON\n")
+                assert peer.frame() == {"event": "cache_on", "cold": True}
+                read(0, 128, (4, 3, 48))
+                read(0, 128, (4, 4, 64))
+                peer.send(b"QUIT\n")
+                assert peer.frame() == {"event": "closed"}
+                peer.finish(0)
+            assert not (directory / SCRATCH).exists()
+            assert (directory / "origin.img").read_bytes() == ORIGIN
+            results[f"{mapping}-{background}"] = {"cache_file_reads": 4, "verified_hit_lines": 64}
+    return results
+
+
 def check_cold_restart(exe, directory):
     """Keep the origin protected across failed and successful explicit restarts."""
     origin = directory / "origin.img"
@@ -540,6 +585,7 @@ def main():
         results["cache_off"] = check_cache_off(exe, directory)
         results["background_fill"] = check_background_fill(exe, directory)
         results["coalesced"] = check_coalesced(exe, directory)
+        results["grouped_hits"] = check_grouped_hits(exe, directory)
         results["cold_restart"] = check_cold_restart(exe, directory)
 
         layout_counts = {}
