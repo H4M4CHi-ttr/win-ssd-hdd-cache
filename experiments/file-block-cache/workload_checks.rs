@@ -21,13 +21,13 @@ struct Totals {
 
 enum Backend {
     Origin(File),
-    Cached(FileCache),
+    Cached(Box<FileCache>),
 }
 
 impl Backend {
     fn open(images: &Images, cached: bool) -> io::Result<Self> {
         if cached {
-            images.session().map(Self::Cached)
+            images.session().map(Box::new).map(Self::Cached)
         } else {
             images.open("origin.img", true, true).map(Self::Origin)
         }
@@ -48,7 +48,7 @@ impl Backend {
                 // All reads end on a line boundary. Cursor 1 is an independent witness
                 // that an origin read was avoided. Seeking excludes timing comparisons.
                 cache.origin.seek(SeekFrom::Start(1))?;
-                cache.cache.seek(SeekFrom::Start(1))?;
+                cache.cache.active()?.seek(SeekFrom::Start(1))?;
                 let before = cache.counts;
                 let SectorReply::Data(bytes) =
                     cache.sector_io((line * 8) as u64, 8, false, SectorOp::Read)?
@@ -63,7 +63,7 @@ impl Backend {
                 if end == 1 {
                     assert_eq!(reads, (0, 1));
                     assert_eq!(
-                        cache.cache.stream_position()?,
+                        cache.cache.active()?.stream_position()?,
                         ((line % 2 + 1) * LINE) as u64
                     );
                     totals.cache_reads += 1;

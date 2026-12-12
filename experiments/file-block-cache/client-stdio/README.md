@@ -45,13 +45,80 @@ QUIT
 
 The 16 KiB scan reads the requested range from the protected origin handle. It skips cache lookup, fill and replacement bookkeeping, even for a resident block. After the scan the final two reads still hit. An origin read failure ends the session without a data frame for that request. Each valid `READ-ONCE` counts one logical origin read attempt, independent of how many file-system operations it takes. Windows file buffering still applies. The command requests no synchronization or FUA.
 
+For a cold sequential read, start a new session with a 65,536-byte cache and an image of at least 128 sectors. Send `READ 0 128` twice. With either mapping, the first request reads the entire 64 KiB from the origin in one logical attempt. The second checks all 16 cached lines independently. The cumulative counters are `(1, 0)` and `(1, 16)`. By default, a request that touches any occupied set still follows the per-line path. File buffering can change the number of underlying device operations.
+
+## Group consecutive misses
+
+Add `--coalesce-misses` to combine adjacent uncached lines into one origin read per run, up to 64 KiB. The ready frame includes `"coalesce_misses":true` only when selected. Use this order to combine options:
+
+```powershell
+& $reader --serve 65536 two-way --background-fill --coalesce-misses --cache-dir 'D:\cache tests'
+```
+
+For a reproducible comparison, use an image with at least 128 sectors. Launch one session with `--serve 65536 direct` and one with `--serve 65536 direct --coalesce-misses`. Send the following sequence to each.
+
+```text
+READ 0 1
+READ 40 1
+READ 80 1
+READ 120 1
+READ 0 128
+READ 0 128
+QUIT
+```
+
+| Request | Default origin attempts, cumulative | Grouped origin attempts, cumulative | Cache attempts, cumulative |
+|---|---:|---:|---:|
+| Four single sectors | 4 | 4 | 0 |
+| First 64 KiB | 16 | 7 | 4 |
+| Second 64 KiB | 16 | 7 | 20 |
+
+The first full read has four hits and three groups of four misses. Each tag still requires a checksum check. For the same comparison with background fills, add `--background-fill` before `--coalesce-misses` and send `WAIT-FILL` after each read. A read while the worker owns the scratch file still goes directly to the origin. These counters describe logical reads within the example. They do not establish device command counts, latency or throughput.
+
+## Background fills
+
+Use `--serve 65536 two-way --background-fill` to return a successful origin read without waiting for the cache write. Put the optional `--cache-dir` and its directory last. For an image with at least 128 sectors, send these commands in order.
+
+```text
+READ 0 128
+WAIT-FILL
+READ 0 128
+QUIT
+```
+
+The first response reports one origin read and `"fill_pending":true`. The worker may already have finished. This flag means the session still owns a transfer whose result it has yet to collect. `WAIT-FILL` collects it and replies with `{"event":"fill_idle"}`. With a successful fill, the second read verifies 16 cached lines. The command is a cache work barrier only. It does not synchronize the origin or guarantee persistence.
+
+A normal `READ` checks for completion without waiting. If the worker still owns the scratch file, the request reads the requested sectors from the origin and queues no further work. `READ-ONCE` always uses the origin and leaves any pending completion for a later command. One batch may skip lines when two fills compete for the same physical slot.
+
+Only this mode adds `"background_fill":true` to the ready frame, adds `fill_pending` to data frames, and accepts `WAIT-FILL`. A failed background write stops cache use. The first successful response that collects the failure carries `"cache_off_reason":"write_error"`, including a `fill_idle`, `cache_off` or `closed` response. The earlier origin data remains valid. After cache use stops, `WAIT-FILL` is harmless.
+
+`CACHE-OFF`, `QUIT` and clean EOF finish the pending work before acknowledging release. Malformed input or an output error also joins the worker during cleanup. A hung file operation can delay a wait or close indefinitely. This experiment makes no physical latency or device cancellation guarantee.
+
+## Release the scratch file during a session
+
+Use `CACHE-OFF` to finish using the scratch file and continue reading the same protected origin. The command takes no arguments. For example, start with an 8 KiB or larger image.
+
+```text
+READ 0 16
+READ 0 16
+CACHE-OFF
+READ 0 16
+QUIT
+```
+
+After the complete `cache_off` response the reader has closed its cache handle. It keeps the same origin handle and sharing restrictions until the session ends. In the example the counters are `(1, 0)`, `(1, 2)` and `(2, 2)`. Each subsequent valid `READ` or `READ-ONCE` goes to the origin, even if another file appears at the old scratch path. Repeating `CACHE-OFF` is harmless. Start a new session to cache again. The command never authorizes changes to the protected origin or removal of a storage device.
+
 ## Protocol
+
+Synchronous scratch I/O errors are reported once in the affected `data` frame as `"cache_off_reason":"read_error"` or `"cache_off_reason":"write_error"` if the origin supplies the data. A background write error is reported by the command that collects it, as described above. Subsequent reads use the origin only. A checksum mismatch on a readable file invalidates the affected line and permits a fresh fill. Any origin error ends the request without a data frame. A stalled device that never reports an error is outside this experiment.
 
 Standard input is a stream of LF- or CRLF-terminated ASCII records, at most 64 bytes per record including the line ending. Command names are case sensitive. Use unsigned decimal integers; the first sector is zero-based and the count is 1–128. Stdout is one flushed JSON object per line:
 
 | Event | Meaning |
 |---|---|
 | `ready` | The guarded origin and fresh cache are open. `sectors`, `cache_bytes` and `mapping` describe the session. |
+| `cache_off` | The cache handle is released. Origin reads remain available. |
+| `fill_idle` | Background mode only. The session has no outstanding fill. Check for `cache_off_reason` on this response. |
 | `data` | `lba` and `count` echo the request. `hex` contains exactly 512 bytes per sector, encoded in lowercase hex. `origin_reads` and `cache_read_attempts` are cumulative backend counters; a failed cache read or CRC mismatch can count as an attempt. |
 | `closed` | `QUIT` or EOF at a record boundary closed the session before this frame was sent. |
 

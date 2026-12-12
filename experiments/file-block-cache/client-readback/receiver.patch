@@ -78,3 +78,17 @@
 +    $brokerHash = (Get-FileHash -LiteralPath $broker -Algorithm SHA256).Hash.ToLowerInvariant()
 +    $testHash = (Get-FileHash -LiteralPath $test -Algorithm SHA256).Hash.ToLowerInvariant()
 +    Write-Output "PIPE_BINARY_SHA256 broker=$brokerHash test=$testHash"
+--- a/experiments/file-block-cache/winspd/recovery_checks.rs
++++ b/experiments/file-block-cache/winspd/recovery_checks.rs
+@@ -153 +153 @@
+-        c.cache.seek(SeekFrom::Start(1))?;
++        c.cache.active()?.seek(SeekFrom::Start(1))?;
+@@ -175 +175 @@
+-                assert_eq!(c.cache.stream_position()?, 8192);
++                assert_eq!(c.cache.active()?.stream_position()?, 8192);
+@@ -180 +180 @@
+-            check_file(&mut c.cache, &original()[..8192])?;
++            check_file(c.cache.active()?, &original()[..8192])?;
+@@ -251 +251 @@
+-    check_file(&mut c.cache, &read_image[..8192])?;
++    check_file(c.cache.active()?, &read_image[..8192])?;

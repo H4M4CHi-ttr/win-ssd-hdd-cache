@@ -3,6 +3,9 @@ use cache_types::range::{LineSize, checked_range, line_span};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
+#[path = "background.rs"]
+mod background;
+
 const BLOCK_BYTES: usize = 4096;
 const DEFAULT_CACHE_BYTES: u64 = 2 * BLOCK_BYTES as u64;
 // Experiment limit: at most 2^20 volatile metadata entries for 4 KiB lines.
@@ -65,9 +68,32 @@ struct Fill {
     publishable: bool,
 }
 
+enum CacheFile {
+    Active(File),
+    // The unique file is owned by the worker or its unread reply.
+    Writing,
+    // The already reserved fill alone may finish using this file.
+    Draining(File),
+    Off,
+}
+
+impl CacheFile {
+    fn active(&mut self) -> io::Result<&mut File> {
+        match self {
+            Self::Active(file) => Ok(file),
+            _ => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+}
+
 struct FileCache {
+    // Drop the worker (including any unread completion) and the cache file
+    // before releasing the guarded origin, even on transport errors.
+    background: Option<Box<background::Worker>>,
+    cache: CacheFile,
     origin: File,
-    cache: File,
+    bypass_on_io_error: bool,
+    coalesce_misses: bool,
     capacity: u64,
     visible: Vec<Option<u64>>,
     // Meaningful only while the corresponding block is visible.
@@ -141,6 +167,11 @@ fn line_checksum(block: u64, bytes: &[u8]) -> u32 {
 
 fn slot_offset(slot: usize) -> u64 {
     slot as u64 * BLOCK_BYTES as u64
+}
+
+fn write_cache_line(file: &mut File, slot: usize, bytes: &[u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(slot_offset(slot)))?;
+    file.write_all(bytes)
 }
 
 fn read_at(file: &mut File, offset: u64, length: usize) -> io::Result<Vec<u8>> {
@@ -253,8 +284,11 @@ impl FileCache {
         visible.resize(slots, None);
         checksums.resize(slots, 0);
         Ok(Self {
+            background: None,
             origin,
-            cache,
+            cache: CacheFile::Active(cache),
+            bypass_on_io_error: false,
+            coalesce_misses: false,
             capacity: original.len(),
             visible,
             checksums,
@@ -262,6 +296,47 @@ impl FileCache {
             pending: None,
             counts: Counts::default(),
         })
+    }
+
+    // The guarded reader opts out of retrying a failing cache. The lower-level
+    // caller-managed experiment can still examine individual repair attempts.
+    fn with_io_error_bypass(mut self) -> Self {
+        self.bypass_on_io_error = true;
+        self
+    }
+
+    fn enable_miss_coalescing(&mut self) {
+        self.coalesce_misses = true;
+    }
+
+    fn stop_cache(&mut self) -> io::Result<()> {
+        self.drain_background();
+        self.begin_stop();
+        if matches!(self.cache, CacheFile::Draining(_)) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(())
+    }
+
+    // Exclusive access serializes this with synchronous read replies and writes.
+    // A sampled fill still owns its slot until complete_fill returns.
+    fn begin_stop(&mut self) {
+        self.background = None;
+        if let Some(fill) = &mut self.pending {
+            self.visible.fill(None);
+            fill.publishable = false;
+            self.cache = match std::mem::replace(&mut self.cache, CacheFile::Off) {
+                CacheFile::Active(file) | CacheFile::Draining(file) => CacheFile::Draining(file),
+                CacheFile::Off | CacheFile::Writing => {
+                    unreachable!("a pending fill owns its cache file")
+                }
+            };
+            return;
+        }
+        self.cache = CacheFile::Off;
+        self.visible = Vec::new();
+        self.checksums = Vec::new();
+        self.victim_way = Vec::new();
     }
 
     fn set_count(&self) -> usize {
@@ -350,6 +425,15 @@ impl FileCache {
         let length = u64::from(count) * SECTOR_BYTES;
         let range = checked_range(offset, length, self.capacity).map_err(|_| invalid_range())?;
 
+        if !matches!(op, SectorOp::Flush) && !(1..=MAX_SECTORS).contains(&count) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid sector count",
+            ));
+        }
+        if matches!(op, SectorOp::Read) && !force_unit_access {
+            self.collect_fills(false);
+        }
         match op {
             SectorOp::Flush => {
                 // A zero count means through end of device. Flushing the whole origin
@@ -360,14 +444,6 @@ impl FileCache {
                 self.counts.origin_syncs += 1;
                 sync_origin(&self.origin)?;
                 return Ok(SectorReply::Flushed);
-            }
-            SectorOp::Read | SectorOp::ReadOnce | SectorOp::Write(_)
-                if !(1..=MAX_SECTORS).contains(&count) =>
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid sector count",
-                ));
             }
             SectorOp::Write(bytes) => {
                 if bytes.len() != length as usize {
@@ -383,7 +459,7 @@ impl FileCache {
                 }
                 return Ok(SectorReply::Written);
             }
-            SectorOp::Read if !force_unit_access => {}
+            SectorOp::Read if !force_unit_access && matches!(self.cache, CacheFile::Active(_)) => {}
             SectorOp::ReadOnce if force_unit_access => return Err(invalid_range()),
             SectorOp::Read | SectorOp::ReadOnce => {
                 if force_unit_access {
@@ -396,20 +472,96 @@ impl FileCache {
             }
             SectorOp::Unmap => return Err(io::ErrorKind::Unsupported.into()),
         }
+        // The count check above guarantees a nonempty, end-exclusive range.
+        let first_block = range.start / BLOCK_BYTES as u64;
+        let last_block = (range.end - 1) / BLOCK_BYTES as u64;
+        let mut batch = Vec::new();
+        // Preserve the original single-allocation cold path for both modes.
+        if first_block < last_block
+            && range.start.is_multiple_of(BLOCK_BYTES as u64)
+            && range.end.is_multiple_of(BLOCK_BYTES as u64)
+            && self.pending.is_none()
+            && (first_block..=last_block).all(|block| {
+                self.set_slots(block)
+                    .all(|slot| self.visible[slot].is_none())
+            })
+        {
+            let bytes = self.read_origin_run(first_block, last_block, last_block, &mut batch)?;
+            self.submit_fills(batch);
+            return Ok(SectorReply::Data(bytes));
+        }
+
         let mut output = Vec::with_capacity(length as usize);
         let mut pos = range.start;
         while pos < range.end {
+            let block = pos / BLOCK_BYTES as u64;
             let within = (pos % BLOCK_BYTES as u64) as usize;
-            let take = (range.end - pos).min((BLOCK_BYTES - within) as u64) as usize;
-            let line = self.read_block(pos / BLOCK_BYTES as u64)?;
-            let part = line
-                .bytes
-                .get(within..within + take)
+            let bytes = match self.miss_run_end(block, last_block) {
+                Some(end) => self.read_origin_run(block, end, last_block, &mut batch)?,
+                None => {
+                    self.read_block_through(block, last_block, &mut batch)?
+                        .bytes
+                }
+            };
+            let part = bytes
+                .get(within..)
+                .filter(|part| !part.is_empty())
                 .ok_or(io::ErrorKind::UnexpectedEof)?;
-            output.extend_from_slice(part);
+            let take = part.len().min((range.end - pos) as usize);
+            output.extend_from_slice(&part[..take]);
             pos += take as u64;
         }
+        self.submit_fills(batch);
         Ok(SectorReply::Data(output))
+    }
+
+    // This is a tag lookup only. A resident tag ends the run even if its CRC
+    // will fail. Its data must still take the normal verification/repair path.
+    fn miss_run_end(&self, first: u64, last: u64) -> Option<u64> {
+        if !self.coalesce_misses
+            || first == last
+            || self.pending.is_some()
+            || !matches!(self.cache, CacheFile::Active(_))
+        {
+            return None;
+        }
+        // An unaligned 64 KiB request can touch 17 lines. Bound the actual
+        // origin read to 64 KiB including the parts needed to fill each line.
+        let end = (first..=last)
+            .take(65536 / BLOCK_BYTES)
+            .take_while(|&block| {
+                self.set_slots(block)
+                    .all(|slot| self.visible[slot] != Some(block))
+            })
+            .last()?;
+        (end > first).then_some(end)
+    }
+
+    fn read_origin_run(
+        &mut self,
+        first: u64,
+        end: u64,
+        request_last: u64,
+        batch: &mut Vec<background::Line>,
+    ) -> io::Result<Vec<u8>> {
+        let (offset, _) = self.block_range(first)?;
+        let (last_offset, tail) = self.block_range(end)?;
+        let length = (last_offset - offset) as usize + tail;
+        debug_assert!(first <= end && end <= request_last && length <= 65536);
+        self.counts.origin_reads += 1;
+        let bytes = read_at(&mut self.origin, offset, length)?;
+        // Nothing from a short run may be published. Select ways in order
+        // and protect later hits in the whole request, even beyond this run.
+        for (block, line) in (first..=end).zip(bytes.chunks(BLOCK_BYTES)) {
+            if self
+                .fill_or_queue(batch, block, request_last, self.slot(block), line)
+                .is_err()
+                && self.bypass_on_io_error
+            {
+                break;
+            }
+        }
+        Ok(bytes)
     }
 
     fn block_range(&self, block: u64) -> io::Result<(u64, usize)> {
@@ -434,33 +586,74 @@ impl FileCache {
 
     fn store(&mut self, fill: &Fill) -> io::Result<Publication> {
         // A delayed fill completes in the physical way reserved at capture.
-        let slot = fill.slot;
+        self.store_line(fill.block, fill.slot, &fill.bytes, fill.publishable)
+    }
+
+    fn store_line(
+        &mut self,
+        block: u64,
+        slot: usize,
+        bytes: &[u8],
+        publishable: bool,
+    ) -> io::Result<Publication> {
+        let cache = match &mut self.cache {
+            CacheFile::Active(file) => file,
+            CacheFile::Draining(file) if !publishable => file,
+            _ => return Err(io::ErrorKind::Unsupported.into()),
+        };
         // A failed or partial physical write makes the former contents unusable.
         self.visible[slot] = None;
-        let write = self
-            .cache
-            .seek(SeekFrom::Start(slot_offset(slot)))
-            .and_then(|_| self.cache.write_all(&fill.bytes));
-        if let Err(e) = write {
+        if let Err(e) = write_cache_line(cache, slot, bytes) {
             self.counts.cache_write_errors += 1;
+            if self.bypass_on_io_error {
+                self.begin_stop();
+            }
             return Err(e);
         }
-        if fill.publishable {
-            self.checksums[slot] = line_checksum(fill.block, &fill.bytes);
-            self.visible[slot] = Some(fill.block);
-            self.record_use(slot);
+        if publishable {
+            self.publish_line(block, slot, line_checksum(block, bytes));
             Ok(Publication::Published)
         } else {
             Ok(Publication::Stale)
         }
     }
 
+    fn publish_line(&mut self, block: u64, slot: usize, checksum: u32) {
+        self.checksums[slot] = checksum;
+        self.visible[slot] = Some(block);
+        self.record_use(slot);
+    }
+
     fn read_block(&mut self, block: u64) -> io::Result<BlockRead> {
+        let mut batch = Vec::new();
+        let reply = self.read_block_through(block, block, &mut batch)?;
+        self.submit_fills(batch);
+        Ok(reply)
+    }
+
+    fn origin_block(&mut self, offset: u64, length: usize) -> io::Result<BlockRead> {
+        self.counts.origin_reads += 1;
+        Ok(BlockRead {
+            bytes: read_at(&mut self.origin, offset, length)?,
+            from: ReadFrom::Origin,
+        })
+    }
+
+    fn read_block_through(
+        &mut self,
+        block: u64,
+        last_block: u64,
+        batch: &mut Vec<background::Line>,
+    ) -> io::Result<BlockRead> {
         let (offset, length) = self.block_range(block)?;
+        self.collect_fills(false);
+        if !matches!(self.cache, CacheFile::Active(_)) {
+            return self.origin_block(offset, length);
+        }
         let slot = self.slot(block);
         if self.visible[slot] == Some(block) {
             self.counts.cache_reads += 1;
-            match read_at(&mut self.cache, slot_offset(slot), length) {
+            match read_at(self.cache.active()?, slot_offset(slot), length) {
                 Ok(bytes) if line_checksum(block, &bytes) == self.checksums[slot] => {
                     self.record_use(slot);
                     return Ok(BlockRead {
@@ -469,15 +662,19 @@ impl FileCache {
                     });
                 }
                 Ok(_) => self.counts.checksum_mismatches += 1,
-                Err(_) => self.counts.cache_read_errors += 1,
+                Err(_) => {
+                    self.counts.cache_read_errors += 1;
+                    if self.bypass_on_io_error {
+                        self.begin_stop();
+                        return self.origin_block(offset, length);
+                    }
+                }
             }
             self.visible[slot] = None;
         }
         let fill = self.sample(block, offset, length, slot)?;
-        if self.pending.is_none() {
-            // The origin read has already succeeded. Cache storage is best effort.
-            let _ = self.store(&fill);
-        }
+        // The origin read has already succeeded. Cache storage is best effort.
+        let _ = self.fill_or_queue(batch, block, last_block, fill.slot, &fill.bytes);
         Ok(BlockRead {
             bytes: fill.bytes,
             from: ReadFrom::Origin,
@@ -486,6 +683,9 @@ impl FileCache {
 
     // Splitting capture and completion gives the test a deterministic delayed write.
     fn begin_fill(&mut self, block: u64) -> io::Result<()> {
+        if !matches!(self.cache, CacheFile::Active(_)) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         if self.pending.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -525,6 +725,9 @@ impl FileCache {
             return Ok(());
         }
         let blocks = span.first..span.first + span.count;
+        if let Some(worker) = &mut self.background {
+            worker.invalidate(&blocks);
+        }
         // Visit each affected set once, including both ways. Check the tag so
         // a colliding origin block outside the write range stays readable.
         let visits = span.count.min(self.set_count() as u64);

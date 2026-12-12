@@ -68,7 +68,8 @@ impl BufferedReadSession {
             .share_mode(FILE_SHARE_READ)
             .open(dir.join("cache.img"))?;
         Ok(Self {
-            cache: FileCache::with_mapping(origin, cache, cache_bytes, mapping)?,
+            cache: FileCache::with_mapping(origin, cache, cache_bytes, mapping)?
+                .with_io_error_bypass(),
         })
     }
 
@@ -140,12 +141,54 @@ impl BufferedReadSession {
             .custom_flags(DELETE_ON_CLOSE | OPEN_REPARSE_POINT)
             .open(scratch_dir.join("buffered-reader.tmp"))?;
         Ok(Self {
-            cache: FileCache::with_mapping(origin, scratch, cache_bytes, mapping)?,
+            cache: FileCache::with_mapping(origin, scratch, cache_bytes, mapping)?
+                .with_io_error_bypass(),
         })
     }
 
     pub(super) fn sectors(&self) -> u64 {
         self.cache.capacity / 512
+    }
+
+    pub(super) fn stop_cache(&mut self) -> io::Result<()> {
+        self.cache.stop_cache()
+    }
+
+    pub(super) fn enable_miss_coalescing(&mut self) {
+        self.cache.enable_miss_coalescing();
+    }
+
+    pub(super) fn enable_background(&mut self) -> io::Result<()> {
+        self.cache.enable_background()
+    }
+
+    pub(super) fn background_enabled(&self) -> bool {
+        self.cache.background.is_some()
+    }
+
+    pub(super) fn fill_pending(&self) -> bool {
+        self.cache.fill_pending()
+    }
+
+    pub(super) fn wait_fill(&mut self) {
+        self.cache.collect_fills(true);
+    }
+
+    #[cfg(test)]
+    pub(super) fn finish_producer_for_test(&mut self) {
+        self.cache
+            .background
+            .as_mut()
+            .unwrap()
+            .finish_producer_for_test();
+    }
+
+    #[cfg(test)]
+    pub(super) fn background_for_test(
+        &mut self,
+        write: impl FnMut(&mut std::fs::File, usize, &[u8]) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<()> {
+        self.cache.enable_background_with(write)
     }
 
     pub(super) fn read_sectors(&mut self, first: u64, count: u32) -> io::Result<Vec<u8>> {
@@ -165,5 +208,10 @@ impl BufferedReadSession {
 
     pub(super) fn counts(&self) -> Counts {
         self.cache.counts
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_cache_file(&mut self) -> io::Result<&mut std::fs::File> {
+        self.cache.cache.active()
     }
 }

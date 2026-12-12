@@ -44,7 +44,7 @@ fn check_trace(
         (expected_origin, 1024 - expected_origin)
     );
     assert_eq!(physical_hits, 1024 - expected_origin);
-    assert_eq!(c.cache.metadata()?.len(), expected_file_len);
+    assert_eq!(c.cache.active()?.metadata()?.len(), expected_file_len);
     assert_eq!(fs::read(images.dir.join("origin.img"))?, original);
     println!(
         "CAPACITY workload={name} lines={slots} reads=1024 origin={} hits={physical_hits}",
@@ -217,7 +217,7 @@ fn large_budget_on_tiny_origin_allocates_only_reachable_lines() -> io::Result<()
         ReadFrom::Cache,
         &original[BLOCK_BYTES..],
     );
-    assert_eq!(cache.cache.metadata()?.len(), 8192);
+    assert_eq!(cache.cache.active()?.metadata()?.len(), 8192);
     Ok(())
 }
 

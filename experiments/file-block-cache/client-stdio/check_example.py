@@ -182,6 +182,91 @@ def check_separate_cache(exe, directory):
 
 
 
+def check_cache_off(exe, directory):
+    """Release the scratch file but retain the protected origin in the same process."""
+    origin = directory / "origin.img"
+    report = {}
+    for mapping in ("direct", "two-way"):
+        with tempfile.TemporaryDirectory(dir=directory) as folder:
+            scratch = Path(folder) / SCRATCH
+            args = ["--serve", "8192", mapping, "--cache-dir", folder]
+            with Peer(exe, directory, *args) as peer:
+                assert peer.frame()["event"] == "ready"
+                for counts in [(1, 0), (1, 2)]:
+                    peer.send(b"READ 0 16\n")
+                    row = peer.frame()
+                    assert bytes.fromhex(row["hex"]) == ORIGIN[:8192]
+                    assert (row["origin_reads"], row["cache_read_attempts"]) == counts
+                assert write_access(scratch) == 32
+                peer.send(b"CACHE-OFF\r\n")
+                assert peer.frame() == {"event": "cache_off"}
+                # Another owner can immediately create this name. This reader
+                # must never reopen it or remove it at shutdown.
+                with scratch.open("xb") as other:
+                    other.write(b"other owner")
+                assert write_access(origin) == 32
+                peer.send(b"READ 0 16\nCACHE-OFF\nREAD-ONCE 130 1\nREAD 0 16\nQUIT\n")
+                for reads, expected in [(2, ORIGIN[:8192]), (3, ORIGIN[-512:]), (4, ORIGIN[:8192])]:
+                    row = peer.frame()
+                    assert bytes.fromhex(row["hex"]) == expected
+                    assert (row["origin_reads"], row["cache_read_attempts"]) == (reads, 2)
+                    if reads == 2:
+                        assert peer.frame() == {"event": "cache_off"}
+                assert peer.frame() == {"event": "closed"}
+                peer.finish(0)
+            assert write_access(origin) == 0 and origin.read_bytes() == ORIGIN
+            assert scratch.read_bytes() == b"other owner"
+            scratch.unlink()
+            # A new session must go cold, then warm its own two lines.
+            fresh = once(exe, directory, args, b"READ 0 16\nREAD 0 16\nQUIT\n")
+            rows = [json.loads(line) for line in fresh.stdout.splitlines()]
+            assert fresh.returncode == 0 and [r["event"] for r in rows] == ["ready", "data", "data", "closed"]
+            assert [(r["origin_reads"], r["cache_read_attempts"]) for r in rows[1:3]] == [(1, 0), (1, 2)]
+            assert all(bytes.fromhex(r["hex"]) == ORIGIN[:8192] for r in rows[1:3])
+            free_scratch(scratch)
+            report[mapping] = {"released": True, "origin_write_held": True, "resumed_cold": True,
+                               "off_reads": 3, "off_cache_attempts": 0, "new_owner_intact": True}
+    return report
+
+
+def check_cold_range(exe, directory):
+    """Use one full 64 KiB request, then read all 16 independently cached lines."""
+    result = {}
+    for mapping in ("direct", "two-way"):
+        request = b"READ 0 128\nREAD 0 128\nQUIT\n"
+        child = once(exe, directory, ["--serve", "65536", mapping], request)
+        rows = [json.loads(line) for line in child.stdout.splitlines()]
+        assert child.returncode == 0 and [r["event"] for r in rows] == ["ready", "data", "data", "closed"]
+        for row in rows[1:3]:
+            assert (row["lba"], row["count"]) == (0, 128)
+            assert bytes.fromhex(row["hex"]) == ORIGIN[:65536]
+        totals = [(r["origin_reads"], r["cache_read_attempts"]) for r in rows[1:3]]
+        assert totals == [(1, 0), (1, 16)], (mapping, totals)
+        result[mapping] = {"origin_reads": totals[0][0], "warm_cache_attempts": totals[1][1], "bytes": 65536}
+        free_scratch(directory / SCRATCH)
+    return result
+
+
+def check_mixed_read(exe, directory):
+    """A leading miss must not evict later hits in this same request."""
+    result = {}
+    for mapping in ("direct", "two-way"):
+        trace = [(16, 1), (8, 1), (7, 10)]
+        request = "".join(f"READ {lba} {count}\n" for lba, count in trace) + "QUIT\n"
+        child = once(exe, directory, ["--serve", "8192", mapping], request.encode("ascii"))
+        rows = [json.loads(line) for line in child.stdout.splitlines()]
+        assert child.returncode == 0 and [r["event"] for r in rows] == ["ready", "data", "data", "data", "closed"]
+        for (lba, count), frame in zip(trace, rows[1:-1], strict=True):
+            assert (frame["lba"], frame["count"]) == (lba, count)
+            assert bytes.fromhex(frame["hex"]) == ORIGIN[lba * 512:(lba + count) * 512]
+        before, after = rows[-3:-1]
+        reads = [after[key] - before[key] for key in ("origin_reads", "cache_read_attempts")]
+        assert reads == [1, 2], (mapping, reads)
+        result[mapping] = {"origin_reads": reads[0], "cache_read_attempts": reads[1], "bytes": 5120}
+        free_scratch(directory / SCRATCH)
+    return result
+
+
 def check_read_once(exe, directory):
     result = {}
     for mapping in ("direct", "two-way"):
@@ -210,6 +295,115 @@ def check_read_once(exe, directory):
         assert child.returncode == 2 and [json.loads(r)["event"] for r in child.stdout.splitlines()] == ["ready"]
         free_scratch(directory / SCRATCH)
     return result
+
+
+def check_background_fill(exe, directory):
+    """Read real data frames from both layouts. WAIT-FILL makes cache use reproducible."""
+    origin = directory / "origin.img"
+    results = {}
+    with tempfile.TemporaryDirectory(prefix="cache fill ", dir=directory) as work:
+        scratch = Path(work) / SCRATCH
+        for mapping in ("direct", "two-way"):
+            args = ["--serve", "69632", mapping, "--background-fill", "--cache-dir", work]
+            with Peer(exe, directory, *args) as peer:
+                assert peer.frame() == {"event": "ready", "sectors": 131, "cache_bytes": 69632,
+                                        "mapping": mapping, "background_fill": True}
+                assert write_access(origin) == 32 and write_access(scratch) == 32
+                observed = []
+
+                def request(cmd, first, count, reads, probes, pending):
+                    peer.send(f"{cmd} {first} {count}\n".encode("ascii"))
+                    data = peer.frame()
+                    assert (data["event"], data["lba"], data["count"]) == ("data", first, count)
+                    assert bytes.fromhex(data["hex"]) == ORIGIN[first * 512:(first + count) * 512]
+                    assert data["fill_pending"] is pending and "cache_off_reason" not in data
+                    assert (data["origin_reads"], data["cache_read_attempts"]) == (reads, probes)
+                    observed.append([reads, probes, pending])
+
+                request("READ", 3, 128, 17, 0, True)
+                peer.send(b"WAIT-FILL\nWAIT-FILL\n")
+                assert peer.frame() == peer.frame() == {"event": "fill_idle"}
+                request("READ", 3, 128, 17, 17, False)
+                request("READ-ONCE", 1, 12, 18, 17, False)
+                request("READ", 130, 1, 18, 18, False)
+                peer.send(b"CACHE-OFF\n")
+                assert peer.frame() == {"event": "cache_off"}
+                assert write_access(origin) == 32
+                free_scratch(scratch)
+                request("READ", 3, 128, 19, 18, False)
+                peer.send(b"WAIT-FILL\nQUIT\n")
+                assert peer.frame() == {"event": "fill_idle"}
+                assert peer.frame() == {"event": "closed"}
+                peer.finish(0)
+                assert not peer.child.stderr.read()
+            assert write_access(origin) == 0 and origin.read_bytes() == ORIGIN
+            assert not scratch.exists() and not (directory / SCRATCH).exists()
+            # The new process must re-read every byte from the origin on its first miss.
+            for tail in (b"QUIT\n", b"", b"WAIT-FILL 0\n", b"WRITE 0 1\n", b"READ 130 2\n"):
+                result = once(exe, directory, args, b"READ 0 128\n" + tail)
+                rows = [json.loads(line) for line in result.stdout.splitlines()]
+                ok = tail in (b"QUIT\n", b"")
+                assert result.returncode == (0 if ok else 2)
+                assert [r["event"] for r in rows] == (["ready", "data", "closed"] if ok else ["ready", "data"])
+                assert bytes.fromhex(rows[1]["hex"]) == ORIGIN[:65536]
+                assert rows[1]["fill_pending"] and (rows[1]["origin_reads"], rows[1]["cache_read_attempts"]) == (1, 0)
+                assert b"panicked" not in result.stderr
+                free_scratch(scratch)
+            # This form ends at the directory. A trailing argument must be rejected.
+            reject = once(exe, directory, args + ["trailing"], b"QUIT\n")
+            assert reject.returncode == 2 and not reject.stdout and not scratch.exists()
+            results[mapping] = {"trace": observed, "restart_samples": 5, "compared_bytes": (128*3+12+1+128*5)*512}
+    return results
+
+
+def check_coalesced(exe, directory):
+    """Count contiguous origin runs without relying on fill timing."""
+    report = {}
+    with tempfile.TemporaryDirectory(prefix="grouped misses ", dir=directory) as work:
+        scratch = Path(work) / SCRATCH
+        for mapping in ("direct", "two-way"):
+            for background in (False, True):
+                args = ["--serve", "65536", mapping]
+                if background:
+                    args.append("--background-fill")
+                args.extend(["--coalesce-misses", "--cache-dir", work])
+                with Peer(exe, directory, *args) as peer:
+                    ready = peer.frame()
+                    assert ready["coalesce_misses"] is True and ready["mapping"] == mapping
+                    assert ready.get("background_fill", False) is background
+                    assert write_access(directory / "origin.img") == 32 and write_access(scratch) == 32
+
+                    def read(lba, count, once=False):
+                        op = "READ-ONCE" if once else "READ"
+                        peer.send(f"{op} {lba} {count}\n".encode("ascii"))
+                        row = peer.frame()
+                        assert (row["event"], row["lba"], row["count"]) == ("data", lba, count)
+                        assert bytes.fromhex(row["hex"]) == ORIGIN[lba * 512:(lba + count) * 512]
+                        if background:
+                            peer.send(b"WAIT-FILL\n")
+                            assert peer.frame() == {"event": "fill_idle"}
+                        return row["origin_reads"], row["cache_read_attempts"]
+
+                    for index, lba in enumerate((0, 40, 80, 120), 1):
+                        assert read(lba, 1) == (index, 0)
+                    assert read(0, 128) == (7, 4)
+                    assert read(0, 128) == (7, 20)
+                    assert read(2, 127, once=True) == (8, 20)
+                    peer.send(b"CACHE-OFF\n")
+                    assert peer.frame() == {"event": "cache_off"}
+                    free_scratch(scratch)
+                    assert read(3, 128) == (9, 20)
+                    peer.send(b"QUIT\n")
+                    assert peer.frame() == {"event": "closed"}
+                    peer.finish(0)
+                assert not scratch.exists()
+                assert not (directory / SCRATCH).exists()
+                assert (directory / "origin.img").read_bytes() == ORIGIN
+                for bad in (args + ["extra"], args[:-2] + ["--coalesce-misses"]):
+                    reject = once(exe, directory, bad, b"QUIT\n")
+                    assert reject.returncode == 2 and not reject.stdout and not scratch.exists()
+                report[f"{mapping}-{background}"] = {"mixed_origin_reads": 3, "mixed_hits": 4, "warm_hits": 16}
+    return report
 
 
 def main():
@@ -253,6 +447,11 @@ def main():
         results["separate_cache"] = check_separate_cache(exe, directory)
 
         results["read_once"] = check_read_once(exe, directory)
+        results["mixed_read"] = check_mixed_read(exe, directory)
+        results["cold_range"] = check_cold_range(exe, directory)
+        results["cache_off"] = check_cache_off(exe, directory)
+        results["background_fill"] = check_background_fill(exe, directory)
+        results["coalesced"] = check_coalesced(exe, directory)
 
         layout_counts = {}
         for size, policy, wanted in (("8192", "direct", (4, 0)), ("8192", "two-way", (2, 2)), ("16384", "direct", (2, 2))):

@@ -121,7 +121,7 @@ fn checksum_metadata_mismatch_can_recover_after_failed_refill() -> io::Result<()
     let mut c = images.session()?;
     c.read_block(1)?;
     c.checksums[1] ^= 1;
-    c.cache = images.open("cache.img", true, false)?;
+    c.cache = CacheFile::Active(images.open("cache.img", true, false)?);
     expect(
         c.read_block(1)?,
         ReadFrom::Origin,
@@ -130,7 +130,7 @@ fn checksum_metadata_mismatch_can_recover_after_failed_refill() -> io::Result<()
     assert!(c.visible[1].is_none());
     assert_eq!(c.counts.checksum_mismatches, 1);
     assert_eq!(c.counts.cache_write_errors, 1);
-    c.cache = images.open("cache.img", true, true)?;
+    c.cache = CacheFile::Active(images.open("cache.img", true, true)?);
     expect(
         c.read_block(1)?,
         ReadFrom::Origin,

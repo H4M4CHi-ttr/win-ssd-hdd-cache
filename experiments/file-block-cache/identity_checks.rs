@@ -82,7 +82,10 @@ fn distinct_identical_files_still_open_and_reopen_cold() -> io::Result<()> {
         cache.seek(SeekFrom::Start(57))?;
         let mut c = FileCache::with_mapping(origin, cache, BLOCK_BYTES as u64, mapping)?;
         assert_eq!(
-            (c.origin.stream_position()?, c.cache.stream_position()?),
+            (
+                c.origin.stream_position()?,
+                c.cache.active()?.stream_position()?
+            ),
             (29, 57)
         );
         expect(c.read_block(2)?, ReadFrom::Origin, tail);

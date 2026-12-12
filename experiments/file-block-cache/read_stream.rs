@@ -1,13 +1,13 @@
 //! Bounded stdio protocol for the Windows ordinary-file example.
 use super::buffered_read::BufferedReadSession;
-use super::{DEFAULT_CACHE_BYTES, Mapping};
+use super::{Counts, DEFAULT_CACHE_BYTES, Mapping};
 use serde_json::json;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
 const MAX_LINE: u64 = 64; // Includes LF (and CR when present).
-const USAGE: &str = "buffered-image-reader --serve [CACHE_BYTES direct|two-way] [--cache-dir ABSOLUTE_DIR]\nReads origin.img in the current trusted local directory. Commands: READ LBA COUNT, READ-ONCE LBA COUNT, QUIT.";
+const USAGE: &str = "buffered-image-reader --serve [CACHE_BYTES direct|two-way] [--background-fill] [--coalesce-misses] [--cache-dir ABSOLUTE_DIR]\nReads origin.img in the current trusted local directory. Commands: READ LBA COUNT, READ-ONCE LBA COUNT, CACHE-OFF, QUIT. Background mode also accepts WAIT-FILL.";
 
 fn invalid() -> io::Error {
     io::Error::new(
@@ -29,10 +29,18 @@ fn emit(out: &mut impl Write, value: serde_json::Value) -> io::Result<()> {
     out.flush()
 }
 
+fn report_error(frame: &mut serde_json::Value, before: Counts, after: Counts) {
+    if after.cache_read_errors != before.cache_read_errors {
+        frame["cache_off_reason"] = json!("read_error");
+    } else if after.cache_write_errors != before.cache_write_errors {
+        frame["cache_off_reason"] = json!("write_error");
+    }
+}
+
 pub(crate) fn run(
     args: &[OsString],
     dir: &Path,
-    mut input: impl BufRead,
+    input: impl BufRead,
     mut out: impl Write,
 ) -> io::Result<()> {
     if matches!(args, [help] if help == "--help") {
@@ -41,6 +49,14 @@ pub(crate) fn run(
     let (args, scratch_dir) = match args {
         [rest @ .., flag, path] if flag == "--cache-dir" => (rest, Some(Path::new(path))),
         _ => (args, None),
+    };
+    let (args, coalesce) = match args {
+        [rest @ .., flag] if flag == "--coalesce-misses" => (rest, true),
+        _ => (args, false),
+    };
+    let (args, background) = match args {
+        [rest @ .., flag] if flag == "--background-fill" => (rest, true),
+        _ => (args, false),
     };
     let (cache_bytes, mapping, name) = match args {
         [serve] if serve == "--serve" => (DEFAULT_CACHE_BYTES, Mapping::Direct, "direct"),
@@ -56,11 +72,25 @@ pub(crate) fn run(
     };
     let mut session =
         BufferedReadSession::open_with_scratch(dir, scratch_dir, cache_bytes, mapping)?;
-    emit(
-        &mut out,
-        json!({"event":"ready","sectors":session.sectors(),"cache_bytes":cache_bytes,"mapping":name}),
-    )?;
+    let mut ready = json!({"event":"ready","sectors":session.sectors(),"cache_bytes":cache_bytes,"mapping":name});
+    if background {
+        session.enable_background()?;
+        ready["background_fill"] = json!(true);
+    }
+    if coalesce {
+        session.enable_miss_coalescing();
+        ready["coalesce_misses"] = json!(true);
+    }
+    emit(&mut out, ready)?;
+    serve(session, input, out)
+}
 
+pub(super) fn serve(
+    mut session: BufferedReadSession,
+    mut input: impl BufRead,
+    mut out: impl Write,
+) -> io::Result<()> {
+    let background = session.background_enabled();
     let mut line = Vec::with_capacity(MAX_LINE as usize + 1);
     loop {
         line.clear();
@@ -78,9 +108,24 @@ pub(crate) fn run(
         let mut fields = text.split_ascii_whitespace();
         match (fields.next(), fields.next(), fields.next(), fields.next()) {
             (Some("QUIT"), None, None, None) => break,
+            (Some("CACHE-OFF"), None, None, None) => {
+                let before = session.counts();
+                session.stop_cache()?;
+                let mut frame = json!({"event":"cache_off"});
+                report_error(&mut frame, before, session.counts());
+                emit(&mut out, frame)?;
+            }
+            (Some("WAIT-FILL"), None, None, None) if background => {
+                let before = session.counts();
+                session.wait_fill();
+                let mut frame = json!({"event":"fill_idle"});
+                report_error(&mut frame, before, session.counts());
+                emit(&mut out, frame)?;
+            }
             (Some(cmd @ ("READ" | "READ-ONCE")), Some(first), Some(count), None) => {
                 let first = decimal(first)?;
                 let count = u32::try_from(decimal(count)?).map_err(|_| invalid())?;
+                let before = session.counts();
                 let bytes = if cmd == "READ-ONCE" {
                     session.read_once(first, count)?
                 } else {
@@ -93,15 +138,23 @@ pub(crate) fn run(
                     hex.push(HEX[(byte & 15) as usize] as char);
                 }
                 let counts = session.counts();
-                emit(
-                    &mut out,
-                    json!({"event":"data","lba":first,"count":count,"hex":hex,
-                    "origin_reads":counts.origin_reads,"cache_read_attempts":counts.cache_reads}),
-                )?;
+                let mut frame = json!({"event":"data","lba":first,"count":count,"hex":hex,
+                    "origin_reads":counts.origin_reads,"cache_read_attempts":counts.cache_reads});
+                if background {
+                    frame["fill_pending"] = json!(session.fill_pending());
+                }
+                report_error(&mut frame, before, counts);
+                emit(&mut out, frame)?;
             }
             _ => return Err(invalid()),
         }
     }
+    let mut closed = json!({"event":"closed"});
+    if background {
+        let before = session.counts();
+        session.stop_cache()?;
+        report_error(&mut closed, before, session.counts());
+    }
     drop(session);
-    emit(&mut out, json!({"event":"closed"}))
+    emit(&mut out, closed)
 }
