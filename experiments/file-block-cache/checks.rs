@@ -140,7 +140,7 @@ fn warm_hit_reads_the_file_with_origin_unreadable() -> io::Result<()> {
             .is_err()
     );
     // A duplicated handle shares the OS file position. A real read of slot 1 must move it.
-    let mut cache_cursor = c.cache.try_clone()?;
+    let mut cache_cursor = c.cache.active()?.try_clone()?;
     cache_cursor.seek(SeekFrom::Start(1))?;
     let before = c.counts;
     expect(c.read_block(1)?, ReadFrom::Cache, expected);
@@ -416,14 +416,17 @@ fn restart_child_with_inherited_images() -> io::Result<()> {
     let (origin, cache) = inherited_files()?;
     let mut c = FileCache::new(origin, cache)?;
     assert_eq!(c.capacity, END as u64);
-    assert_eq!(c.cache.metadata()?.len(), (2 * BLOCK_BYTES) as u64);
+    assert_eq!(
+        c.cache.active()?.metadata()?.len(),
+        (2 * BLOCK_BYTES) as u64
+    );
 
     // Check the shape and contents of both synthetic inputs before any cache fill.
     // The prior cache bytes themselves distinguish the parent's two independent stages.
     let before = data(12);
     let mut previous = vec![0; 2 * BLOCK_BYTES];
-    c.cache.rewind()?;
-    c.cache.read_exact(&mut previous)?;
+    c.cache.active()?.rewind()?;
+    c.cache.active()?.read_exact(&mut previous)?;
     let (role, expected) = if previous.iter().all(|&b| b == 0) {
         ("warm", before)
     } else {
@@ -500,6 +503,9 @@ mod capacity_checks;
 #[path = "mapping_checks.rs"]
 mod mapping_checks;
 
+#[path = "background_checks.rs"]
+mod background_checks;
+
 #[path = "identity_checks.rs"]
 mod identity_checks;
 
@@ -510,3 +516,6 @@ mod buffered_read_checks;
 #[cfg(windows)]
 #[path = "read_stream_checks.rs"]
 mod read_stream_checks;
+
+#[path = "coalesce_checks.rs"]
+mod coalesce_checks;

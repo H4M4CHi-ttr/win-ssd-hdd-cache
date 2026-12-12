@@ -89,6 +89,97 @@ fn probe_from_child() -> io::Result<()> {
 }
 
 #[test]
+fn reader_fault_truncated_cache_stops_once_and_keeps_origin_guarded() -> io::Result<()> {
+    let origin = initial();
+    for mapping in [Mapping::Direct, Mapping::TwoWayLru] {
+        let images = Images::new(&origin)?;
+        let mut session = BufferedReadSession::open_with_scratch(
+            &images.dir,
+            None,
+            8192,
+            mapping,
+            crate::cache::buffered_read::Startup::Active,
+        )?;
+        assert!(session.read_sectors(0, 16)? == origin);
+        session.test_cache_file()?.set_len(64)?;
+        assert!(session.read_sectors(0, 16)? == origin);
+        let after = session.counts();
+        assert_eq!(after.cache_read_errors, 1);
+        assert_eq!(after.cache_reads, 1);
+        assert_eq!(after.cache_write_errors, 0);
+        assert!(session.test_cache_file().is_err());
+        let scratch = images.dir.join("buffered-reader.tmp");
+        let mut replacement = File::create_new(&scratch)?;
+        replacement.write_all(b"new owner")?;
+        drop(replacement);
+        assert_eq!(access_result(images.open("origin.img", false, true))?, 32);
+        for _ in 0..2 {
+            assert!(session.read_sectors(0, 16)? == origin);
+        }
+        assert_eq!(session.counts().origin_reads - after.origin_reads, 2);
+        assert_eq!(session.counts().cache_reads, after.cache_reads);
+        assert_eq!(session.counts().cache_read_errors, 1);
+        drop(session);
+        assert_eq!(fs::read(&scratch)?, b"new owner");
+        fs::remove_file(&scratch)?;
+        assert_eq!(access_result(images.open("origin.img", false, true))?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn reader_fault_crc_mismatch_repairs_only_the_damaged_line() -> io::Result<()> {
+    let origin = initial();
+    let images = Images::new(&origin)?;
+    let mut session = open_session(&images, Mapping::Direct)?;
+    assert!(session.read_sectors(0, 16)? == origin);
+    let file = session.test_cache_file()?;
+    file.rewind()?;
+    file.write_all(&[origin[0] ^ 1])?;
+    assert!(session.read_sectors(0, 16)? == origin);
+    let after = session.counts();
+    assert_eq!((after.checksum_mismatches, after.cache_read_errors), (1, 0));
+    assert_eq!((after.origin_reads, after.cache_reads), (2, 2));
+    assert!(session.read_sectors(0, 16)? == origin);
+    assert_eq!(
+        (session.counts().origin_reads, session.counts().cache_reads),
+        (2, 4)
+    );
+    Ok(())
+}
+
+#[test]
+fn cache_handle_is_retained_during_drain_and_released_before_origin() -> io::Result<()> {
+    let original = initial();
+    let images = Images::new(&original)?;
+    let guarded = |name: &str, writable: bool| {
+        OpenOptions::new()
+            .read(true)
+            .write(writable)
+            .share_mode(1)
+            .open(images.dir.join(name))
+    };
+    let try_writer = |name: &str| access_result(images.open(name, false, true));
+    let mut c = FileCache::new(guarded("origin.img", false)?, guarded("cache.img", true)?)?;
+    c.begin_fill(0)?;
+    assert_eq!(try_writer("cache.img")?, 32);
+    assert_eq!(
+        c.stop_cache().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(try_writer("cache.img")?, 32);
+    assert_eq!(c.complete_fill()?, Publication::Stale);
+    assert_eq!(try_writer("cache.img")?, 32);
+    c.stop_cache()?;
+    assert_eq!(try_writer("cache.img")?, 0);
+    assert_eq!(try_writer("origin.img")?, 32);
+    expect(c.read_block(0)?, ReadFrom::Origin, &original[..4096]);
+    drop(c);
+    assert_eq!(try_writer("origin.img")?, 0);
+    Ok(())
+}
+
+#[test]
 fn a_warm_origin_stays_protected_until_drop_and_reopens_cold() -> io::Result<()> {
     for mapping in [Mapping::Direct, Mapping::TwoWayLru] {
         let mut expected = initial();

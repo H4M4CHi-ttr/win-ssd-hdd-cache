@@ -1,0 +1,25 @@
+--- a/experiments/file-block-cache/winspd/run.ps1
++++ b/experiments/file-block-cache/winspd/run.ps1
+@@ -4 +4 @@
+-      [ValidateSet('Direct', 'ServerDll', 'Recovery', 'WorkerLoss', 'ReadOnly')][string] $Transport = 'Direct')
++      [ValidateSet('Direct', 'ServerDll', 'Recovery', 'WorkerLoss', 'ReadOnly', 'WriteInvalidate')][string] $Transport = 'Direct')
+@@ -98,0 +99,7 @@
++    if ($Transport -eq 'WriteInvalidate') {
++        $owner = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
++        if ($owner.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
++            throw 'The temporary file writer must run without elevation.'
++        }
++        $testName = 'cache::tests::winspd::write_cases::official_write_invalidate'
++    }
+@@ -117 +124,4 @@
+-    } elseif ($workerLoss) {
++    } elseif ($Transport -eq 'WriteInvalidate') {
++        $receiptOk = $lines -match '(?m)^FILE_CACHE_WRITE_INVALIDATE_OK\r?$' -and
++            ([regex]::Matches($lines,'(?m)^WI ')).Count -eq 16
++    } elseif ($workerLoss) {
+--- a/experiments/file-block-cache/winspd/pipe_checks.rs
++++ b/experiments/file-block-cache/winspd/pipe_checks.rs
+@@ -548,0 +549,3 @@
++#[cfg(windows)]
++#[path = "write_cases.rs"]
++mod write_cases;

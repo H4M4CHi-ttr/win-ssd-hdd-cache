@@ -19,6 +19,7 @@ FILES = ("pipe_broker.c", "winspd_sdk.c", "winspd_sdk.h", "run.ps1", "readonly_c
          "pipe_checks.rs", "abrupt_checks.rs", "recovery_checks.rs")
 PACKAGE = "f1157eef805dcbec78a477f2b4ee5abc0049c8a9329444e5d18cab01d3604265"
 GOLDEN = "d0e4089f8b93652d08ed0bcba687e03424bdda35a2d286f78e23a550034bfce5"
+PARTIAL_GOLDEN = "5d55d89e927ac65776c7f4f97c5bd40b02309d345f88ffa49857d5139bc00489"
 CASES = {
     "ro-client-clean": ("1 data exact payload=1024", 0, 2, 0),
     "ro-client-repair": ("1 data exact payload=1024", 0, 3, 1),
@@ -27,12 +28,88 @@ CASES = {
 }
 
 
+# The client sees the same two READs. A short cache must either fall back
+# completely or return the expected medium error with no data.
+EXACT = "1 data exact payload=1024"
+MEDIUM_ERROR = "1 medium_error 03/11 payload=0"
+# second read, client exit, origin reads, file attempts, hit lines, CRC failures, read errors
+GROUPED = {
+    "grouped-clean": (EXACT, 0, 1, 1, 2, 0, 0),
+    "grouped-repair": (EXACT, 0, 2, 2, 1, 1, 0),
+    "grouped-origin-error": (MEDIUM_ERROR, 43, 2, 2, 0, 1, 0),
+    "grouped-bad-delivery": ("1 data differences=1 first=73 payload=1024", 42, 1, 1, 2, 0, 0),
+    "grouped-short": (EXACT, 0, 2, 1, 0, 0, 1),
+    "grouped-short-error": (MEDIUM_ERROR, 43, 2, 1, 0, 0, 1),
+}
+
+
+def verify_grouped(receipts):
+    expected = []
+    for name, (second, code, origins, attempts, hits, crc, errors) in GROUPED.items():
+        expected.extend([
+            f"CLIENT {name} RECEIVED 0 data exact payload=1024",
+            f"CLIENT {name} RECEIVED {second}",
+            f"CLIENT {name} RECEIVER_REAPED code={code}",
+            f"BACKEND {name} origin_reads={origins} cache_attempts={attempts} hit_lines={hits} "
+            f"mismatches={crc} read_errors={errors} stopped={errors} "
+            "origin_unchanged=1 broker_elevated=0 client_elevated=0",
+        ])
+    if receipts != expected:
+        raise ValueError("grouped client, exit or backend receipts differ")
+
+
+def verify_invalidation(lines):
+    """The ordered receipts are scoped to only the opt-in disposable write fixture."""
+    expected = []
+    for mapping in ("direct", "two-way"):
+        for mode, late in (("resident", 0), ("late", 2)):
+            expected += [
+                f"WI {mapping} {mode} lba=7 count=2 invalid_lines=2 late_lines={late} miss_reads=1 hits=2",
+                f"WI {mapping} {mode} lba=9 count=2 invalid_lines=1 late_lines=0 miss_reads=1 hits=1",
+                f"WI {mapping} {mode} requests=8 callbacks=8 explicit_syncs=2 close_syncs=1 "
+                "client_exit=0 origin_exact=1 cache_exact=1",
+                f"WI {mapping} {mode} partial=513 requested=1024 fua=1 write_syncs=0 "
+                f"writer_exit=1117 late_lines={late} reader_exit=0 exact_reads=2 hits=2 read_close_syncs=1",
+            ]
+    records = [line for line in lines if line.startswith("WI ")]
+    if (records != expected or lines.count("FILE_CACHE_WRITE_INVALIDATE_OK") != 1
+            or any(s.startswith(("READ_ONLY ", "CLIENT ", "BACKEND ", "FILE_CACHE_READ_ONLY_OK"))
+                   for s in lines)):
+        raise ValueError("incomplete or inconsistent write-invalidate results")
+    return records
+
+
 def sha(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+def verify_readonly(lines):
+    if any(s.startswith(("WI ", "FILE_CACHE_WRITE_INVALIDATE_OK")) for s in lines):
+        raise ValueError("unexpected write fixture in read-only run")
+    stock = [s for s in lines if s.startswith("READ_ONLY ")]
+    expected_stock = {"ro-write", "ro-warm", "ro-unmap", "ro-fua", "ro-flush", "ro-nocache-flush", "ro-fua-write"}
+    if (len(stock) != 7 or {s.split()[1] for s in stock} != expected_stock or "FILE_CACHE_READ_ONLY_OK" not in lines
+            or not all("backend_mutations=0" in s and "final_origin_verified=1" in s for s in stock)):
+        raise ValueError("official-client regression missing")
+    raw = [s for s in lines if s.startswith(("CLIENT ", "BACKEND "))]
+    required = []
+    for name, (second, code, origins, mismatches) in CASES.items():
+        required.extend([f"CLIENT {name} RECEIVED 0 data exact payload=1024", f"CLIENT {name} RECEIVED {second}",
+                         f"CLIENT {name} RECEIVER_REAPED code={code}",
+                         f"BACKEND {name} origin_reads={origins} cache_attempts=2 mismatches={mismatches} origin_unchanged=1 broker_elevated=0 client_elevated=0"])
+    if raw[:len(required)] != required:
+        raise ValueError("client, exit or backend receipts differ")
+    grouped = raw[len(required):]
+    verify_grouped(grouped)
+    return {"scope": "four per-line and six grouped cases on synthetic data over private local pipes",
+            "official_client_cases": stock, "test_peer_receipts": raw[:len(required)],
+            "grouped_peer_receipts": grouped}
+
+
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    ap.add_argument("--write-invalidate-fixture", action="store_true",
+                    help="only the fixed writer on generated temporary files, no caller image")
     ap.add_argument("--revision", default="HEAD", help="current candidate commit in the local repository")
     compiler = ap.add_mutually_exclusive_group(required=True)
     compiler.add_argument("--rust-bin", type=Path, help="real Rust x64 toolchain bin in an MSVC x64 developer environment")
@@ -76,19 +153,41 @@ def main():
             (wire / n).write_bytes(data)
         if sha(wire / "run.ps1") != "e54637e060d26b07f4bc883cc7be1e48c9922e75d06f6938c290bc72d86f5709":
             raise ValueError("unexpected staging script")
+        # The checkout supplies the peer harness. The selected commit supplies the cache.
+        harness_files = ("run.py", "crc_receiver.h", "receiver_cases.rs", "receiver.patch")
+        if a.write_invalidate_fixture:
+            harness_files += ("write_cases.rs", "write-invalidate.patch")
+        harness = {name: sha(HERE / name) for name in harness_files}
         # The reviewed main does not build or run the external pipe suite by default.
         with (root / CACHE / "checks.rs").open("a", encoding="utf8", newline="\n") as f:
             f.write('\n#[path = "winspd/pipe_checks.rs"]\nmod winspd;\n')
-        patch = HERE / "receiver.patch"
-        for flags in (["--check"], []):
-            subprocess.run(["git", "apply", "--no-index", "--unidiff-zero", *flags, str(patch)], cwd=root, check=True)
-        for n in ("crc_receiver.h", "receiver_cases.rs"):
+        patches = ["receiver.patch"]
+        sources = ["crc_receiver.h", "receiver_cases.rs"]
+        if a.write_invalidate_fixture:
+            patches.append("write-invalidate.patch")
+            sources.append("write_cases.rs")
+        for name in patches:
+            patch = (HERE / name).read_bytes()
+            if hashlib.sha256(patch).hexdigest() != harness[name]:
+                raise ValueError("test patch changed before staging")
+            for flags in (["--check"], []):
+                subprocess.run(["git", "apply", "--no-index", "--unidiff-zero", *flags, "-"],
+                               input=patch, cwd=root, check=True)
+        for n in sources:
             shutil.copyfile(HERE / n, wire / n)
+            if sha(wire / n) != harness[n]:
+                raise ValueError("staged receiver differs from the selected test")
         # Build a separate expected buffer for the peer. No fixture file or backend response is an oracle input.
         start = 7 * 512
         expected = bytes((i % 251 + (i // 512) * 47) % 256 for i in range(start, start + 1024))
         if hashlib.sha256(expected).hexdigest() != GOLDEN:
             raise ValueError("golden vector changed")
+        if a.write_invalidate_fixture:
+            # The client independently expects 512 bytes from sector 7, one new
+            # byte from sector 8, and the original suffix. No request is an input.
+            expected = bytes.fromhex("87c6a393a5ccab46") * 64 + b"\xd5" + expected[513:]
+            if hashlib.sha256(expected).hexdigest() != PARTIAL_GOLDEN:
+                raise ValueError("partial-write comparison vector changed")
         values = [", ".join(f"0x{v:02x}" for v in expected[i:i + 16]) for i in range(0, len(expected), 16)]
         (wire / "crc_expected.h").write_text("static const BYTE crc_expected[1024] = {\n"
                                           + ",\n".join(values) + "\n};\n", encoding="ascii")
@@ -108,45 +207,45 @@ def main():
                    CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS="2", CARGO_INCREMENTAL="0",
                    CARGO_TARGET_DIR=str(root / "target"), CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=str(msvc / "link.exe"),
                    TEMP=str(ru), TMP=str(ru), VSLANG="1033")
+        transport = "WriteInvalidate" if a.write_invalidate_fixture else "ReadOnly"
         command = [str(a.pwsh.resolve()), "-NoProfile", "-NonInteractive", "-File", str(wire / "run.ps1"),
-                   "-Package", str(a.package.resolve()), "-SevenZip", str(a.archiver.resolve()), "-Transport", "ReadOnly"]
+                   "-Package", str(a.package.resolve()), "-SevenZip", str(a.archiver.resolve()), "-Transport", transport]
         r = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, encoding="utf8",
                            errors="replace", timeout=270)
         if r.returncode:
             msg = (r.stdout + "\n" + r.stderr).replace(str(root), "<stage>").replace(str(Path.home()), "<home>")
-            raise RuntimeError("read-only fixture failed:\n" + msg[-5500:])
+            raise RuntimeError(f"{transport} fixture failed:\n" + msg[-5500:])
         lines = r.stdout.splitlines()
-        stock = [s for s in lines if s.startswith("READ_ONLY ")]
-        expected_stock = {"ro-write", "ro-warm", "ro-unmap", "ro-fua", "ro-flush", "ro-nocache-flush", "ro-fua-write"}
-        if (len(stock) != 7 or {s.split()[1] for s in stock} != expected_stock or "FILE_CACHE_READ_ONLY_OK" not in lines
-                or not all("backend_mutations=0" in s and "final_origin_verified=1" in s for s in stock)):
-            raise ValueError("official-client regression missing")
-        raw = [s for s in lines if s.startswith(("CLIENT ", "BACKEND "))]
-        required = []
-        for name, (second, code, origins, mismatches) in CASES.items():
-            required.extend([f"CLIENT {name} RECEIVED 0 data exact payload=1024", f"CLIENT {name} RECEIVED {second}",
-                             f"CLIENT {name} RECEIVER_REAPED code={code}",
-                             f"BACKEND {name} origin_reads={origins} cache_attempts=2 mismatches={mismatches} origin_unchanged=1 broker_elevated=0 client_elevated=0"])
-        if raw != required:
-            raise ValueError("client, exit or backend receipts differ")
+        if a.write_invalidate_fixture:
+            raw = verify_invalidation(lines)
+            results = {"scope": "fixed writes and reads to generated ordinary files over private local pipes",
+                       "write_invalidate_receipts": raw}
+        else:
+            results = verify_readonly(lines)
+            raw = results["test_peer_receipts"] + results["grouped_peer_receipts"]
         binary, = (root / "target/debug/deps").glob("file_block_cache-*.exe")
         binary_pair, = [m.groups() for line in lines if (m := re.fullmatch(
             r"PIPE_BINARY_SHA256 broker=([0-9a-f]{64}) test=([0-9a-f]{64})", line))]
         if binary_pair[1] != sha(binary):
             raise ValueError("Rust executable in staging differs from the compiled test binary")
-        result = {"scope": "four client-side assertions on synthetic data over private local pipes",
+        if any(sha(HERE / name) != value for name, value in harness.items()):
+            raise ValueError("client inputs changed during the run")
+        result = {**results,
                   "candidate_commit": rev, "cache_rs_sha256": sha(root / CACHE / "cache.rs"), "transport_commit": TRANSPORT, "official_package_sha256": PACKAGE,
-                  "fixture_golden_sha256": GOLDEN, "source_sha256": {
-                      n: sha(HERE / n) for n in ("run.py", "crc_receiver.h", "receiver_cases.rs", "receiver.patch")},
+                  "source_sha256": harness,
+                  "hit_runs_sha256": sha(root / CACHE / "hit_runs.rs"),
                   "compiled_broker_source_sha256": sha(wire / "pipe_broker.c"), "broker_and_peer_binary_sha256": binary_pair[0],
                   "rust_test_binary_sha256": binary_pair[1],
-                  "rustc": rust_version[0],
-                  "official_client_cases":stock, "test_peer_receipts":raw}
+                  "staged_launcher_sha256": sha(wire / "run.ps1"),
+                  "background_rs_sha256": sha(root / CACHE / "background.rs"),
+                  "rustc": rust_version[0]}
+        result["fixture_golden_sha256"] = PARTIAL_GOLDEN if a.write_invalidate_fixture else GOLDEN
     with a.result.open("x", encoding="utf8", newline="\n") as f:
         json.dump(result, f, indent=2)
         f.write("\n")
     print("\n".join(raw))
-    print("Official read-only regression cases:", len(stock))
+    if not a.write_invalidate_fixture:
+        print("Official read-only regression cases:", len(results["official_client_cases"]))
 
 
 if __name__ == "__main__":

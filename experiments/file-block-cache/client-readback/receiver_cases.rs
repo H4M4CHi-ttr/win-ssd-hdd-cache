@@ -1,18 +1,22 @@
 use super::*;
 
 pub(super) fn run_all() -> io::Result<()> {
-    for scenario in [
-        "ro-client-clean",
-        "ro-client-repair",
-        "ro-client-origin-error",
-        "ro-client-bad-delivery",
-    ] {
-        run(scenario)?;
+    for grouped in [false, true] {
+        for scenario in [
+            "ro-client-clean",
+            "ro-client-repair",
+            "ro-client-origin-error",
+            "ro-client-bad-delivery",
+        ] {
+            run(scenario, grouped)?;
+        }
     }
+    run("ro-client-short", true)?;
+    run("ro-client-short-error", true)?;
     Ok(())
 }
 
-fn run(scenario: &str) -> io::Result<()> {
+fn run(scenario: &str, grouped: bool) -> io::Result<()> {
     let initial: Vec<u8> = (0..131 * 512)
         .map(|i| ((i % 251 + i / 512 * 47) % 256) as u8)
         .collect();
@@ -26,11 +30,26 @@ fn run(scenario: &str) -> io::Result<()> {
         images.open("origin.img", true, false)?,
         images.open("cache.img", true, true)?,
     )?;
-    let mut broker = start_broker(scenario)?;
+    if grouped {
+        cache.enable_read_coalescing();
+    }
+    // The broker and independent client have no knowledge of the cache layout.
+    // Short reads need only the existing exact-data and medium-error verdicts.
+    let wire_case = match scenario {
+        "ro-client-short" => "ro-client-clean",
+        "ro-client-short-error" => "ro-client-origin-error",
+        name => name,
+    };
+    let mut broker = start_broker(wire_case)?;
     let mut input = broker.0.stdout.take().unwrap();
     let mut output = broker.0.stdin.take().unwrap();
     let repair = scenario == "ro-client-repair" || scenario == "ro-client-origin-error";
-    let denied = scenario == "ro-client-origin-error";
+    let denied = wire_case == "ro-client-origin-error";
+    let short = matches!(scenario, "ro-client-short" | "ro-client-short-error");
+    // In grouped mode damage a byte outside the actual 1 KiB client slice.
+    let changed = if grouped { 8191 } else { 4096 };
+    const TRUNCATED: usize = 4096 + 17;
+    const PREFIX: usize = 7 * 512;
     for seq in 0..2 {
         let frame = receive(&mut input)?;
         let req = Request::decode(&frame)?;
@@ -38,13 +57,25 @@ fn run(scenario: &str) -> io::Result<()> {
             (req.kind, req.hint as u32, req.first, req.count, req.fua),
             (READ, seq, 7, 2, false)
         );
-        if seq == 1 && repair {
-            assert_eq!(images.cache_bytes(4096, 1)?, [initial[4096]]);
+        if seq == 1 && (repair || short) {
             let mut corrupt = images.open("cache.img", false, true)?;
-            corrupt.seek(SeekFrom::Start(4096))?;
-            corrupt.write_all(&[initial[4096] ^ 1])?;
+            if short {
+                assert_eq!(corrupt.metadata()?.len(), 8192);
+                // A partial reply that retained the first requested byte would be wrong.
+                assert_eq!(images.cache_bytes(PREFIX as u64, 1)?, [initial[PREFIX]]);
+                corrupt.seek(SeekFrom::Start(PREFIX as u64))?;
+                corrupt.write_all(&[initial[PREFIX] ^ 1])?;
+                corrupt.set_len(TRUNCATED as u64)?;
+                assert_eq!(images.cache_bytes(PREFIX as u64, 1)?, [initial[PREFIX] ^ 1]);
+                assert_eq!(corrupt.metadata()?.len(), TRUNCATED as u64);
+            } else {
+                let at = changed as u64;
+                assert_eq!(images.cache_bytes(at, 1)?, [initial[changed]]);
+                corrupt.seek(SeekFrom::Start(at))?;
+                corrupt.write_all(&[initial[changed] ^ 1])?;
+                assert_eq!(images.cache_bytes(at, 1)?, [initial[changed] ^ 1]);
+            }
             drop(corrupt);
-            assert_eq!(images.cache_bytes(4096, 1)?, [initial[4096] ^ 1]);
             if denied {
                 // An attribute-only handle to the same synthetic origin exercises a real OS read error.
                 cache.origin = OpenOptions::new()
@@ -64,11 +95,13 @@ fn run(scenario: &str) -> io::Result<()> {
         let result = cache.sector_io(req.first, req.count, false, req.op());
         let reply = req.response(&result)?;
         let expected = if seq == 0 {
-            (2, 0, 0)
+            (if grouped { 1 } else { 2 }, 0, 0)
+        } else if short {
+            (1, 1, 0)
         } else if repair {
             (1, 2, 1)
         } else {
-            (0, 2, 0)
+            (0, if grouped { 1 } else { 2 }, 0)
         };
         assert_eq!(
             (
@@ -78,13 +111,30 @@ fn run(scenario: &str) -> io::Result<()> {
             ),
             expected
         );
+        let stopped = seq == 1 && short;
+        assert_eq!(cache.counts.cache_read_errors, u64::from(stopped));
+        assert_eq!(matches!(cache.cache, CacheFile::Off), stopped);
+        if grouped {
+            let verified = if seq == 0 || short || denied {
+                0
+            } else if repair {
+                1
+            } else {
+                2
+            };
+            assert_eq!(cache.counts.cache_hit_lines, verified);
+        }
         if seq == 1 && denied {
             assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
             assert_eq!(
                 (reply.len(), &reply[16..20]),
                 (HEADER, &[2, 3, 0x11, 0][..])
             );
-            assert!(cache.visible[1].is_none());
+            if short {
+                assert!(cache.visible.is_empty());
+            } else {
+                assert!(cache.visible[1].is_none());
+            }
         } else {
             assert_eq!(result?, SectorReply::Data(initial[3584..4608].to_vec()));
             assert_eq!(&reply[HEADER..], &initial[3584..4608]);
@@ -137,20 +187,41 @@ fn run(scenario: &str) -> io::Result<()> {
     );
     assert_eq!(fs::read(images.dir.join("origin.img"))?, initial);
     let mut final_cache = initial[..8192].to_vec();
-    if denied {
-        final_cache[4096] ^= 1;
+    if short {
+        final_cache.truncate(TRUNCATED);
+        final_cache[PREFIX] ^= 1;
+    } else if denied {
+        final_cache[changed] ^= 1;
     }
-    assert_eq!(images.cache_bytes(0, 8192)?, final_cache);
+    assert_eq!(fs::read(images.dir.join("cache.img"))?, final_cache);
+    let label = if grouped {
+        scenario.replacen("ro-client-", "grouped-", 1)
+    } else {
+        scenario.to_owned()
+    };
     // These lines came from the separate client process via the broker's dedicated output pipe.
     for line in logs
         .lines()
         .filter(|l| l.starts_with("RECEIVED ") || l.starts_with("RECEIVER_REAPED "))
     {
-        println!("CLIENT {scenario} {line}");
+        println!("CLIENT {label} {line}");
     }
-    println!(
-        "BACKEND {scenario} origin_reads={} cache_attempts={} mismatches={} origin_unchanged=1 broker_elevated=0 client_elevated=0",
-        cache.counts.origin_reads, cache.counts.cache_reads, cache.counts.checksum_mismatches
-    );
+    let counts = cache.counts;
+    if grouped {
+        println!(
+            "BACKEND {label} origin_reads={} cache_attempts={} hit_lines={} mismatches={} read_errors={} stopped={} origin_unchanged=1 broker_elevated=0 client_elevated=0",
+            counts.origin_reads,
+            counts.cache_reads,
+            counts.cache_hit_lines,
+            counts.checksum_mismatches,
+            counts.cache_read_errors,
+            u8::from(matches!(cache.cache, CacheFile::Off))
+        );
+    } else {
+        println!(
+            "BACKEND {label} origin_reads={} cache_attempts={} mismatches={} origin_unchanged=1 broker_elevated=0 client_elevated=0",
+            counts.origin_reads, counts.cache_reads, counts.checksum_mismatches
+        );
+    }
     Ok(())
 }
