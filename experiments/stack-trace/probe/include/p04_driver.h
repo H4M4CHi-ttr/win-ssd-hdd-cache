@@ -47,9 +47,11 @@ typedef struct {
     ULONG Binding;
     PDEVICE_OBJECT Target;
     PDEVICE_OBJECT Control;
+#ifndef P04_LAB_FIXED_SELECTOR
     BOOLEAN SelectorValid;
     USHORT SelectorBytes;
     WCHAR Selector[P04_SELECTOR_UNITS];
+#endif
 } P04GlobalState;
 _Static_assert(sizeof(P04FilterExtension) <= 65536, "per-target resident allocation budget");
 
