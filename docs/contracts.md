@@ -17,11 +17,11 @@ planned crates:
 | `crates/cache-engine` | 選定engine adapter | D09/D04で隔離 |
 | `drivers/windows` | Windows driver、必要に応じRust no_std/C WDK shim | D03/D04で管理 |
 | `xtask` | repo整合性検査などの開発補助 | 禁止 |
-| `apps/gui` | Tauri + Vue/TypeScriptの非特権UI | raw I/O禁止 |
+| `apps/gui` | eguiとeframeで作る非特権のWindowsクライアント | 固定したサービスAPIだけを使用。直接のディスクI/Oは禁止 |
 
 host testsにWDK、管理者権限、実disk、network、署名鍵を要求しない。host crateはWindows/Linuxの両方で試験する方針とし、実際の二OS実行をF10の受入gateにする。F01等のportable artifactは実行したhost・独立review・未実行項目を記録して受入できる（F01→F02→F10の循環を作らない）。Windows未実行をPASSと表示しない。最初のF01ではcache-typesのrangeとworkspaceだけを作り、未使用crateの空殻を大量に作らない。依存crateは必要なtaskで追加する。各taskのFilesは主要pathを列挙しており、そのtaskに必要なworkspace登録/Cargo.lock/lib.rs export/test登録は付随変更として許可する。無関係な依存更新は行わず、共有ファイルの統合順を調整する。
 
-serde/serde_json等は用途とlicenseを記録してpin。unsafeな自作JSON parserや勝手なJSON Valueへのroundtripで重複キーを消す処理は避ける。GUIのexact Tauri/Node/package versionsはU01でpinし、kernel toolchainとは独立に管理する。
+serde/serde_json等は用途とlicenseを記録してpin。unsafeな自作JSON parserや勝手なJSON Valueへのroundtripで重複キーを消す処理は避ける。GUIに使うeguiとeframeの版、機能、描画方式と日本語フォントはU01で固定し、カーネル用ツールとは独立に管理する。
 
 ## 2. 固定契約: byte range（F01）
 
@@ -159,7 +159,7 @@ D02がtraceを凍結する際、origin-write submit/apply/complete、read snapsh
 - panic/unwindをFFI/kernel境界に越境させない。panic/OOM方針はD03/D04で定義し、panic=abortだけを安全な回復策と呼ばない。
 - Rust参照/Vec/String/未検証enumをC/wireへ直接渡さない。固定幅値・checked length・opaque handleを使い、invalid valueをRustの有効な型へ作り込まない。
 - host向け依存をno_std kernelへ流用しない。allocator/Dropが待機できるIRQLとpoolを明示。
-- 生のdisk操作をTauri commandとして公開しない。frontend validationとは別にserviceで再検証する。
+- [管理画面](adr/0020-windows-management-ui.md)からデバイスを直接操作しない。サービスは呼び出し元の権限と対象を再検証する。画面の再描画から管理要求を再送しない。
 
 
 ## 10. 固定契約: fake completion queue（F03）

@@ -62,7 +62,7 @@ be established separately. The selector and live command-line switch are guards,
 not authorization. The deliberate nonzero-InPath usage veto is not blanket I/O
 transparency; it does not make attachment to an existing special-use path safe.
 
-The product driver, cache-engine integration, service, Tauri GUI, signing,
+The product driver, cache-engine integration, service, management UI, signing,
 installation, performance and runtime qualification remain separate work. No
 D01/D04/D10/F08/F09/G1 or owner approval follows from a successful source build.
 

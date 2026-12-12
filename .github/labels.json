@@ -67,7 +67,7 @@
     },
     {
       "name": "area:gui",
-      "description": "Tauri/Vue UI"
+      "description": "Windowsの非特権GUI（egui・eframe）"
     },
     {
       "name": "area:tooling",

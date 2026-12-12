@@ -11,16 +11,18 @@
 | 一般user → service | raw disk操作や他user内容への権限昇格 | ACL付きlocal IPC、peer認証/認可、操作別権限、server側再検証 |
 | service → kernel | malformed IOCTL、任意pointer/len、任意disk | versioned bounded ABI、allowlist opcode、checked ranges、独立review |
 | Rust → C/WDK/OCF | aliasing、invalid enum、panic unwind、二重解放 | narrow FFI、opaque handle、固定幅型、SAFETY契約、callback IRQL |
-| GUI → service | XSSから管理操作 | Tauri capability/CSP最小化、任意shell/raw IOCTL禁止、非特権UI |
+| GUI → service | 古い対象表示のまま実行、再描画や再接続で二重送信 | 非特権GUI、操作ごとの認可と対象再検証、未確定の要求を再送しない |
 | SSD → kernel/caller | 不正/古いcache、hang、late DMA | 検証/epoch/range/slot ownership、独立buffer、原本fallback |
 | 開発者 → release | PRが署名鍵へ到達、依存差替え | trusted release分離、immutable pin、review、SBOM/通知 |
 | 運用 → confidential data | cache残留、診断漏洩 | allowlist診断、暗号化境界検証、消去の限界を明示 |
 
 local administrator/kernel侵害まで防げると主張しない。一方、管理者だけが設定する製品だから無権限のIOCTLを安全確認不要とはしない。
 
-## 2. Tauriの制約
+## 2. 非特権GUIとサービスの役割
 
-TauriはGUI層だけ。status表示と、固定された管理APIへのUIを提供する。WebViewを管理者権限で常用しない。remote content、任意filesystem/shell/network権限を既定で与えない。CSP/capabilitiesをversion管理し、Vue/TypeScriptの型とRust/serviceの検証を独立に保つ。
+[eguiとeframeで作る画面](adr/0020-windows-management-ui.md)は一般ユーザーとして起動し、状態表示と確認操作を担当する。外部コンテンツを読み込まず、任意のシェル実行、ファイル操作、ネットワークアクセスの機能を提供しない。GUIにデバイスハンドル、任意のIOCTL、鍵を渡さない。診断は許可リストの範囲で扱う。
+
+描画と管理要求の送信を分ける。サービスは呼び出し元と操作ごとの権限を独立に確認し、重複した実行を拒否する。再描画、タイムアウト、再接続時に同じ要求を自動送信しない。画面を閉じても処理の停止を推定せず、サービスで確認できるまで結果を未確定とする。
 
 破壊的なcache partition初期化は、UIの確認ボタンだけでは不十分。serviceが現在のtarget fingerprint、対象がcache専用で原本/OSではないこと、明示確認tokenを再検証する。GUI導入で既存CLIの安全条件を緩めない。live操作はC04/C06完成後、U01で権限レビューしてから。
 

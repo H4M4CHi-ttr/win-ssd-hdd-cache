@@ -3,7 +3,7 @@
 Read README.md, docs/README.md, docs/agent-routing.md, and the assigned issue before changing code.
 
 ## Non-negotiable
-- Primary implementation: Rust. Necessary GUI: Tauri (Vue/TypeScript frontend). Use C/WDK or another SDK only at justified Windows/OCF boundaries with an ADR.
+- Primary implementation: Rust. Future Windows GUI: unprivileged Rust client using egui and eframe (ADR-020). Use C/WDK or another SDK only at justified Windows/OCF boundaries with an ADR.
 - Portable host implementation has started. Do not claim a production driver, verified Windows support, or completed hardware tests.
 - HDD remains the only authoritative copy. Initial product is clean read cache / Write-Invalidate, not write-back. No persistent cache reuse.
 - Follow INV-01 through INV-12 in the design. A read cache can still corrupt the origin indirectly by returning stale filesystem metadata.
