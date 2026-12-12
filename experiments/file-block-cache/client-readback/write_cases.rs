@@ -71,7 +71,218 @@ fn prime(cache: &mut FileCache, initial: &[u8], late: bool) -> io::Result<Option
     }
 }
 
-fn case(mapping: Mapping, late: bool) -> io::Result<()> {
+fn close_flush(
+    cache: &mut FileCache,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    let before = cache.counts.origin_syncs;
+    let mut end = [0; 4];
+    input.read_exact(&mut end)?;
+    assert_eq!(u32::from_le_bytes(end), 0x464c5348);
+    assert_eq!(
+        cache.sector_io(0, 0, false, SectorOp::Flush)?,
+        SectorReply::Flushed
+    );
+    assert_eq!(cache.counts.origin_syncs, before + 1);
+    output.write_all(&0u32.to_le_bytes())?;
+    output.flush()
+}
+
+fn finish(
+    mut broker: super::live::OwnedChild,
+    mut input: impl Read,
+    ops: &[u8],
+    close: bool,
+    client: &[&str],
+) -> io::Result<()> {
+    let status = broker.0.wait()?;
+    let mut logs = String::new();
+    broker.0.stderr.take().unwrap().read_to_string(&mut logs)?;
+    let mut extra = Vec::new();
+    input.read_to_end(&mut extra)?;
+    assert!(status.success() && extra.is_empty());
+    let stopped = format!(
+        "SDK stopped callbacks={} rejected=0 close_calls={} close_error=0 waited=1",
+        ops.len(),
+        u8::from(close)
+    );
+    for marker in [
+        "BROKER_TOKEN elevated=0",
+        "BROKER peer-verified",
+        "SDK ready inner-peer=verified dispatchers=1",
+        stopped.as_str(),
+    ]
+    .into_iter()
+    .chain(client.iter().copied())
+    {
+        assert_eq!(
+            logs.lines().filter(|s| *s == marker).count(),
+            1,
+            "missing or duplicated {marker}"
+        );
+    }
+    let observed: Vec<_> = logs
+        .lines()
+        .filter(|s| s.starts_with("SDK outer-request ") || s.starts_with("SDK callback "))
+        .collect();
+    let wanted: Vec<_> = ops
+        .iter()
+        .enumerate()
+        .flat_map(|(i, k)| {
+            [
+                format!("SDK outer-request kind={k}"),
+                format!("SDK callback ordinal={} kind={k}", i + 1),
+            ]
+        })
+        .collect();
+    assert_eq!(observed, wanted);
+    Ok(())
+}
+
+fn retire_late_fill(
+    cache: &mut FileCache,
+    images: &Images,
+    release: SyncSender<()>,
+    expected: &[u8],
+    old: &[u8],
+) -> io::Result<()> {
+    assert!(cache.fill_pending());
+    assert_files(images, expected, &[0u8; PAIR])?;
+    release.send(()).map_err(io::Error::other)?;
+    cache.collect_fills(true);
+    assert!(matches!(cache.cache, CacheFile::Active(_)));
+    assert_eq!(cache.counts.cache_write_errors, 0);
+    assert_eq!(cache.visible, [None, None]);
+    assert_files(images, expected, old)
+}
+
+// Use the same live cache for both clients. A fresh FileCache would hide a
+// missing invalidation by dropping all old tags between the WRITE and READ.
+fn failed_write(
+    cache: &mut FileCache,
+    images: &Images,
+    expected: &mut [u8],
+    release: Option<SyncSender<()>>,
+) -> io::Result<()> {
+    const START: usize = 7 * 512;
+    const PREFIX: usize = 513;
+    let previous = expected[..PAIR].to_vec();
+    let pattern = expected_write(7);
+    let mut broker = start_broker("write-error")?;
+    let mut input = broker.0.stdout.take().unwrap();
+    let mut output = broker.0.stdin.take().unwrap();
+    let frame = receive(&mut input)?;
+    let req = Request::decode(&frame)?;
+    assert_eq!(
+        (req.kind, req.first, req.count, req.fua, req.hint as u32),
+        (WRITE, 7, 2, true, 0)
+    );
+    assert!(req.data == pattern);
+    // Apply a real prefix inside the disposable ordinary file, then inject
+    // failure. A failed WRITE cannot be interpreted as "nothing changed".
+    let mut applied = false;
+    let result = cache.sector_io_with_origin(
+        req.first,
+        req.count,
+        req.fua,
+        req.op(),
+        |file, bytes| {
+            assert_eq!(file.stream_position()?, START as u64);
+            assert!(bytes == pattern);
+            file.write_all(&bytes[..PREFIX])?;
+            applied = true;
+            Err(io::Error::other("injected after 513 bytes"))
+        },
+        |_| panic!("no FUA sync after the injected write error"),
+    );
+    assert!(
+        applied
+            && result
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::Other)
+    );
+    let reply = req.response(&result)?;
+    assert_eq!(
+        (reply.len(), &reply[16..20]),
+        (HEADER, &[2, 3, 0x0c, 0][..])
+    );
+    assert_eq!(cache.counts.origin_syncs, 0);
+    assert_eq!(cache.visible, [None, None]);
+    expected[START..START + PREFIX].copy_from_slice(&pattern[..PREFIX]);
+    assert_ne!(expected[START], previous[START]);
+    assert_ne!(expected[LINE], previous[LINE]);
+    assert_ne!(expected[LINE + 1], pattern[513]);
+    let empty = [0u8; PAIR];
+    assert_files(
+        images,
+        expected,
+        if release.is_some() { &empty } else { &previous },
+    )?;
+    send(&mut output, &reply)?;
+    drop(output);
+    finish(
+        broker,
+        input,
+        &[WRITE],
+        false,
+        &["BROKER client-result=1117 reaped=1"],
+    )?;
+
+    // The custom read-only receiver's independently generated comparison
+    // vector is pinned in run.py. Both replies must match all 1,024 bytes.
+    let mut reader = start_broker("ro-client-clean")?;
+    let mut input = reader.0.stdout.take().unwrap();
+    let mut output = reader.0.stdin.take().unwrap();
+    let mut gate = release;
+    for i in 0..2 {
+        let frame = receive(&mut input)?;
+        let req = Request::decode(&frame)?;
+        assert_eq!(
+            (req.kind, req.first, req.count, req.fua, req.hint as u32),
+            (READ, 7, 2, false, i)
+        );
+        if let Some(release) = gate.take() {
+            retire_late_fill(cache, images, release, expected, &previous)?;
+        }
+        let before = cache.counts;
+        let result = cache.sector_io(req.first, req.count, req.fua, req.op());
+        let reply = req.response(&result)?;
+        assert_eq!((reply.len(), reply[16]), (HEADER + 1024, 0));
+        assert!(reply[HEADER..] == expected[START..START + 1024]);
+        assert_eq!(
+            (
+                cache.counts.origin_reads - before.origin_reads,
+                cache.counts.cache_reads - before.cache_reads,
+                cache.counts.cache_hit_lines - before.cache_hit_lines
+            ),
+            if i == 0 { (1, 0, 0) } else { (0, 1, 2) }
+        );
+        cache.collect_fills(true);
+        published(cache);
+        assert_files(images, expected, &expected[..PAIR])?;
+        send(&mut output, &reply)?;
+    }
+    close_flush(cache, &mut input, &mut output)?;
+    assert_eq!(cache.counts.origin_syncs, 1);
+    drop(output);
+    finish(
+        reader,
+        input,
+        &[READ, READ],
+        true,
+        &[
+            "RECEIVER_TOKEN elevated=0",
+            "SDK advertised write_protected=1 unmap=0",
+            "RECEIVED 0 data exact payload=1024",
+            "RECEIVED 1 data exact payload=1024",
+            "RECEIVER_REAPED code=0",
+        ],
+    )?;
+    assert_files(images, expected, &expected[..PAIR])
+}
+
+fn case(mapping: Mapping, late: bool, partial: bool) -> io::Result<()> {
     let policy = match mapping {
         Mapping::Direct => "direct",
         Mapping::TwoWayLru => "two-way",
@@ -99,6 +310,14 @@ fn case(mapping: Mapping, late: bool) -> io::Result<()> {
         &expected,
         if late { &empty } else { &initial[..PAIR] },
     )?;
+    if partial {
+        failed_write(&mut cache, &images, &mut expected, release)?;
+        let old_writes = if late { 2 } else { 0 };
+        println!(
+            "WI {policy} {mode} partial=513 requested=1024 fua=1 write_syncs=0 writer_exit=1117 late_lines={old_writes} reader_exit=0 exact_reads=2 hits=2 read_close_syncs=1"
+        );
+        return Ok(());
+    }
     let mut broker = start_broker("warm")?;
     let mut input = broker.0.stdout.take().unwrap();
     let mut output = broker.0.stdin.take().unwrap();
@@ -140,14 +359,13 @@ fn case(mapping: Mapping, late: bool) -> io::Result<()> {
         }
         if seq == 1 && late {
             // This READ reached Rust via the DLL after the broker delivered WRITE success.
-            assert!(cache.fill_pending());
-            assert_files(&images, &expected, &empty)?;
-            release.take().unwrap().send(()).map_err(io::Error::other)?;
-            cache.collect_fills(true);
-            assert!(matches!(cache.cache, CacheFile::Active(_)));
-            assert_eq!(cache.counts.cache_write_errors, 0);
-            assert_eq!(cache.visible, [None, None]);
-            assert_files(&images, &expected, &previous)?;
+            retire_late_fill(
+                &mut cache,
+                &images,
+                release.take().unwrap(),
+                &expected,
+                &previous,
+            )?;
         }
         let prior = cache.counts;
         let result = cache.sector_io(req.first, req.count, req.fua, req.op());
@@ -210,51 +428,16 @@ fn case(mapping: Mapping, late: bool) -> io::Result<()> {
     }
     assert!(release.is_none());
     assert_eq!(cache.counts.origin_syncs, 2);
-    let mut end = [0; 4];
-    input.read_exact(&mut end)?;
-    assert_eq!(u32::from_le_bytes(end), 0x464c5348);
-    assert_eq!(
-        cache.sector_io(0, 0, false, SectorOp::Flush)?,
-        SectorReply::Flushed
-    );
+    close_flush(&mut cache, &mut input, &mut output)?;
     assert_eq!(cache.counts.origin_syncs, 3);
-    output.write_all(&0u32.to_le_bytes())?;
-    output.flush()?;
     drop(output);
-    let status = broker.0.wait()?;
-    let mut logs = String::new();
-    broker.0.stderr.take().unwrap().read_to_string(&mut logs)?;
-    let mut extra = Vec::new();
-    input.read_to_end(&mut extra)?;
-    assert!(status.success() && extra.is_empty());
-    for marker in [
-        "BROKER_TOKEN elevated=0",
-        "BROKER peer-verified",
-        "SDK ready inner-peer=verified dispatchers=1",
-        "BROKER client-result=0 reaped=1",
-        "SDK stopped callbacks=8 rejected=0 close_calls=1 close_error=0 waited=1",
-    ] {
-        assert_eq!(
-            logs.lines().filter(|s| *s == marker).count(),
-            1,
-            "missing or duplicated {marker}"
-        );
-    }
-    let observed: Vec<_> = logs
-        .lines()
-        .filter(|s| s.starts_with("SDK outer-request ") || s.starts_with("SDK callback "))
-        .collect();
-    let wanted: Vec<_> = ops
-        .iter()
-        .enumerate()
-        .flat_map(|(i, k)| {
-            [
-                format!("SDK outer-request kind={k}"),
-                format!("SDK callback ordinal={} kind={k}", i + 1),
-            ]
-        })
-        .collect();
-    assert_eq!(observed, wanted);
+    finish(
+        broker,
+        input,
+        &ops,
+        true,
+        &["BROKER client-result=0 reaped=1"],
+    )?;
     assert_files(&images, &expected, &expected[..PAIR])?;
     println!(
         "WI {policy} {mode} requests=8 callbacks=8 explicit_syncs=2 close_syncs=1 client_exit=0 origin_exact=1 cache_exact=1"
@@ -276,7 +459,8 @@ fn official_write_invalidate() -> io::Result<()> {
     );
     for mapping in [Mapping::Direct, Mapping::TwoWayLru] {
         for late in [false, true] {
-            case(mapping, late)?;
+            case(mapping, late, false)?;
+            case(mapping, late, true)?;
         }
     }
     println!("FILE_CACHE_WRITE_INVALIDATE_OK");

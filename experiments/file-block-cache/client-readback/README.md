@@ -33,7 +33,15 @@ The two layouts each run once with old lines resident and once with their backgr
 
 The test inspects tags after the write operation and before its reply. The ordering of invalidation before the origin file operation is visible in [the Rust write path](../cache.rs) and exercised by the [failed-write tests](../background_checks.rs). The stock client uses a synchronous request sequence. This test checks the Rust responses and the broker's record of the stock client's result. It does not inspect the stock client's internal buffer, emulate power loss, publish a disk or test a product filter.
 
-The Windows x64 run on 2026-12-13 JST used Rust 1.99.1, the cache at `9f0c707` and the test files in this change. Both layouts passed with resident and delayed fills. The original seven protection cases and ten receiver cases also passed. In isolated build copies, the assertions caught three incorrect behaviors, namely keeping old visible tags, publishing a revoked late fill and discarding both lines on the second write.
+The Windows x64 run on 2026-12-13 JST used Rust 1.99.1, the cache at `9f0c707` and the harness at `2f49e88`. Both layouts passed with resident and delayed fills. The original seven protection cases and ten receiver cases also passed. In isolated build copies, the assertions caught three incorrect behaviors, namely keeping old visible tags, publishing a revoked late fill and discarding both lines on the second write.
+
+### A failed write with a real prefix
+
+Each combination of layout and fill timing has a separate failure case. The stock client issues a 1,024-byte FUA WRITE across two lines. The fixture writes exactly 513 bytes to its ordinary origin and injects an error at that point. The WRITE returns CHECK CONDITION (sense 03/0C) to the broker, the stock client exits with error 1117, and the failed path performs zero FUA syncs. A failed write may have changed the origin.
+
+A new read-only peer connects to the same Rust cache after the writer exits. In the delayed case, the old fill completes only when that peer's first READ has reached Rust. The old bytes must reach the file without making either line visible. The peer compares two replies to an independently generated 1,024-byte vector consisting of 513 new bytes and 511 original bytes. The first read must come from the origin, the second from two verified hits. The reader's shutdown sync is counted separately.
+
+On Windows x64, the cache at `c9569cd` passed the four failure cases and the original successful writes using this harness. The injected failure describes an ordinary-file test schedule only. It predicts neither the length of an actual partial device write nor the bytes that would survive loss of power.
 
 ## Run on a prepared host
 
@@ -54,7 +62,7 @@ python -B experiments/file-block-cache/client-readback/run.py `
     --result client-readback-result.json
 ```
 
-For the separate write fixture, append `--write-invalidate-fixture` to the command above and use a different result file. Its `write_invalidate_receipts` contain only the four write cases. Each write record includes the invalid-line count and any late writes. The summary separates explicit and shutdown syncs.
+For the separate write fixture, append `--write-invalidate-fixture` to the command above and use a different result file. `write_invalidate_receipts` covers four successful-write cases and four partial-failure cases. The records distinguish explicit syncs, a failed FUA write and the subsequent reader shutdown.
 
 `--revision` selects committed candidate bytes; it defaults to HEAD. A separately prepared offline project tool bundle can be passed with `--tool-root` in place of `--rust-bin`. The experiment builds in a temporary checkout, applies the small test patch only to the pinned transport source and uses one dispatcher. Both modes record the candidate and transport commits and source and binary hashes. The read-only result also records the seven official-client summaries and the four original transcripts in `test_peer_receipts` and six additional transcripts in `grouped_peer_receipts`. Use this checkout with a candidate that supports grouped reads. The cache source comes from `--revision` and the client test files come from this directory. Ordinary Cargo tests on CI do not run this external-package experiment.
 

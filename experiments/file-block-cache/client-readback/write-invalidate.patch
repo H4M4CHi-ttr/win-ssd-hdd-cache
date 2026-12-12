@@ -15,7 +15,7 @@
 -    } elseif ($workerLoss) {
 +    } elseif ($Transport -eq 'WriteInvalidate') {
 +        $receiptOk = $lines -match '(?m)^FILE_CACHE_WRITE_INVALIDATE_OK\r?$' -and
-+            ([regex]::Matches($lines,'(?m)^WI ')).Count -eq 12
++            ([regex]::Matches($lines,'(?m)^WI ')).Count -eq 16
 +    } elseif ($workerLoss) {
 --- a/experiments/file-block-cache/winspd/pipe_checks.rs
 +++ b/experiments/file-block-cache/winspd/pipe_checks.rs

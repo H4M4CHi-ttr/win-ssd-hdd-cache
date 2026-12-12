@@ -19,6 +19,7 @@ FILES = ("pipe_broker.c", "winspd_sdk.c", "winspd_sdk.h", "run.ps1", "readonly_c
          "pipe_checks.rs", "abrupt_checks.rs", "recovery_checks.rs")
 PACKAGE = "f1157eef805dcbec78a477f2b4ee5abc0049c8a9329444e5d18cab01d3604265"
 GOLDEN = "d0e4089f8b93652d08ed0bcba687e03424bdda35a2d286f78e23a550034bfce5"
+PARTIAL_GOLDEN = "5d55d89e927ac65776c7f4f97c5bd40b02309d345f88ffa49857d5139bc00489"
 CASES = {
     "ro-client-clean": ("1 data exact payload=1024", 0, 2, 0),
     "ro-client-repair": ("1 data exact payload=1024", 0, 3, 1),
@@ -67,6 +68,8 @@ def verify_invalidation(lines):
                 f"WI {mapping} {mode} lba=9 count=2 invalid_lines=1 late_lines=0 miss_reads=1 hits=1",
                 f"WI {mapping} {mode} requests=8 callbacks=8 explicit_syncs=2 close_syncs=1 "
                 "client_exit=0 origin_exact=1 cache_exact=1",
+                f"WI {mapping} {mode} partial=513 requested=1024 fua=1 write_syncs=0 "
+                f"writer_exit=1117 late_lines={late} reader_exit=0 exact_reads=2 hits=2 read_close_syncs=1",
             ]
     records = [line for line in lines if line.startswith("WI ")]
     if (records != expected or lines.count("FILE_CACHE_WRITE_INVALIDATE_OK") != 1
@@ -179,6 +182,12 @@ def main():
         expected = bytes((i % 251 + (i // 512) * 47) % 256 for i in range(start, start + 1024))
         if hashlib.sha256(expected).hexdigest() != GOLDEN:
             raise ValueError("golden vector changed")
+        if a.write_invalidate_fixture:
+            # The client independently expects 512 bytes from sector 7, one new
+            # byte from sector 8, and the original suffix. No request is an input.
+            expected = bytes.fromhex("87c6a393a5ccab46") * 64 + b"\xd5" + expected[513:]
+            if hashlib.sha256(expected).hexdigest() != PARTIAL_GOLDEN:
+                raise ValueError("partial-write comparison vector changed")
         values = [", ".join(f"0x{v:02x}" for v in expected[i:i + 16]) for i in range(0, len(expected), 16)]
         (wire / "crc_expected.h").write_text("static const BYTE crc_expected[1024] = {\n"
                                           + ",\n".join(values) + "\n};\n", encoding="ascii")
@@ -230,8 +239,7 @@ def main():
                   "staged_launcher_sha256": sha(wire / "run.ps1"),
                   "background_rs_sha256": sha(root / CACHE / "background.rs"),
                   "rustc": rust_version[0]}
-        if not a.write_invalidate_fixture:
-            result["fixture_golden_sha256"] = GOLDEN
+        result["fixture_golden_sha256"] = PARTIAL_GOLDEN if a.write_invalidate_fixture else GOLDEN
     with a.result.open("x", encoding="utf8", newline="\n") as f:
         json.dump(result, f, indent=2)
         f.write("\n")
