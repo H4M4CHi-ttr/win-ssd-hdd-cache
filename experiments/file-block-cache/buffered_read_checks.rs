@@ -93,7 +93,8 @@ fn reader_fault_truncated_cache_stops_once_and_keeps_origin_guarded() -> io::Res
     let origin = initial();
     for mapping in [Mapping::Direct, Mapping::TwoWayLru] {
         let images = Images::new(&origin)?;
-        let mut session = BufferedReadSession::open_with_scratch(&images.dir, None, 8192, mapping)?;
+        let mut session =
+            BufferedReadSession::open_with_scratch(&images.dir, None, 8192, mapping, false)?;
         assert!(session.read_sectors(0, 16)? == origin);
         session.test_cache_file()?.set_len(64)?;
         assert!(session.read_sectors(0, 16)? == origin);

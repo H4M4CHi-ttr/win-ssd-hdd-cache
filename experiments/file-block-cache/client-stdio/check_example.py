@@ -406,6 +406,94 @@ def check_coalesced(exe, directory):
     return report
 
 
+def check_cold_restart(exe, directory):
+    """Keep the origin protected across failed and successful explicit restarts."""
+    origin = directory / "origin.img"
+    results = {}
+    with tempfile.TemporaryDirectory(prefix="cold restart ", dir=directory) as temp:
+        root = Path(temp)
+        cache = root / "scratch"
+        cache.mkdir()
+        scratch = cache / SCRATCH
+        saved = root / "original location"
+        alias = root / "alias"
+        os.link(origin, alias)
+        for mapping in ("direct", "two-way"):
+            for background in (False, True):
+                args = ["--serve", "8192", mapping]
+                if background:
+                    args.append("--background-fill")
+                args.extend(["--coalesce-misses", "--allow-cold-restart", "--cache-dir", str(cache)])
+                reject = once(exe, directory, args + ["extra"], b"QUIT\n")
+                assert reject.returncode == 2 and not reject.stdout and not scratch.exists()
+                with Peer(exe, directory, *args) as peer:
+                    ready = peer.frame()
+                    assert ready["allow_cold_restart"] is True and ready["mapping"] == mapping
+                    assert ready["cache_bytes"] == 8192 and ready["coalesce_misses"] is True
+                    assert ready.get("background_fill", False) is background
+
+                    def control(command, event, **fields):
+                        peer.send((command + "\n").encode("ascii"))
+                        assert peer.frame() == {"event": event, **fields}
+                        assert write_access(origin) == write_access(alias) == 32
+
+                    def read(start, count, expected):
+                        peer.send(f"READ {start} {count}\n".encode("ascii"))
+                        frame = peer.frame()
+                        assert (frame["event"], frame["lba"], frame["count"]) == ("data", start, count)
+                        assert bytes.fromhex(frame["hex"]) == ORIGIN[512 * start:512 * (start + count)]
+                        assert (frame["origin_reads"], frame["cache_read_attempts"]) == expected
+                        if background:
+                            control("WAIT-FILL", "fill_idle")
+
+                    read(0, 16, (1, 0))
+                    control("CACHE-ON", "cache_on_rejected", reason="not_stopped")
+                    read(0, 16, (1, 2))
+                    control("CACHE-OFF", "cache_off")
+                    assert not scratch.exists()
+                    with scratch.open("xb") as f:
+                        f.write(b"other owner's data")
+                    control("CACHE-ON", "cache_on_rejected", reason="unavailable")
+                    read(0, 16, (2, 2))
+                    assert scratch.read_bytes() == b"other owner's data"
+                    scratch.unlink()
+                    alias.rename(scratch)
+                    try:
+                        peer.send(b"CACHE-ON\n")
+                        assert peer.frame() == {"event": "cache_on_rejected", "reason": "unavailable"}
+                        assert write_access(origin) == 32 and scratch.samefile(origin)
+                        assert scratch.read_bytes() == ORIGIN
+                    finally:
+                        scratch.rename(alias)
+                    # A different ordinary directory can occupy the same absolute path.
+                    cache.rename(saved)
+                    cache.mkdir()
+                    control("CACHE-ON", "cache_on_rejected", reason="unavailable")
+                    assert not scratch.exists() and not (saved / SCRATCH).exists()
+                    cache.rmdir()
+                    saved.rename(cache)
+                    read(0, 16, (3, 2))
+                    assert not scratch.exists()  # There is no automatic retry.
+                    control("CACHE-ON", "cache_on", cold=True)
+                    assert write_access(scratch) == 32
+                    read(1, 14, (4, 2))  # Two partial lines still form one grouped miss.
+                    read(0, 16, (4, 4))
+                    control("CACHE-OFF", "cache_off")
+                    control("CACHE-ON", "cache_on", cold=True)
+                    # On the two-way layout, block 2 must not evict block 0.
+                    read(0, 1, (5, 4))
+                    read(16, 1, (6, 4))
+                    last = (7, 4) if mapping == "direct" else (6, 5)
+                    read(0, 1, last)
+                    peer.send(b"QUIT\n")
+                    assert peer.frame() == {"event": "closed"}
+                    peer.finish(0)
+                    assert not scratch.exists() and not (directory / SCRATCH).exists()
+                    assert write_access(origin) == 0 and origin.read_bytes() == ORIGIN
+                    results[f"{mapping}-{background}"] = {"denied": 4, "cold_starts": 2, "counters": last}
+    return results
+
+
 def main():
     if not __debug__ or os.name != "nt" or len(sys.argv) != 2:
         raise SystemExit("usage: python check_example.py <built Windows buffered-image-reader.exe> (no -O)")
@@ -452,6 +540,7 @@ def main():
         results["cache_off"] = check_cache_off(exe, directory)
         results["background_fill"] = check_background_fill(exe, directory)
         results["coalesced"] = check_coalesced(exe, directory)
+        results["cold_restart"] = check_cold_restart(exe, directory)
 
         layout_counts = {}
         for size, policy, wanted in (("8192", "direct", (4, 0)), ("8192", "two-way", (2, 2)), ("16384", "direct", (2, 2))):

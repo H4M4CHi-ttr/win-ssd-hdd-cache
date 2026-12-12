@@ -232,21 +232,18 @@ fn check_cache_bytes(cache_bytes: u64) -> io::Result<()> {
     Ok(())
 }
 
-impl FileCache {
-    fn new(origin: File, cache: File) -> io::Result<Self> {
-        Self::with_cache_bytes(origin, cache, DEFAULT_CACHE_BYTES)
-    }
+// Fully checked, unpublished storage. Preparation borrows the authoritative
+// handle, so a failed cold restart cannot release the origin.
+struct ColdStorage {
+    file: File,
+    capacity: u64,
+    visible: Vec<Option<u64>>,
+    checksums: Vec<u32>,
+    victim_way: Vec<u8>,
+}
 
-    fn with_cache_bytes(origin: File, cache: File, cache_bytes: u64) -> io::Result<Self> {
-        Self::with_mapping(origin, cache, cache_bytes, Mapping::Direct)
-    }
-
-    fn with_mapping(
-        origin: File,
-        cache: File,
-        cache_bytes: u64,
-        mapping: Mapping,
-    ) -> io::Result<Self> {
+impl ColdStorage {
+    fn prepare(origin: &File, cache: File, cache_bytes: u64, mapping: Mapping) -> io::Result<Self> {
         let line_bytes = BLOCK_BYTES as u64;
         check_cache_bytes(cache_bytes)?;
         let original = origin.metadata()?;
@@ -258,7 +255,7 @@ impl FileCache {
             ));
         }
         require_distinct_backings(
-            backing_key(&origin, &original)?,
+            backing_key(origin, &original)?,
             backing_key(&cache, &backing)?,
         )?;
         // Slots above the last origin block are unreachable. Keep one for empty
@@ -284,15 +281,41 @@ impl FileCache {
         visible.resize(slots, None);
         checksums.resize(slots, 0);
         Ok(Self {
-            background: None,
-            origin,
-            cache: CacheFile::Active(cache),
-            bypass_on_io_error: false,
-            coalesce_misses: false,
+            file: cache,
             capacity: original.len(),
             visible,
             checksums,
             victim_way,
+        })
+    }
+}
+
+impl FileCache {
+    fn new(origin: File, cache: File) -> io::Result<Self> {
+        Self::with_cache_bytes(origin, cache, DEFAULT_CACHE_BYTES)
+    }
+
+    fn with_cache_bytes(origin: File, cache: File, cache_bytes: u64) -> io::Result<Self> {
+        Self::with_mapping(origin, cache, cache_bytes, Mapping::Direct)
+    }
+
+    fn with_mapping(
+        origin: File,
+        cache: File,
+        cache_bytes: u64,
+        mapping: Mapping,
+    ) -> io::Result<Self> {
+        let storage = ColdStorage::prepare(&origin, cache, cache_bytes, mapping)?;
+        Ok(Self {
+            background: None,
+            origin,
+            cache: CacheFile::Active(storage.file),
+            bypass_on_io_error: false,
+            coalesce_misses: false,
+            capacity: storage.capacity,
+            visible: storage.visible,
+            checksums: storage.checksums,
+            victim_way: storage.victim_way,
             pending: None,
             counts: Counts::default(),
         })

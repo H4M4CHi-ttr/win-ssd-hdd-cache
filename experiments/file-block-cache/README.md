@@ -54,6 +54,8 @@ The tests exercise an ordinary-file change through a second handle after the sto
 
 The Windows buffered reader requests the same stop on the first cache-file seek, read or write error, including an unexpected end of file. A failed read falls back to the origin. A failed fill keeps the successful origin result. The rest of the request and subsequent requests skip cache I/O. A complete line with an invalid CRC still follows the existing per-line repair policy. The lower-level caller-managed constructors retain per-line recovery by default. These paths handle reported errors. An I/O operation that never completes needs a separate solution.
 
+The Windows stdio example also has an [explicit cold restart](client-stdio/README.md#restart-with-an-empty-cache) option. After all previous work has ended and the scratch file has been released, the reader can create a fresh backing while holding the same read-only origin. Failure preserves origin-only reads. The existing-file constructor offers no restart. This ordinary-file experiment does not establish physical device ownership or a Windows driver restart protocol.
+
 ## Buffered reads with a stable origin on Windows
 
 Holding a read-only file handle alone does not prevent a different handle from writing the origin. A CRC over the cached copy cannot detect a change to the origin behind that copy.

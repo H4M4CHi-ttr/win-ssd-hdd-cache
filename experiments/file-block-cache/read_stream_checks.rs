@@ -5,6 +5,9 @@ use std::io::Cursor;
 
 const SCRATCH: &str = "buffered-reader.tmp";
 
+#[path = "cold_restart_checks.rs"]
+mod cold_restart_checks;
+
 #[test]
 fn next_regular_read_reports_a_failed_background_write_exactly_once() -> io::Result<()> {
     use crate::cache::buffered_read::BufferedReadSession;
@@ -183,8 +186,13 @@ fn blocked_background_write_allows_data_and_holds_both_handles_through_all_exits
         "invalid\n",
         "broken",
     ] {
-        let mut session =
-            BufferedReadSession::open_with_scratch(&images.dir, None, 8192, Mapping::Direct)?;
+        let mut session = BufferedReadSession::open_with_scratch(
+            &images.dir,
+            None,
+            8192,
+            Mapping::Direct,
+            false,
+        )?;
         let (began, writing) = sync_channel(1);
         let (release, go) = sync_channel(1);
         session.background_for_test(move |file, slot, data| {

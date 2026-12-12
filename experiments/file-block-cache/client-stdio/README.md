@@ -106,18 +106,49 @@ READ 0 16
 QUIT
 ```
 
-After the complete `cache_off` response the reader has closed its cache handle. It keeps the same origin handle and sharing restrictions until the session ends. In the example the counters are `(1, 0)`, `(1, 2)` and `(2, 2)`. Each subsequent valid `READ` or `READ-ONCE` goes to the origin, even if another file appears at the old scratch path. Repeating `CACHE-OFF` is harmless. Start a new session to cache again. The command never authorizes changes to the protected origin or removal of a storage device.
+After the complete `cache_off` response the reader has closed its cache handle. It keeps the same origin handle and sharing restrictions until the session ends. In the example the counters are `(1, 0)`, `(1, 2)` and `(2, 2)`. By default each subsequent valid `READ` or `READ-ONCE` goes to the origin, even if another file appears at the old scratch path. Repeating `CACHE-OFF` is harmless. The command never authorizes changes to the protected origin or removal of a storage device.
+
+## Restart with an empty cache
+
+To allow a restart, put `--allow-cold-restart` after any `--background-fill` and `--coalesce-misses` flags, before `--cache-dir`. Without this option, `CACHE-ON` remains an invalid command. The option also requires permission to open the scratch directory for reading and query its file ID.
+
+```powershell
+& $reader --serve 8192 two-way --background-fill --coalesce-misses --allow-cold-restart
+```
+
+With at least 16 sectors in the fixture, try this sequence.
+
+```text
+READ 0 16
+WAIT-FILL
+READ 0 16
+CACHE-OFF
+READ 0 16
+CACHE-ON
+READ 0 16
+WAIT-FILL
+READ 0 16
+QUIT
+```
+
+The five reads report cumulative pairs of origin reads and cache attempts of `(1, 0)`, `(1, 2)`, `(2, 2)`, `(3, 2)` and `(3, 4)` when the scratch I/O succeeds. The first read after restart goes back to the protected origin. No data or replacement state survives the stop.
+
+`CACHE-ON` accepts no arguments and never waits for or collects earlier work. First stop explicitly, or observe a cache I/O error that has left the session fully stopped. Each restart checks the still-open origin handle and its length, the selected directory's [volume and file identifier](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info), and the distinct new scratch handle. The directory is opened without delete sharing during scratch creation using the [Windows directory and reparse flags](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew). The original trusted path and drive-mapping assumptions still apply. File IDs are local checks, with no guarantee about physical storage or changes to ancestor directories.
+
+An existing scratch name, directory mismatch or failure preparing the new cache leaves reads on the origin. The reader never adopts, truncates or removes an existing entry. It only retries on a new explicit command. A successful restart preserves the configured budget, layout, fill and read modes, counters and original sharing restriction.
 
 ## Protocol
 
-Synchronous scratch I/O errors are reported once in the affected `data` frame as `"cache_off_reason":"read_error"` or `"cache_off_reason":"write_error"` if the origin supplies the data. A background write error is reported by the command that collects it, as described above. Subsequent reads use the origin only. A checksum mismatch on a readable file invalidates the affected line and permits a fresh fill. Any origin error ends the request without a data frame. A stalled device that never reports an error is outside this experiment.
+Synchronous scratch I/O errors are reported once in the affected `data` frame as `"cache_off_reason":"read_error"` or `"cache_off_reason":"write_error"` if the origin supplies the data. A background write error is reported by the command that collects it, as described above. Subsequent reads use the origin until a successful explicit cold restart or a new session. A checksum mismatch on a readable file invalidates the affected line and permits a fresh fill. Any origin error ends the request without a data frame. A stalled device that never reports an error is outside this experiment.
 
 Standard input is a stream of LF- or CRLF-terminated ASCII records, at most 64 bytes per record including the line ending. Command names are case sensitive. Use unsigned decimal integers; the first sector is zero-based and the count is 1–128. Stdout is one flushed JSON object per line:
 
 | Event | Meaning |
 |---|---|
-| `ready` | The guarded origin and fresh cache are open. `sectors`, `cache_bytes` and `mapping` describe the session. |
+| `ready` | The guarded origin and fresh cache are open. `sectors`, `cache_bytes` and `mapping` describe the session. Only readers started with the restart option include `"allow_cold_restart":true`. |
 | `cache_off` | The cache handle is released. Origin reads remain available. |
+| `cache_on` | `"cold":true` confirms a fresh scratch file and empty cache. |
+| `cache_on_rejected` | `not_stopped` leaves the active or pending state unchanged. `unavailable` leaves the cache off. |
 | `fill_idle` | Background mode only. The session has no outstanding fill. Check for `cache_off_reason` on this response. |
 | `data` | `lba` and `count` echo the request. `hex` contains exactly 512 bytes per sector, encoded in lowercase hex. `origin_reads` and `cache_read_attempts` are cumulative backend counters; a failed cache read or CRC mismatch can count as an attempt. |
 | `closed` | `QUIT` or EOF at a record boundary closed the session before this frame was sent. |
@@ -131,4 +162,4 @@ cargo test --locked --offline -p cache-model --test file_block_cache read_stream
 python -B experiments/file-block-cache/client-stdio/check_example.py $reader
 ```
 
-The second command launches the actual executable, uses only new synthetic fixtures, compares response bytes with the original image, and checks origin sharing, fresh-name refusal, cleanup and both cache mappings. It terminates one of its own child processes to check handle cleanup on exit. It also checks two scratch destinations on the same test volume, an occupied destination, readback from the original directory, and preservation of pre-existing entries. These are local ordinary-file results.
+The second command launches the actual executable, uses only new synthetic fixtures, compares response bytes with the original image, and checks origin sharing, fresh-name refusal, cleanup and both cache mappings. It terminates one of its own child processes to check handle cleanup on exit. It also checks two scratch destinations on the same test volume, an occupied destination, readback from the original directory, and preservation of pre-existing entries. It also replaces the stopped cache directory, occupies the scratch name with a sentinel and an origin hard link, and exercises repeated cold starts. These are local ordinary-file results.

@@ -1,15 +1,63 @@
 //! Windows buffered reads from two existing files in a caller-controlled local fixture directory.
-use super::{Counts, FileCache, Mapping, SectorOp, SectorReply};
-use std::fs::OpenOptions;
+use super::{
+    CacheFile, ColdStorage, Counts, FileCache, Mapping, SectorOp, SectorReply, background::Worker,
+    backing_key,
+};
+use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::fs::OpenOptionsExt;
-use std::path::Path;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
 const FILE_SHARE_READ: u32 = 1;
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const REPARSE_POINT: u32 = 0x400;
+type FileKey = (u64, u128);
+
+struct Restart {
+    directory: PathBuf,
+    directory_key: FileKey,
+    origin_key: FileKey,
+    cache_bytes: u64,
+    mapping: Mapping,
+    background: bool,
+}
+
+fn check_directory(path: &Path) -> io::Result<(File, FileKey)> {
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_WRITE: u32 = 2;
+    // Keep this directory open without delete sharing through create_new.
+    // Ancestors and drive mappings must still be controlled by the caller.
+    let directory = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = directory.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & REPARSE_POINT != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let key = backing_key(&directory, &metadata)?;
+    if key.1 == 0 {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok((directory, key))
+}
+
+fn create_scratch(directory: &Path) -> io::Result<File> {
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(DELETE_ON_CLOSE | OPEN_REPARSE_POINT)
+        .open(directory.join("buffered-reader.tmp"))
+}
 
 pub(super) struct BufferedReadSession {
     // The data handle in this cache also holds the origin's sharing restriction.
     cache: FileCache,
+    restart: Option<Restart>,
 }
 
 fn origin_options() -> OpenOptions {
@@ -70,6 +118,7 @@ impl BufferedReadSession {
         Ok(Self {
             cache: FileCache::with_mapping(origin, cache, cache_bytes, mapping)?
                 .with_io_error_bypass(),
+            restart: None,
         })
     }
 
@@ -79,8 +128,8 @@ impl BufferedReadSession {
         scratch_dir: Option<&Path>,
         cache_bytes: u64,
         mapping: Mapping,
+        allow_restart: bool,
     ) -> io::Result<Self> {
-        use std::os::windows::fs::MetadataExt;
         use std::path::{Component, Prefix};
 
         super::check_cache_bytes(cache_bytes)?;
@@ -93,9 +142,6 @@ impl BufferedReadSession {
                 "expected a trusted local drive directory",
             ));
         }
-        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const REPARSE_POINT: u32 = 0x400;
-        const DELETE_ON_CLOSE: u32 = 0x0400_0000;
 
         let normalized;
         let scratch_dir = if let Some(path) = scratch_dir {
@@ -133,17 +179,80 @@ impl BufferedReadSession {
                 "origin.img must be a nonempty ordinary image of whole sectors",
             ));
         }
-        let scratch = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .share_mode(0)
-            .custom_flags(DELETE_ON_CLOSE | OPEN_REPARSE_POINT)
-            .open(scratch_dir.join("buffered-reader.tmp"))?;
+        let guard = allow_restart
+            .then(|| check_directory(scratch_dir))
+            .transpose()?;
+        let restart = if let Some((_, directory_key)) = &guard {
+            Some(Restart {
+                directory: scratch_dir.to_owned(),
+                directory_key: *directory_key,
+                origin_key: backing_key(&origin, &m)?,
+                cache_bytes,
+                mapping,
+                background: false,
+            })
+        } else {
+            None
+        };
+        let scratch = create_scratch(scratch_dir)?;
+        drop(guard);
         Ok(Self {
             cache: FileCache::with_mapping(origin, scratch, cache_bytes, mapping)?
                 .with_io_error_bypass(),
+            restart,
         })
+    }
+
+    pub(super) fn restart_allowed(&self) -> bool {
+        self.restart.is_some()
+    }
+
+    pub(super) fn restart_cache(&mut self) -> io::Result<bool> {
+        self.restart_with(Worker::file_writer)
+    }
+
+    // Ok(false) leaves active or undrained work alone. Any error opening a
+    // replacement leaves the stopped session on its original handle.
+    pub(super) fn restart_with(
+        &mut self,
+        start: impl FnOnce() -> io::Result<Box<Worker>>,
+    ) -> io::Result<bool> {
+        let Some(plan) = &self.restart else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        let cache = &mut self.cache;
+        if !matches!(cache.cache, CacheFile::Off)
+            || cache.pending.is_some()
+            || cache.background.is_some()
+        {
+            return Ok(false);
+        }
+        let origin = cache.origin.metadata()?;
+        if !origin.is_file()
+            || origin.file_attributes() & REPARSE_POINT != 0
+            || origin.len() != cache.capacity
+            || backing_key(&cache.origin, &origin)? != plan.origin_key
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let (_guard, key) = check_directory(&plan.directory)?;
+        if key != plan.directory_key {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let file = create_scratch(&plan.directory)?;
+        let storage = ColdStorage::prepare(&cache.origin, file, plan.cache_bytes, plan.mapping)?;
+        if storage.capacity != cache.capacity {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let worker = plan.background.then(start).transpose()?;
+        // The guarded origin, error policy, counters and read mode never move.
+        // No fallible operation remains once the fresh state becomes visible.
+        cache.visible = storage.visible;
+        cache.checksums = storage.checksums;
+        cache.victim_way = storage.victim_way;
+        cache.background = worker;
+        cache.cache = CacheFile::Active(storage.file);
+        Ok(true)
     }
 
     pub(super) fn sectors(&self) -> u64 {
@@ -159,7 +268,11 @@ impl BufferedReadSession {
     }
 
     pub(super) fn enable_background(&mut self) -> io::Result<()> {
-        self.cache.enable_background()
+        self.cache.enable_background()?;
+        if let Some(plan) = &mut self.restart {
+            plan.background = true;
+        }
+        Ok(())
     }
 
     pub(super) fn background_enabled(&self) -> bool {
@@ -188,7 +301,11 @@ impl BufferedReadSession {
         &mut self,
         write: impl FnMut(&mut std::fs::File, usize, &[u8]) -> io::Result<()> + Send + 'static,
     ) -> io::Result<()> {
-        self.cache.enable_background_with(write)
+        self.cache.enable_background_with(write)?;
+        if let Some(plan) = &mut self.restart {
+            plan.background = true;
+        }
+        Ok(())
     }
 
     pub(super) fn read_sectors(&mut self, first: u64, count: u32) -> io::Result<Vec<u8>> {
@@ -208,6 +325,11 @@ impl BufferedReadSession {
 
     pub(super) fn counts(&self) -> Counts {
         self.cache.counts
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_state(&mut self) -> &mut FileCache {
+        &mut self.cache
     }
 
     #[cfg(test)]

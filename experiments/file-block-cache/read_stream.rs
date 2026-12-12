@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
 const MAX_LINE: u64 = 64; // Includes LF (and CR when present).
-const USAGE: &str = "buffered-image-reader --serve [CACHE_BYTES direct|two-way] [--background-fill] [--coalesce-misses] [--cache-dir ABSOLUTE_DIR]\nReads origin.img in the current trusted local directory. Commands: READ LBA COUNT, READ-ONCE LBA COUNT, CACHE-OFF, QUIT. Background mode also accepts WAIT-FILL.";
+const USAGE: &str = "buffered-image-reader --serve [CACHE_BYTES direct|two-way] [--background-fill] [--coalesce-misses] [--allow-cold-restart] [--cache-dir ABSOLUTE_DIR]\nReads origin.img in the current trusted local directory. Commands: READ LBA COUNT, READ-ONCE LBA COUNT, CACHE-OFF, QUIT. Background mode also accepts WAIT-FILL. With --allow-cold-restart, CACHE-ON can reopen a stopped cache cold.";
 
 fn invalid() -> io::Error {
     io::Error::new(
@@ -50,6 +50,10 @@ pub(crate) fn run(
         [rest @ .., flag, path] if flag == "--cache-dir" => (rest, Some(Path::new(path))),
         _ => (args, None),
     };
+    let (args, restart) = match args {
+        [rest @ .., flag] if flag == "--allow-cold-restart" => (rest, true),
+        _ => (args, false),
+    };
     let (args, coalesce) = match args {
         [rest @ .., flag] if flag == "--coalesce-misses" => (rest, true),
         _ => (args, false),
@@ -71,7 +75,7 @@ pub(crate) fn run(
         _ => return Err(invalid()),
     };
     let mut session =
-        BufferedReadSession::open_with_scratch(dir, scratch_dir, cache_bytes, mapping)?;
+        BufferedReadSession::open_with_scratch(dir, scratch_dir, cache_bytes, mapping, restart)?;
     let mut ready = json!({"event":"ready","sectors":session.sectors(),"cache_bytes":cache_bytes,"mapping":name});
     if background {
         session.enable_background()?;
@@ -80,6 +84,9 @@ pub(crate) fn run(
     if coalesce {
         session.enable_miss_coalescing();
         ready["coalesce_misses"] = json!(true);
+    }
+    if restart {
+        ready["allow_cold_restart"] = json!(true);
     }
     emit(&mut out, ready)?;
     serve(session, input, out)
@@ -113,6 +120,14 @@ pub(super) fn serve(
                 session.stop_cache()?;
                 let mut frame = json!({"event":"cache_off"});
                 report_error(&mut frame, before, session.counts());
+                emit(&mut out, frame)?;
+            }
+            (Some("CACHE-ON"), None, None, None) if session.restart_allowed() => {
+                let frame = match session.restart_cache() {
+                    Ok(true) => json!({"event":"cache_on","cold":true}),
+                    Ok(false) => json!({"event":"cache_on_rejected","reason":"not_stopped"}),
+                    Err(_) => json!({"event":"cache_on_rejected","reason":"unavailable"}),
+                };
                 emit(&mut out, frame)?;
             }
             (Some("WAIT-FILL"), None, None, None) if background => {

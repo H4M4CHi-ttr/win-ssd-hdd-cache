@@ -7,8 +7,8 @@ mod cache;
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use std::io;
-    // At most seven arguments are valid. Keep one extra to reject trailing input.
-    let args: Vec<_> = std::env::args_os().skip(1).take(8).collect();
+    // At most eight arguments are valid. Keep one extra to reject trailing input.
+    let args: Vec<_> = std::env::args_os().skip(1).take(9).collect();
     let result = std::env::current_dir().and_then(|dir| {
         cache::read_stream::run(&args, &dir, io::stdin().lock(), io::stdout().lock())
     });

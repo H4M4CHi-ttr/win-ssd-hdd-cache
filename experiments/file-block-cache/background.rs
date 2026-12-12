@@ -34,6 +34,11 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    #[cfg(windows)]
+    pub(super) fn file_writer() -> io::Result<Box<Self>> {
+        Self::start(write_cache_line).map(Box::new)
+    }
+
     // End the producer in a test to establish that its real completion is
     // already queued, without letting the caller inspect the result first.
     #[cfg(test)]
