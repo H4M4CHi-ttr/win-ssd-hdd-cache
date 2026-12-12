@@ -6,6 +6,9 @@
  */
 #include <initguid.h>
 #include "p04_driver.h"
+#ifdef P04_LAB_FIXED_SELECTOR
+#include "p04_fixed_selector.h"
+#endif
 
 static P04GlobalState g_P04;
 static const GUID P04ControlClass = {
@@ -30,6 +33,31 @@ static int P04ValidString(const WCHAR *value, ULONG bytes)
     return 1;
 }
 
+#ifdef P04_LAB_FIXED_SELECTOR
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+BOOLEAN P04MatchLabSelector(const UNICODE_STRING *actual)
+{
+    UNICODE_STRING selected;
+    ULONG i;
+    const ULONG bytes = P04LabSelector.Bytes;
+    if (P04LabSelector.Type != REG_SZ || !P04ValidString(P04LabSelector.Text, bytes))
+        return FALSE;
+
+    for (i = bytes / sizeof(WCHAR); i < P04_SELECTOR_UNITS; ++i) {
+        if (P04LabSelector.Text[i] != 0) return FALSE;
+    }
+
+    /* UNICODE_STRING has a mutable buffer type, but the comparison only reads it. */
+    selected.Buffer = (WCHAR *)P04LabSelector.Text;
+    selected.Length = (USHORT)(bytes - sizeof(WCHAR));
+    selected.MaximumLength = (USHORT)bytes;
+    return RtlEqualUnicodeString(actual, &selected, TRUE);
+}
+#else
 static void P04ReadSelector(PUNICODE_STRING registry_path)
 {
     HANDLE service = NULL, parameters = NULL;
@@ -67,6 +95,7 @@ static void P04ReadSelector(PUNICODE_STRING registry_path)
     }
     (void)ZwClose(service);
 }
+#endif
 
 _Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry_path)
@@ -74,7 +103,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry_path)
     ULONG i;
     RtlZeroMemory(&g_P04, sizeof(g_P04));
     KeInitializeSpinLock(&g_P04.PublicationLock);
+#ifdef P04_LAB_FIXED_SELECTOR
+    UNREFERENCED_PARAMETER(registry_path);
+#else
     P04ReadSelector(registry_path);
+#endif
     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i) driver->MajorFunction[i] = P04Dispatch;
     driver->MajorFunction[IRP_MJ_PNP] = P04DispatchPnp;
     driver->MajorFunction[IRP_MJ_POWER] = P04DispatchPower;
@@ -89,9 +122,11 @@ VOID P04Unload(PDRIVER_OBJECT driver)
     /* Device/remove/open-file references, not an unload-time forced delete,
      * own lifetime. PnP removal has already disposed of the binding objects. */
     UNREFERENCED_PARAMETER(driver);
+#ifndef P04_LAB_FIXED_SELECTOR
     RtlZeroMemory(g_P04.Selector, sizeof(g_P04.Selector));
     g_P04.SelectorValid = FALSE;
     g_P04.SelectorBytes = 0;
+#endif
 }
 
 _Use_decl_annotations_
@@ -100,7 +135,10 @@ NTSTATUS P04AddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
     WCHAR instance[P04_SELECTOR_UNITS];
     ULONG returned = 0;
     DEVPROPTYPE type = 0;
-    UNICODE_STRING actual, selected, device_name, link_name, sddl;
+    UNICODE_STRING actual, device_name, link_name, sddl;
+#ifndef P04_LAB_FIXED_SELECTOR
+    UNICODE_STRING selected;
+#endif
     NTSTATUS status;
     KIRQL previous;
     PDEVICE_OBJECT filter = NULL, control = NULL;
@@ -108,7 +146,9 @@ NTSTATUS P04AddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
     P04ControlExtension *control_extension;
     BOOLEAN link_created = FALSE;
 
+#ifndef P04_LAB_FIXED_SELECTOR
     if (!g_P04.SelectorValid) return STATUS_SUCCESS;
+#endif
     status = IoGetDevicePropertyData(pdo, &DEVPKEY_Device_InstanceId, 0, 0,
         (ULONG)sizeof(instance), instance, &returned, &type);
     if (!NT_SUCCESS(status) || type != DEVPROP_TYPE_STRING || !P04ValidString(instance, returned))
@@ -116,10 +156,14 @@ NTSTATUS P04AddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
     actual.Buffer = instance;
     actual.Length = (USHORT)(returned - sizeof(WCHAR));
     actual.MaximumLength = (USHORT)returned;
+#ifdef P04_LAB_FIXED_SELECTOR
+    if (!P04MatchLabSelector(&actual)) return STATUS_SUCCESS;
+#else
     selected.Buffer = g_P04.Selector;
     selected.Length = g_P04.SelectorBytes;
     selected.MaximumLength = (USHORT)(g_P04.SelectorBytes + sizeof(WCHAR));
     if (!RtlEqualUnicodeString(&actual, &selected, TRUE)) return STATUS_SUCCESS;
+#endif
 
     KeAcquireSpinLock(&g_P04.PublicationLock, &previous);
     if (g_P04.Binding != P04_UNBOUND) {

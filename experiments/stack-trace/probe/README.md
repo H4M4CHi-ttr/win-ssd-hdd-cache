@@ -68,7 +68,7 @@ D01/D04/D10/F08/F09/G1 or owner approval follows from a successful source build.
 
 ### Check whether a disk model can be singled out
 
-Before designing a device-specific Models entry, check whether Windows reports a hardware ID for the proposed disk that matches only that disk in the current PnP inventory. Run this on the designated lab Windows computer, with its existing Python 3 and an ordinary user token. PnPUtil must support `/enum-devices /deviceids /format xml` and `/deviceid`. From the repository root:
+Before designing a device-specific Models entry, check whether Windows reports a hardware ID for the proposed disk that matches only that disk in the current PnP inventory. Run this on the designated lab Windows computer, with Python 3.9 or later and an ordinary user token. PnPUtil must support `/enum-devices /deviceids /format xml` and `/deviceid`. From the repository root:
 
 ```powershell
 python -B experiments/stack-trace/probe/tools/disk_model_scope.py --survey
@@ -80,3 +80,32 @@ The first command prints counts for the connected disks. For the second, supply 
 For each examined disk, the check compares literal enumerator-qualified hardware IDs with **both** ID arrays of every other registered disk, including disconnected entries. For a remaining candidate it asks Windows for matching devices across classes. A witness requires just the intended instance in that response and matching disk inventories at the beginning and end. Only aggregate counts are printed. In target mode, `with_singleton_hardware_id: 1` supports considering one model for further design. A zero count means the check found no witness among the IDs it considered. Exit 2 or `inconclusive` supplies no decision. Exit 0 only reports a completed observation.
 
 A repeated model, replug or a later install can change applicability. Two equal snapshots do not lock PnP or other installers. This check supplies no NTFS, HDD, boot-use, INF applicability, attachment-order or runtime evidence. Select and bind the intended data disk independently before using the result. Keep any existing NO-GO intact. There is no filter, package staging or restart operation in this tool. [Microsoft's Models matching rules](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-models-section) and [PnPUtil syntax](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/pnputil-command-syntax#enum-devices).
+
+## Synthetic fixed-selector build
+
+The lab build defines `P04_LAB_FIXED_SELECTOR` and links one extra data object.
+The fixed source names a fictional device instance. Its single read-only PE
+section, `.p04id`, contains two little-endian 32-bit fields (REG_SZ type and byte
+count including the terminator), then 512 UTF-16 code units. `AddDevice`
+validates the record and passes its text in place to `RtlEqualUnicodeString`.
+The default build continues to use the service's existing registry selector.
+
+On an existing Windows x64 MSVC developer host, from this directory:
+
+```text
+node --test tools/test-read-fixed-selector.mjs
+node tools/test-fixed-host.mjs
+```
+
+The independent reader checks the linked image layout, section permissions,
+expected fixture ID, bounds, length and terminator. The host comparison spy
+checks the actual pointer against image base + the independently extracted
+payload RVA. Linking an alternate data object changes the accepted synthetic
+PDO from A to B with the same executable code bytes. Malformed data controls
+must produce zero attachments and zero control devices.
+
+The Windows build-only job also checks the fixed native SYS and records its
+hash and reference evidence. SYS images are kept inside the ephemeral job.
+This experiment has no real device ID input. Real-device model matching,
+catalog membership, signing, registration, attachment order and recovery
+require separate evidence.

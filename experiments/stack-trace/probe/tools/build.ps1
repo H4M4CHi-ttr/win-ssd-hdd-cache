@@ -14,6 +14,7 @@ $kit = Join-Path $stage 'kit'
 $commands = [System.Collections.Generic.List[object]]::new()
 $completed = $false
 $kernelLinked = $false
+$fixedKernelLinked = $false
 New-Item -ItemType Directory -Path $out, $evidence, $stage, $kit -Force | Out-Null
 
 function Invoke-Recorded([string]$Exe, [string[]]$Arguments, [string]$LogName) {
@@ -131,11 +132,12 @@ try {
     $headers = [System.Collections.Generic.List[object]]::new()
     $objects = [System.Collections.Generic.List[string]]::new()
     $sourceHashes = [System.Collections.Generic.List[object]]::new()
+    $kernelCompilerArguments = @('/nologo', '/c', '/std:c17', '/kernel', '/GS', '/Zl', '/W4', '/WX', '/showIncludes', '/O2', '/D_AMD64_', '/DAMD64', '/D_WIN32_WINNT=0x0A00', "/I$km", "/I$km\crt", "/I$shared", "/I$snapshotInclude", "/I$probeInclude")
     foreach ($source in $kernelSources) {
         $name = [System.IO.Path]::GetFileNameWithoutExtension($source)
         $objectPath = Join-Path $out ($name + '.obj')
         if ((Get-Sha (Join-Path $root $source)) -cne $hostSourceHashes[$source]) { throw 'P04_HOST_WDK_SOURCE_MISMATCH' }
-        $kernelResult = Invoke-Recorded 'cl.exe' @('/nologo', '/c', '/std:c17', '/kernel', '/GS', '/Zl', '/W4', '/WX', '/showIncludes', '/O2', '/D_AMD64_', '/DAMD64', '/D_WIN32_WINNT=0x0A00', "/I$km", "/I$km\crt", "/I$shared", "/I$snapshotInclude", "/I$probeInclude", $source, "/Fo:$objectPath") ("kernel-$name-compile.txt")
+        $kernelResult = Invoke-Recorded 'cl.exe' ($kernelCompilerArguments + @($source, "/Fo:$objectPath")) ("kernel-$name-compile.txt")
         $included = @($kernelResult.Lines | ForEach-Object {
             if ($_ -match '^\s*Note: including file:\s*(.+?)\s*$') { $Matches[1] }
         } | Sort-Object -Unique)
@@ -153,7 +155,8 @@ try {
     $libraryHashes = @($libraries | ForEach-Object { [ordered]@{ name = $_; sha256 = (Get-Sha (Join-Path $lib $_)) } })
     $imagePath = Join-Path $out 'p04-observer.sys'
     $mapPath = Join-Path $evidence 'p04-observer-map.txt'
-    $linkArguments = @('/NOLOGO', '/DRIVER', '/SUBSYSTEM:NATIVE', '/KERNEL', '/NODEFAULTLIB', '/MACHINE:X64', '/ENTRY:GsDriverEntry', '/NXCOMPAT', '/DYNAMICBASE', '/INTEGRITYCHECK', '/MANIFEST:NO', '/OPT:REF,ICF', '/IGNORE:4257', "/OUT:$imagePath", "/MAP:$mapPath", "/LIBPATH:$lib") + $objects.ToArray() + $libraries
+    $kernelLinkArguments = @('/NOLOGO', '/DRIVER', '/SUBSYSTEM:NATIVE', '/KERNEL', '/NODEFAULTLIB', '/MACHINE:X64', '/ENTRY:GsDriverEntry', '/NXCOMPAT', '/DYNAMICBASE', '/INTEGRITYCHECK', '/MANIFEST:NO', '/OPT:REF,ICF', '/IGNORE:4257', "/LIBPATH:$lib")
+    $linkArguments = $kernelLinkArguments + @("/OUT:$imagePath", "/MAP:$mapPath") + $objects.ToArray() + $libraries
     $null = Invoke-Recorded 'link.exe' $linkArguments 'kernel-link.txt'
     $kernelLinked = $true
     $mapText = Get-Content -LiteralPath $mapPath -Raw
@@ -163,6 +166,63 @@ try {
     $peResult = Invoke-Recorded 'node' @((Join-Path $repository 'experiments/rust-wdk/tools/pe-check.mjs'), $imagePath) 'image-pe.json'
     $null = ($peResult.Lines -join "`n") | ConvertFrom-Json
     $null = Invoke-Recorded 'dumpbin.exe' @('/headers', '/imports', '/disasm', $imagePath) 'image-inspection.txt'
+    # The synthetic fixed variant uses the same pinned kit, flags and shared objects.
+    # Its binaries live under RUNNER_TEMP. Only text evidence goes under $evidence.
+    $null = Invoke-Recorded 'node' @('tools/test-fixed-host.mjs') 'fixed-selector-host-tests.txt'
+    $null = Invoke-Recorded 'node' @('--test', 'tools/test-read-fixed-selector.mjs') 'fixed-selector-reader-tests.txt'
+    $null = Invoke-Recorded 'node' @('tools/prove-fixed-selector-path.mjs', '--self-test') 'fixed-selector-path-tests.txt'
+    $fixedHeaders = [System.Collections.Generic.List[object]]::new()
+    $fixedSourceHashes = [System.Collections.Generic.List[object]]::new()
+    $fixedObjects = @()
+    foreach ($source in @('wdk/driver.c', 'wdk/fixed_selector.c')) {
+        $name = [System.IO.Path]::GetFileNameWithoutExtension($source)
+        $objectPath = Join-Path $stage ("fixed-$name.obj")
+        $sourcePath = Join-Path $root $source
+        $sourceSha = Get-Sha $sourcePath
+        if ($source -eq 'wdk/driver.c' -and $sourceSha -cne $hostSourceHashes[$source]) { throw 'P04_HOST_WDK_SOURCE_MISMATCH' }
+        $arguments = $kernelCompilerArguments + @('/DP04_LAB_FIXED_SELECTOR', '/GL-', $source, "/Fo:$objectPath")
+        $result = Invoke-Recorded 'cl.exe' $arguments ("fixed-kernel-$name-compile.txt")
+        if ((Get-Sha $sourcePath) -cne $sourceSha) { throw 'P04_FIXED_SOURCE_CHANGED' }
+        $included = @($result.Lines | ForEach-Object {
+            if ($_ -match '^\s*Note: including file:\s*(.+?)\s*$') { $Matches[1] }
+        } | Sort-Object -Unique)
+        if ($included.Count -eq 0) { throw 'P04_INCLUDE_PROOF_MISSING' }
+        foreach ($include in $included) {
+            $resolved = Resolve-P04KernelHeader -ReportedPath $include -CompilerBase $compilerBase -KitRoot $kit -SnapshotIncludeRoot $snapshotInclude -ProbeIncludeRoot $probeInclude
+            $fixedHeaders.Add([ordered]@{ translationUnit = $source; path = $resolved.RelativePath; sha256 = (Get-Sha $resolved.FullPath) })
+        }
+        $fixedObjects += $objectPath
+        $objectLogName = "fixed-kernel-$name-object.txt"
+        $objectLog = Invoke-Recorded 'dumpbin.exe' @('/headers', '/symbols', '/directives', '/relocations', $objectPath) $objectLogName
+        $fixedSourceHashes.Add([ordered]@{
+            path = $source
+            sha256 = $sourceSha
+            objectSha256 = (Get-Sha $objectPath)
+            objectInspectionSha256 = (Get-Sha (Join-Path $evidence $objectLogName))
+        })
+        if (($objectLog.Lines -join "`n") -match '(?i)\b(?:Nt|Zw)(?:OpenKey(?:Ex)?|QueryValueKey|Close)\b|__imp_(?:Nt|Zw)(?:OpenKey(?:Ex)?|QueryValueKey|Close)\b') {
+            throw 'P04_FIXED_SELECTOR_REGISTRY_REFERENCE'
+        }
+    }
+    $fixedHeaders.ToArray() | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $evidence 'fixed-headers.json') -Encoding utf8
+    $fixedImagePath = Join-Path $stage 'p04-fixed-synthetic.sys'
+    $fixedMapPath = Join-Path $evidence 'fixed-image-map.txt'
+    $sharedObjects = @($objects | Select-Object -Skip 1)
+    $fixedLinkArguments = $kernelLinkArguments + @("/OUT:$fixedImagePath", "/MAP:$fixedMapPath") + $fixedObjects + $sharedObjects + $libraries
+    $null = Invoke-Recorded 'link.exe' $fixedLinkArguments 'fixed-kernel-link.txt'
+    $fixedKernelLinked = $true
+    $fixedImageSha = Get-Sha $fixedImagePath
+    $fixedReadbackLog = 'fixed-image-selector-readback.json'
+    $null = Invoke-Recorded 'node' @('tools/read-fixed-selector.mjs', $fixedImagePath, 'sys', 'A') $fixedReadbackLog
+    $null = Invoke-Recorded 'node' @((Join-Path $repository 'experiments/rust-wdk/tools/pe-check.mjs'), $fixedImagePath) 'fixed-image-pe.json'
+    $fixedInspectionLog = 'fixed-image-inspection.txt'
+    $null = Invoke-Recorded 'dumpbin.exe' @('/headers', '/imports', '/disasm:nobytes', $fixedImagePath) $fixedInspectionLog
+    $fixedPathLog = 'fixed-image-selector-path.json'
+    $fixedPathResult = Invoke-Recorded 'node' @('tools/prove-fixed-selector-path.mjs', $fixedImagePath, $fixedMapPath, (Join-Path $evidence $fixedInspectionLog), (Join-Path $evidence $fixedReadbackLog)) $fixedPathLog
+    $fixedPathReceipt = ($fixedPathResult.Lines -join "`n") | ConvertFrom-Json
+    if ($fixedPathReceipt.imageSha256 -cne $fixedImageSha) { throw 'P04_FIXED_PATH_IMAGE_MISMATCH' }
+    if ((Get-Sha $fixedImagePath) -cne $fixedImageSha) { throw 'P04_FIXED_IMAGE_CHANGED' }
+
     $cl = (Get-Command cl.exe).Source
     $link = (Get-Command link.exe).Source
     $dumpbin = (Get-Command dumpbin.exe).Source
@@ -189,6 +249,15 @@ try {
         libraries = $libraryHashes
         imageSha256 = (Get-Sha $imagePath)
         imageBytes = (Get-Item -LiteralPath $imagePath).Length
+        fixedSyntheticImage = [ordered]@{
+            imageSha256 = $fixedImageSha
+            imageBytes = (Get-Item -LiteralPath $fixedImagePath).Length
+            sourceHashes = $fixedSourceHashes.ToArray() + @($sourceHashes | Select-Object -Skip 1)
+            headerCount = $fixedHeaders.Count
+            readback = $fixedReadbackLog
+            linkedPath = $fixedPathLog
+            registrySelectorReferencesInProbeObjects = $false
+        }
         hostSuiteCounts = $suiteCounts
         buildContractTests = $buildTestCount
         headerPathTests = 25
@@ -217,6 +286,7 @@ try {
         completed = $completed
         source = $env:GITHUB_SHA
         kernelImageLinked = $kernelLinked
+        fixedSyntheticImageLinked = $fixedKernelLinked
         driverInstalledOrLoaded = $false
         registeredOrAttached = $false
         observedLiveRequests = $false
