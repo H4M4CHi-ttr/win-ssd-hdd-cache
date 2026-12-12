@@ -1,22 +1,24 @@
 # 実装バックログ
 
-更新: 2026-11-03 JST。作業57件 + [親ロードマップ #1](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/1)。製品driverは未実装。これはreview済みartifactのsnapshotでありGitHubから自動同期されない。
+正式な作業一覧は2026-11-03 JST時点の57件 + [親ロードマップ #1](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/1)。製品driverは未実装。これはreview済みartifactのsnapshotでありGitHubから自動同期されない。
+
+この57件の外に、[試行の再開判断 #93](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/93)と[部分書き込みの実証 #94](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/94)の設計相談があります。対応する[合成台帳の判定器](../crates/resume93/README.md)と[D03とD07の照合](../crates/cache-model/src/bridge94/README.md)はホスト上の限定実験です。[CDFSの保持対照 #108](evidence/P04.md#cdfs-held-control)は別のドライバーによる対照です。いずれも後続ゲートを解除しません。
 
 ## 状態と着手
 
-F07/F11/P01/P02/P03はそれぞれPR #77/#78/#81/#85/#88で独立受入・main統合済み。[P04 #89](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/89)もPR #91でsource/buildを受入・main統合しました。[P04証拠](evidence/P04.md)に独立review、実WDK linkと二OS host CIを記録しています。readyは0件。次は指定Windowsのread-only inventoryと対象適合性・登録/回復手順のreviewです。P04は観測専用candidateで、製品cacheやWindows/lab gateは採択しません。[portable境界監査](portable-boundary-audit-2026-11-03.md)、[次のWindows工程](handoff/2026-11-03-windows-next-step.md)も参照してください。
+F07/F11/P01/P02/P03はそれぞれPR #77/#78/#81/#85/#88で独立受入・main統合済み。[P04 #89](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/89)もPR #91でsource/buildを受入・main統合しました。[P04証拠](evidence/P04.md)に独立review、実WDK linkと二OS host CIを記録しています。正式な57件のうちreadyは0件です。12月の[隔離Windowsでの観測結果と未確認事項](contracts/io-coverage.md)はD01の判断材料です。P04は観測専用candidateで、製品cacheやWindows/lab gateは採択しません。[portable境界監査](portable-boundary-audit-2026-11-03.md)、[次のWindows工程](handoff/2026-11-03-windows-next-step.md)も参照してください。
 
 追加のaccepted: [F07 #23](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/23)、[F11 #75](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/75)、[P01 #79](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/79)、[P02 #83](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/83)、[P03 #86](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/86)、[P04 #89](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/89)。以下の先行17件と合わせて23件です。
 
 accepted: [F06 #20](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/20)、[F05 #14](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/14)、[D07 #17](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/17)、[D03 #8](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/8)、[D09 #6](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/6)、[D02 #4](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/4)、[F01 #5](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/5)、[F02 #10](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/10)、[F03 #7](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/7)、[F04 #12](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/12)、[F10 #13](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/13)、[C01 #16](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/16)、[C02 #22](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/22)、[C03 #21](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/21)、[B01 #18](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/18)、[B02 #28](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/28)、[AUD01 #51](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/51)。
 
-host 10課題とAUD01（PR #54〜#65）、D02（PR #67）は独立受入後にmainへ統合済み。D01は資料のみPR #66で統合済み、実Windows traceと受入は未完。[統合・検証記録](evidence/2026-11-02-main-integration.md)を確認してください。D02 CIのLinux 102件・Windows Server 100件はhost試験であり、Windows 11 driverや実機安全性の証拠ではありません。Issueのcloseは本文・証拠の同期後に別途読み戻して確認します。
+host 10課題とAUD01（PR #54〜#65）、D02（PR #67）は独立受入後にmainへ統合済み。11月のPR #66で統合したのはD01の資料です。12月の限定実測後もD01全体の受入は未完です。[統合・検証記録](evidence/2026-11-02-main-integration.md)を確認してください。D02 CIのLinux 102件・Windows Server 100件はhost試験であり、Windows 11 driverや実機安全性の証拠ではありません。Issueのcloseは本文・証拠の同期後に別途読み戻して確認します。
 
 状態集計: done 23 / ready 0 / blocked 33 / needs-decision 1（計57作業）。
 
 owner_approvalがpendingの課題を推測でready/acceptedにしない。承認URLは承認者・scope・条件を人が確認するための参照。元のagentラベルは最低難度でありroot/上位モデルも処理できる。accepted依存を用いる場合は、その成果物を含むPR/branch上で作業し、未mergeのmainに存在すると仮定しない。
 
-追加4課題はPR #68/#70/#71/#72でmainへ統合済み。[Phase 2統合記録](evidence/2026-11-03-phase2-integration.md)を参照。F06も[PR #74の証拠](evidence/F06.md)により受入済み。[F07](evidence/F07.md)の8 fixture/10 testsと[F11](evidence/F11.md)の5 fixture/7 tests、[P01](evidence/P01.md)のoffline auditも独立受入・二OS CI・main統合済み。最新P04 host CIはWindows342/Linux344。F08/F09とD01の実Windows trace待ちは維持します。B03のplanned ADRは、P04の採択済みADR-018との番号衝突を避けて0019へ訂正しただけで、B03の契約・依存・blocked状態は変更していません。
+追加4課題はPR #68/#70/#71/#72でmainへ統合済み。[Phase 2統合記録](evidence/2026-11-03-phase2-integration.md)を参照。F06も[PR #74の証拠](evidence/F06.md)により受入済み。[F07](evidence/F07.md)の8 fixture/10 testsと[F11](evidence/F11.md)の5 fixture/7 tests、[P01](evidence/P01.md)のoffline auditも独立受入・二OS CI・main統合済み。11月のP04受入時のhost CIはWindows342/Linux344。F08/F09とD01は引き続き前提待ちです。B03のplanned ADRは、P04の採択済みADR-018との番号衝突を避けて0019へ訂正しただけで、B03の契約・依存・blocked状態は変更していません。
 
 ## 担当別
 

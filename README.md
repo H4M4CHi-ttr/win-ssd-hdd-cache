@@ -29,7 +29,7 @@ portable host基盤・整合性契約・strict trace parser・独立oracle付き
 - [D01 #3: I/O捕捉位置](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/3) — [I/O対応表](docs/contracts/io-coverage.md)に、通常WRITE 4条件、共有マッピング、raw 2経路、ゼロ化、TRIMなどの観測範囲と残件を記録しました。捕捉位置は未採択で、現時点で製品キャッシュを有効化できる構成はありません。
 - [全Issueと依存関係](docs/backlog.md) / [モデル担当とreview規則](docs/agent-routing.md)。
 
-現在のready課題は0件です。残る33件は実Windowsの事実・設計gate等の前提待ち、1件は所有者判断待ちです。[Windows工程の引き継ぎ](docs/handoff/2026-11-03-windows-next-step.md#dec-handoff)に、対象実構成が未確定のため保留している資格審査と、隔離ラボで未確認の起動条件を記載しています。C17/WDKは実験用observerの限定境界、collection/auditはRustです。実装済み部品と別承認の実機観測を区別し、「完成driverの実機調整だけが残った」とは扱いません。
+[正式バックログ](docs/backlog.md)の57件のうち、受入済み23件、着手可能0件、前提待ち33件、所有者判断待ち1件です。この集計に後から追加された個別の設計相談やラボ課題は含みません。[Windows工程の引き継ぎ](docs/handoff/2026-11-03-windows-next-step.md#dec-handoff)に、対象実構成が未確定のため保留している資格審査と、隔離ラボで未確認の起動条件を記載しています。C17/WDKは観測専用の実験に限定し、収集と監査にはRustを使います。
 
 GUIはTauriを用いますが、CLI/serviceと安全なdata pathの契約を先に固めます。
 
