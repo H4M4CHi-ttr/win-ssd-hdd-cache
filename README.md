@@ -10,7 +10,7 @@ Windows向けに、既存のHDDを正本に保ち、SSDを破棄可能な読み�
 - SSDキャッシュの消失時も、原本の読み書きの意味を変えない設計を目指します。ただし「read cacheだから無条件に安全」とは扱いません。
 - 初期版ではwrite-back、起動ディスク、ページファイル、再起動を跨ぐキャッシュ再利用は扱いません。
 - 後続のhost qualificationには独自の最小Rust coreを採択しました。OCFのWindows移植は今回見送り。製品のI/O捕捉位置・Windows境界・engine適合性は、引き続き実証と独立レビューで決めます。
-- **主要実装はRust、GUIが必要な部分はTauri**。Windowsの核心部分だけ、必要に応じC/WDK等を局所採用します。
+- **主要実装はRust**です。Windowsの核心部分だけ、必要に応じC/WDK等を局所採用します。
 - 小さな実装課題と、高度な設計・独立レビューが必要な課題を分離します。
 
 ## 開発状況
@@ -31,7 +31,7 @@ portable host基盤・整合性契約・strict trace parser・独立oracle付き
 
 [正式バックログ](docs/backlog.md)の57件のうち、受入済み23件、着手可能0件、前提待ち33件、所有者判断待ち1件です。この集計に後から追加された個別の設計相談やラボ課題は含みません。[Windows工程の引き継ぎ](docs/handoff/2026-11-03-windows-next-step.md#dec-handoff)に、対象実構成が未確定のため保留している資格審査と、隔離ラボで未確認の起動条件を記載しています。C17/WDKは観測専用の実験に限定し、収集と監査にはRustを使います。
 
-GUIはTauriを用いますが、CLI/serviceと安全なdata pathの契約を先に固めます。
+Windowsの管理画面には[eguiとeframeを使う方針](docs/adr/0020-windows-management-ui.md)です。まずCLI、管理サービス、I/Oの安全条件を固めます。GUIはまだ実装していません。
 
 ## ライセンスと公開
 

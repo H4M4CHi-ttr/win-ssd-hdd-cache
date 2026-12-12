@@ -4,15 +4,15 @@
 
 **Goal:** 既存データHDDを原本とするWindows向けclean SSD read cacheを、Rust主体で安全に段階実装する。
 
-**Architecture:** kernel data path、選定cache engine、Rust管理service/CLI、独立したoffline modelを分離する。必要なGUIはTauri + Vue/TypeScript。Windows核心部分は実証後、Rust no_stdまたは薄いC/WDK shimを局所採用する。
+**Architecture:** kernel data path、選定cache engine、Rust管理service/CLI、独立したoffline modelを分離する。後段のWindows GUIは[eguiとeframe](../../adr/0020-windows-management-ui.md)を使う。Windows核心部分は実証後、Rust no_stdまたは薄いC/WDK shimを局所採用する。
 
-**Tech Stack:** Rust edition 2024のhost workspace（F01でstable exact pin）、Tauri（U01でexact pin）、WDK/必要なC17（D09でexact pin）、OCF WI候補（D03で採否/commit pin）。
+**Tech Stack:** Rust edition 2024のhost workspace（F01でstable exact pin）、eguiとeframe（U01で版と機能を固定）、WDK/必要なC17（D09でexact pin）、OCF WI候補（D03で採否/commit pin）。
 
 **Spec:** [正式設計](../specs/2026-11-02-win-ssd-hdd-cache-design.md)、[契約](../../contracts.md)、[検証](../../validation.md)。
 
 ## Global Constraints
 
-- 主要実装はRust、GUIはTauri。低レベルの言語/SDK例外はADRで理由と範囲を残す。
+- 主要実装はRust。非特権GUIはeguiとeframeで作る。低レベルの言語/SDK例外はADRで理由と範囲を残す。
 - HDDが唯一の原本。初期はclean read cache / Write-Invalidate、write-backなし、cache永続再利用なし。
 - INV-01〜12、docs/contracts.mdの数値/型/受入条件を守る。
 - 対応は実証したWindows 11 x64専用data disk構成だけ。現在対応済みbuildはない。
@@ -210,19 +210,19 @@ F01後に使えるhost commands: `cargo fmt --all -- --check`、`cargo clippy --
 **Interfaces**
 
 - Consumes: D04, D05の承認済み成果物。
-- Produces: Rust service/CLI/後期Tauri間のlocal IPC、kernel binary ABI、ACL、read-only statusとmutation権限、size/opcode/rate制限と固定golden vectors。
+- Produces: Rust管理サービスと各クライアント（CLI、後段のegui画面）をつなぐローカルIPC、カーネルのバイナリABI、ACL、参照と変更の権限、サイズ・操作コード・頻度の制限と固定テストベクトル。
 
 **受入条件**
 
 - 一般user/偽peer/不正size/unknownversion/opcode/overflow/reservedbitsの拒否結果を具体化
 - raw disk/任意IOCTL/pointerを公開せず、service側でtargetを操作直前に再検証
-- Tauri非特権、remote contentなし、管理service停止とI/O経路分離、diagnostics allowlistを確認
+- GUIは非特権で動かし、外部コンテンツを読み込まない。管理サービスが停止してもI/O経路に影響せず、診断出力が許可リストに従うことを確認する
 
 - [ ] 先行契約・具体的期待値・禁止範囲を確認し、test-firstまたは設計の反例と証拠を作る。
 - [ ] 実行したcommand/環境/件数/結果・未実行事項を記録する。
 - [ ] 独立reviewを受け、Issue/PRとsnapshotへ受入根拠を残す。owner承認は推測しない。
 
-**Escalation:** frontendの確認だけに安全性を依存させない。暗号化層/権限の未確定はAstraへ。
+**Escalation:** 画面での確認だけに安全性を依存させない。暗号化層や権限に未確定な点があればAstraに相談する。
 
 ### [D07 #17](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/17): portableな整合性・flush耐久性・故障oracleを定義する
 
@@ -1174,23 +1174,23 @@ F01後に使えるhost commands: `cargo fmt --all -- --check`、`cargo clippy --
 
 **Escalation:** 資格・費用・専門家・証拠不足ならblocked/No-Goを正直に残す。
 
-### [U01 #44](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/44): 非特権Tauri GUIの境界と画面/操作契約を設計する
+### [U01 #44](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/44): 非特権のegui画面と管理サービスの境界を設計する
 
 **担当 / review:** SOL / ASTRA  
 **状態:** blocked / pending  
 **Depends on:** [D06 #19](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/19), [C04 #38](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/38), [C02 #22](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/22), [C03 #21](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/21), [G02 #41](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/41)  
-**Files (planned / implemented status in Issue):** `docs/gui/design.md`, `docs/gui/capabilities.md`, `apps/gui/README.md`
+**Files (planned / implemented status in Issue):** `docs/gui/design.md`, `docs/gui/service-boundary.md`, `apps/gui/README.md`
 
 **Interfaces**
 
 - Consumes: D06, C04, C02, C03, G02の承認済み成果物。
-- Produces: Tauri+Vue/TypeScript採用、status/診断/準備/解除の画面契約。exactversions、capabilities/CSP、serviceIPC、権限分離とmockfixtures。
+- Produces: eguiとeframeによる状態表示、診断、準備、解除の画面設計。依存の版、描画方式、日本語フォントと利用条件、サービスとのIPC、操作ごとの権限、模擬入力を固定する。
 
 **受入条件**
 
-- remotecontent/任意shell/filesystem/rawIOCTLをfrontendへ公開しない。WebViewを常時adminにしない
-- JSONu64decimalstringsをNumberへ変換せず、unknown/未取得/degradedを正しく表示
-- 確認画面だけで承認済みとせず、serviceのtarget再検証/ACLとの対応を設計
+- GUIを昇格させず、外部コンテンツ、任意のシェル実行・ファイル操作・ネットワークアクセス、直接のディスク操作や任意のIOCTLを許さない
+- JSONのu64十進文字列を浮動小数点数に変換せず、未知の値、未取得、縮退状態を区別して表示する
+- 画面での確認に加え、サービスがACLと操作権限を確認し、実行直前に対象を再検証する手順を示す
 
 - [ ] 先行契約・具体的期待値・禁止範囲を確認し、test-firstまたは設計の反例と証拠を作る。
 - [ ] 実行したcommand/環境/件数/結果・未実行事項を記録する。
@@ -1198,23 +1198,23 @@ F01後に使えるhost commands: `cargo fmt --all -- --check`、`cargo clippy --
 
 **Escalation:** UIから直接disk操作したくなる場合はD06へ。GUI都合でkernel/IPCを拡張しない。
 
-### [U02 #47](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/47): Tauri/Vueで状態・診断の読み取り専用画面を作る
+### [U02 #47](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/47): eguiで状態と診断の読み取り専用画面を作る
 
 **担当 / review:** LUNA / SOL  
 **状態:** blocked / pending  
 **Depends on:** [U01 #44](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/44)  
-**Files (planned / implemented status in Issue):** `apps/gui/src/`, `apps/gui/src-tauri/`, `apps/gui/tests/status/`
+**Files (planned / implemented status in Issue):** `apps/gui/src/`, `apps/gui/Cargo.toml`, `apps/gui/tests/status/`
 
 **Interfaces**
 
 - Consumes: U01の承認済み成果物。
-- Produces: U01画面契約と固定mock/live-readonly APIでstatus/counters/knownerror/診断exportを表示。管理操作はまだ実装しない。
+- Produces: U01で固定した模擬入力と読み取り専用APIを使い、状態、カウンター、既知のエラー、診断のエクスポート結果を表示する。管理操作は実装しない。
 
 **受入条件**
 
-- 7states、counter未取得/0/u64::MAX、service切断で誤った安全表示/精度損失なし
-- 非特権起動、keyboard操作、smallwindow、light/darkで状態/警告が読める。UI視覚確認の証拠を残す
-- U01のpinされたbuild/testコマンドがPASS、capabilitiesにwrite/rawIO/shellを追加しない
+- 7状態と各カウンターの未取得・0・u64::MAXを区別する。サービス切断時に古い情報を現在の正常状態として表示しない
+- Windowsで非特権起動とキーボード操作を確認する。小さいウィンドウ、ライト・ダーク両配色で日本語の状態と警告、フォーカスが読み取れる証拠を残す
+- U01で固定したビルドとテストを通し、変更用API、直接のディスクI/O、シェル実行を加えない
 
 - [ ] 先行契約・具体的期待値・禁止範囲を確認し、test-firstまたは設計の反例と証拠を作る。
 - [ ] 実行したcommand/環境/件数/結果・未実行事項を記録する。
@@ -1222,23 +1222,23 @@ F01後に使えるhost commands: `cargo fmt --all -- --check`、`cargo clippy --
 
 **Escalation:** API/画面契約が不明、state遷移やadmin権限が必要ならSOLへ。
 
-### [U03 #49](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/49): Tauri GUIから安全な準備・enable/disable・解除を統合する
+### [U03 #49](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/49): eguiから準備・有効化・無効化・解除の確認操作を行う
 
 **担当 / review:** SOL / ASTRA  
 **状態:** blocked / pending  
 **Depends on:** [U02 #47](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/47), [C07 #40](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/40), [C08 #42](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/42)  
-**Files (planned / implemented status in Issue):** `apps/gui/src/admin/`, `apps/gui/src-tauri/service_client.rs`, `apps/gui/tests/admin/`
+**Files (planned / implemented status in Issue):** `apps/gui/src/admin/`, `apps/gui/src/service_client.rs`, `apps/gui/tests/admin/`
 
 **Interfaces**
 
 - Consumes: U02, C07, C08の承認済み成果物。
-- Produces: U01/D06/C07の固定管理APIだけをGUIへ接続。dryrun/fingerprint/明示確認、service側権限と状態再検証を維持。
+- Produces: U01・D06・C07で定めた管理APIだけを接続する。実行前のプレビュー、対象の識別情報、明示確認、サービス側の権限と状態の再検証を維持する。
 
 **受入条件**
 
-- 確認後target変更/権限なし/timeout/servicecrash/二重clickを安全に拒否し、原本をformatしない
-- cancelしたUIと実際のdriverquiesce状態を区別し、未完を成功表示しない
-- WebViewにrawdevicehandle/任意IOCTL/鍵を渡さず、C07/C08の全安全regressionがGUI経由でも成立
+- 確認後の対象変更、権限不足、二重クリックを拒否する。タイムアウトやサービス異常終了時は結果を確認できるまで保留し、再描画や再接続で管理要求を再発行しない。原本をフォーマットしない
+- 画面のキャンセルとドライバーの停止完了を区別し、処理中や結果不明を成功と表示しない
+- 生のデバイスハンドル、任意のIOCTL、鍵をGUIに渡さない。C07・C08の安全性に関する全回帰試験をGUI経由でも満たす
 
 - [ ] 先行契約・具体的期待値・禁止範囲を確認し、test-firstまたは設計の反例と証拠を作る。
 - [ ] 実行したcommand/環境/件数/結果・未実行事項を記録する。

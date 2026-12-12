@@ -4,7 +4,7 @@
 
 1. [設計](docs/README.md)と[担当ルール](docs/agent-routing.md)を読む。
 2. [Issue一覧](docs/backlog.md)からstatus:readyを選び、依存と必要reviewを確認する。
-3. 一つの受入単位をbranch/PRにまとめる。Rustを主とし、必要なGUIはTauri、Windows固有の言語例外はADRにする。
+3. 一つの受入単位をbranch/PRにまとめる。Rustを主とし、将来の非特権GUIには[eguiとeframe](docs/adr/0020-windows-management-ui.md)を使う。Windows固有の言語例外はADRにする。
 4. テスト先行で実装し、再現コマンド・実行環境・未実行試験をPRへ記録する。
 5. 作者と別のreviewerが確認。安全契約に触れる場合はreview:astra以上、出荷前は人間の専門レビューも必要。
 6. merge後にIssueへ証拠を残し、依存課題のready条件を再評価する。

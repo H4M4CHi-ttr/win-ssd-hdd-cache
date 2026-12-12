@@ -29,8 +29,10 @@
 - [Microsoft windows-drivers-rs](https://github.com/microsoft/windows-drivers-rs) — kernel Rust候補。2026-11-02に公式READMEを再確認。成熟度の注意を踏まえ、本番採用はD09で決める。
 - [Microsoft windows-rs](https://github.com/microsoft/windows-rs) — userspace Windows API binding候補。
 - [Rust Nomicon: FFI](https://doc.rust-lang.org/nomicon/ffi.html) — unsafe/FFIの参考。device lifetimeを自動保証するものではない。
-- [Tauri security](https://v2.tauri.app/security/) — frontend/Rustのtrust boundary。2026-11-02再確認。
-- [Tauri capabilities](https://v2.tauri.app/security/capabilities/) — GUI権限の最小化。
+- [egui](https://github.com/emilk/egui) / [eframe](https://docs.rs/eframe/latest/eframe/) — Windowsの非特権GUI、フォントとAccessKit。[ADR-020](adr/0020-windows-management-ui.md)で比較（2026-12-13）。
+- [eguiの描画回数](https://docs.rs/egui/latest/egui/struct.Options.html#structfield.max_passes) — 再描画と操作の送信を分離する理由。
+- [Tauri security](https://v2.tauri.app/security/) — 旧案でのフロントエンドとRustの境界。2026-11-02再確認。
+- [Tauri capabilities](https://v2.tauri.app/security/capabilities/) — 旧案でのGUI権限の最小化。
 - [Serde container attributes](https://serde.rs/container-attrs.html) — strict typed deserialization、unknown fieldの扱い。
 
 ## Distribution

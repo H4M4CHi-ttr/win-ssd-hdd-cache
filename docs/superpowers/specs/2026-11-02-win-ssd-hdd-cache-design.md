@@ -49,13 +49,13 @@ D03でupstream commitをpinし、最小独自clean-cache coreとの比較を行�
 
 1. **kernel data path**: 通常I/Oの転送、整合性境界、cache hit検証、原本/SSD I/O寿命、PnP/power。管理サービスへの同期依存を持たない。
 2. **portable engine adapter**: 選定エンジンの最小インターフェース。Windows IRP/MDLを内部policyに漏らさない。policyとI/O所有権を混同しない。
-3. **control service + CLI**: Rustで対象の検査、状態表示、明示的enable/disable、診断を実装する。Windows APIは公式のwindows系crate等の必要最小限のbindingで包む。GUIが必要になった段階でTauri + Vue/TypeScriptを追加し、同じversioned IPCを利用する。
+3. **control service + CLI**: Rustで対象の検査、状態表示、明示的enable/disable、診断を実装する。Windows APIは公式のwindows系crate等の必要最小限のbindingで包む。後段のWindows GUIは非特権で起動し、CLIと同じバージョン管理されたIPCを利用する。
 4. **offline model + test harness**: Rust workspaceの独立crate。実diskを開かず、決定的なイベント列とbyte oracleで故障を再現する。製品engineとoracleの実装を共有し過ぎず、同じバグで同時に合格する循環検証を避ける。
 5. **release/qualification**: VM・実機の証拠、署名、互換性allowlist、回復手順。
 
-**主要実装はRust、GUIはTauri**を採択する（所有者の明示要件）。型・モデル・CLI・管理サービスはRust。Windows kernelの部分だけはD09/D04でRust no_stdの実用性、WDK互換性、panic/alloc/IRQL、署名/検証ツールを実証し、必要ならC17 + WDKの薄いshimを使う。OCFを採る場合もそのC実装を全面移植せず、局所的FFIで隔離する。言語例外には範囲・理由・ownership契約をADRに残す。Microsoftのwindows-drivers-rsは現在の公式READMEの成熟度注意を確認し、名前だけで本番利用可能と判断しない。Rustの型安全性で同期・DMA・電源断の正しさを代替できるとは扱わない。GUIは後段であり、最初の安全性ゲートに含めない。
+**型・モデル・CLI・管理サービスとGUIをRustで実装する。** 2026-12-13にGUIの選定を見直し、[eguiとeframe](../../adr/0020-windows-management-ui.md)を採用した。Windows kernelの部分だけはD09/D04でRust no_stdの実用性、WDK互換性、panic/alloc/IRQL、署名/検証ツールを実証し、必要ならC17 + WDKの薄いshimを使う。OCFを採る場合もそのC実装を全面移植せず、局所的FFIで隔離する。言語例外には範囲・理由・ownership契約をADRに残す。Microsoftのwindows-drivers-rsは現在の公式READMEの成熟度注意を確認し、名前だけで本番利用可能と判断しない。Rustの型安全性で同期・DMA・電源断の正しさを代替できるとは扱わない。GUIは後段であり、最初の安全性ゲートに含めない。
 
-管理面とデータ面の境界は、検証済み・バージョン化したcontrol ABIのみ。状態表示のJSONとkernel IOCTLのbinary layoutは別契約である。Rust structのmemory layoutやenum discriminantをそのままwire/FFI契約とみなさない。unsafeは境界moduleへ隔離し、SAFETYコメントと独立レビューを必須とする。Tauri/WebViewを管理者権限で常用せず、privileged service側で認可・再検証する。
+管理面とデータ面の境界は、検証済み・バージョン化したcontrol ABIのみ。状態表示のJSONとkernel IOCTLのbinary layoutは別契約である。Rust structのmemory layoutやenum discriminantをそのままwire/FFI契約とみなさない。unsafeは境界moduleへ隔離し、SAFETYコメントと独立レビューを必須とする。GUIに管理者権限を与えず、管理サービスが操作を認可して実行直前に対象を再検証する。
 
 ## 5. 安全契約（全て必須）
 
@@ -156,7 +156,7 @@ D03/B03でline size、max cache size、nonpaged budget、promotion、scan cutoff
 - G2: 使い捨て環境でpassthrough-only → mutation観測 → SHADOW。HDD内容はcacheから返さない。
 - G3: 明示opt-inしたlabだけでcache hit提供。fault、resource、PnP/power、取消し、回復を実証。
 - G4: 人間の専門レビュー、指定build/機器の実機試験、署名/HLK/配布・更新・撤去証拠をそろえて限定beta判断。
-- G5（将来別RFC）: persistent read cache、暗号化、複数SSD、広い互換性。U01〜U03のTauri GUIは本ロードマップ内の任意後段作業で、CLIでのlab試験を妨げない。write-backは本ロードマップの対象外。
+- G5（将来別RFC）: persistent read cache、暗号化、複数SSD、広い互換性。U01〜U03のeguiによる管理画面は本ロードマップ内の任意後段作業で、CLIでのlab試験を妨げない。write-backは本ロードマップの対象外。
 
 G1/G2/G3/G4の具体的acceptanceは [検証文書](../../validation.md)。各ゲートは独立レビューで閉じる。未解決の前提をLunaの実装Issue内で暗黙に確定しない。
 
