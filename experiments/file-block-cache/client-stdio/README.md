@@ -202,3 +202,16 @@ python -B experiments/file-block-cache/client-stdio/check_example.py $reader
 ```
 
 The second command launches the actual executable on synthetic fixtures. It checks response bytes, origin sharing, destination ownership and cleanup, including termination of one of its own children. It tests both layouts, two scratch directories on the same volume, replacement of a stopped directory, occupied names and hard links. In the multi-process case it verifies that an inactive reader does not displace the active cache owner and must explicitly start cold when the name becomes free.
+
+## Repeat the read comparison
+
+Run the separate A/B check with Python 3.9 or later on Windows. Use the built reader from this revision and the same PowerShell variable as in [Run](#run).
+
+```powershell
+$report = python -I -B experiments/file-block-cache/client-stdio/check_example.py $reader --compare-reads | ConvertFrom-Json
+$report.totals_per_mode
+```
+
+The check creates a 259-sector image with a fixed input hash. It compares `--coalesce-misses` with `--coalesce-reads` with budgets of 3, 8, 16, 17 and 64 slots, in both layouts and with synchronous or background fills. The `requested_slots` field describes the budget. The image has 33 addressable 4 KiB lines, so the 64-slot budget uses 33 slots. Each of the 20 pairs runs the same 84 requests, including one-time reads, unaligned ranges and two explicit cache stops and restarts. Background runs wait for each fill. Each response must match the original bytes. The number of origin reads and verified hit lines must also agree on every request. Extra cache attempts on even one request fail the comparison.
+
+On Windows x64 with Rust 1.99.1 at `45a49dc`, both modes returned 42,168,320 bytes across 1,680 reads each. Origin reads stayed at 948 and the number of verified hit lines stayed at 6,115. Cache file read attempts fell from 6,115 to 3,140. The JSON includes every pair and its response hash. The comparison does not measure elapsed time, physical access counts or performance under concurrent foreground reads.

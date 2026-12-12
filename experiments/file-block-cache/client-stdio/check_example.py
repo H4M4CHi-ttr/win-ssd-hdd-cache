@@ -597,10 +597,100 @@ def check_start_cache_off(exe, directory):
             "first_new_read_hits": 0, "second_new_read_hits": 16}
 
 
+def compare_reads(exe):
+    """Paired logical I/O counts, with a separate byte oracle for every request."""
+    import random
+
+    source = random.Random(13052026).randbytes(259 * 512)
+    assert hashlib.sha256(source).hexdigest() == "fe3f2e079ccaf75401ae7cb339caeafb6949181ba30cd5f2a894a5bb963a7d94"
+    schedule = []
+    sizes = (128, 127, 16, 8, 9, 64, 1, 7, 23, 31, 2, 96)
+    for index in range(24):
+        count = sizes[index % len(sizes)]
+        first = (index * 109 + 3) % (260 - count)
+        schedule.extend([("READ", first, count)] * 3)
+        if index % 4 == 0:
+            schedule.append(("READ-ONCE", index, 128))
+        if index in (9, 19):
+            schedule.extend([("CACHE-OFF", 0, 0), ("READ", 1, 8), ("CACHE-ON", 0, 0)])
+    schedule.extend([("READ", 128, 128)] * 2 + [("READ", 256, 3)] * 2)
+
+    def measure(directory, slots, mapping, background, grouped):
+        args = ["--serve", str(slots * 4096), mapping]
+        if background:
+            args.append("--background-fill")
+        args.extend(["--coalesce-reads" if grouped else "--coalesce-misses", "--allow-cold-restart"])
+        previous = (0, 0, 0)
+        deltas = []
+        returned = 0
+        output = hashlib.sha256()
+        with Peer(exe, directory, *args) as peer:
+            ready = peer.frame()
+            assert ready["event"] == "ready" and ready["sectors"] == 259
+            assert ready["mapping"] == mapping and ready["cache_bytes"] == slots * 4096
+            assert ready.get("background_fill", False) is background
+            assert ready["coalesce_misses"] is True and ready.get("coalesce_hits", False) is grouped
+            assert ready["allow_cold_restart"] is True
+            for command, lba, count in schedule:
+                if not count:
+                    peer.send((command + "\n").encode("ascii"))
+                    expected = {"event": "cache_off"} if command == "CACHE-OFF" else {"event": "cache_on", "cold": True}
+                    assert peer.frame() == expected
+                    continue
+                peer.send(f"{command} {lba} {count}\n".encode("ascii"))
+                row = peer.frame()
+                assert (row["event"], row["lba"], row["count"]) == ("data", lba, count)
+                assert "cache_off_reason" not in row and ("cache_hit_lines" in row) is grouped
+                payload = bytes.fromhex(row["hex"])
+                assert payload == source[lba * 512:(lba + count) * 512]
+                output.update(payload)
+                returned += len(payload)
+                # With intact files the per-line mode makes one attempt per hit.
+                attempts = row["cache_read_attempts"]
+                total = (row["origin_reads"], attempts, row.get("cache_hit_lines", attempts))
+                assert all(type(n) is int and n >= prior for n, prior in zip(total, previous))
+                deltas.append(tuple(n - prior for n, prior in zip(total, previous)))
+                previous = total
+                if background:
+                    peer.send(b"WAIT-FILL\n")
+                    assert peer.frame() == {"event": "fill_idle"}
+            peer.send(b"QUIT\n")
+            assert peer.frame() == {"event": "closed"}
+            peer.finish(0)
+        assert not (directory / SCRATCH).exists() and (directory / "origin.img").read_bytes() == source
+        return output.hexdigest(), returned, deltas, previous
+
+    rows = []
+    with tempfile.TemporaryDirectory(prefix="read-attempts-") as temp:
+        directory = Path(temp)
+        with (directory / "origin.img").open("xb") as f:
+            f.write(source)
+        for slots in (3, 8, 16, 17, 64):
+            for mapping in ("direct", "two-way"):
+                for background in (False, True):
+                    old = measure(directory, slots, mapping, background, False)
+                    new = measure(directory, slots, mapping, background, True)
+                    assert old[:2] == new[:2] and len(old[2]) == len(new[2]) == 84
+                    for (a, calls, hits), (b, grouped_calls, verified) in zip(old[2], new[2]):
+                        assert a == b and hits == verified and calls >= grouped_calls
+                    rows.append({"requested_slots": slots, "mapping": mapping, "background": background,
+                                 "bytes": new[1], "reads": len(new[2]), "output_sha256": new[0],
+                                 "origin_reads": new[3][0], "per_line_attempts": old[3][1],
+                                 "grouped_attempts": new[3][1], "hit_lines": new[3][2]})
+    keys = ("bytes", "reads", "origin_reads", "per_line_attempts", "grouped_attempts", "hit_lines")
+    totals = {k: sum(row[k] for row in rows) for k in keys}
+    assert totals["per_line_attempts"] == totals["hit_lines"] > totals["grouped_attempts"]
+    return {"totals_per_mode": totals, "pairs": rows}
+
+
 def main():
-    if not __debug__ or os.name != "nt" or len(sys.argv) != 2:
-        raise SystemExit("usage: python check_example.py <built Windows buffered-image-reader.exe> (no -O)")
+    compare = sys.argv[2:] == ["--compare-reads"]
+    if not __debug__ or os.name != "nt" or (len(sys.argv) != 2 and not compare):
+        raise SystemExit("usage: python check_example.py <built Windows buffered-image-reader.exe> [--compare-reads] (no -O)")
     exe = Path(sys.argv[1]).resolve(strict=True)
+    if compare:
+        print(json.dumps(compare_reads(exe)))
+        return
     results = {}
     with tempfile.TemporaryDirectory(prefix="read-consumer-") as temp:
         directory = Path(temp)
