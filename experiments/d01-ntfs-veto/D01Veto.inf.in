@@ -1,0 +1,46 @@
+[Version]
+Signature = "$Windows NT$"
+Class = SystemRecovery
+ClassGuid = {2DB15374-706E-4131-A0C7-D7C78EB0289A}
+Provider = %Provider%
+DriverVer = 12/12/2026,0.1.0.0
+CatalogFile = D01Veto.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+D01.Files = 13
+
+[DefaultInstall.NTamd64]
+CopyFiles = D01.Files
+
+[DefaultInstall.NTamd64.Services]
+AddService = D01Veto,,D01.Service
+
+[D01.Service]
+DisplayName = %Description%
+Description = %Description%
+ServiceBinary = %13%\D01Veto.sys
+ServiceType = 2
+StartType = 3
+ErrorControl = 1
+LoadOrderGroup = "FSFilter System Recovery"
+Dependencies = FltMgr
+AddReg = D01.Instance
+
+[D01.Instance]
+HKR,"Parameters\Instances","DefaultInstance",0x00000000,"D01Manual"
+HKR,"Parameters\Instances\D01Manual","Altitude",0x00000000,"226487.931"
+HKR,"Parameters\Instances\D01Manual","Flags",0x00010001,1
+
+[D01.Files]
+D01Veto.sys
+
+[SourceDisksFiles]
+D01Veto.sys = 1
+
+[SourceDisksNames]
+1 = %Description%
+
+[Strings]
+Provider = "D01 private experiment"
+Description = "D01 manual NTFS control veto (test guest only)"

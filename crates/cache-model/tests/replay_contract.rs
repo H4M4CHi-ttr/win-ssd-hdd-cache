@@ -719,6 +719,54 @@ fn old_completed_write_cannot_publish_over_new_content_owner() {
 }
 
 #[test]
+fn reformat_write_invalidates_the_ninth_line_before_forwarding() {
+    // D01 request 217. Rebase partition line 375 to zero. Only the offset
+    // within the line and the length come from the trace. Data and the
+    // short error ending at the last line boundary are synthetic.
+    use cache_types::trace::IoStatus;
+    let initial = "41".repeat(9 * 4096);
+    let payload = "42".repeat(31_232);
+    for (transferred, status, reported, expected, tail) in [
+        (31_232, "ok", 31_232, IoStatus::Ok, "42"),
+        (30_720, "io_error", 0, IoStatus::IoError, "41"),
+    ] {
+        let mut events = warm(8, 4096);
+        events.extend([
+            cache_visible(true),
+            write(2, 2048, &payload, false),
+            cache_visible(false),
+            io(3, 2, "origin_write"),
+            transfer(3, 0, transferred),
+            complete(3, status, reported),
+            mutation_commit(2, 3),
+            cache_visible(false),
+            read(3, 8 * 4096, 1024),
+        ]);
+        let hit = events.len();
+        events.extend([
+            cache_io(4, 3, None),
+            io(5, 3, "origin_read"),
+            transfer(5, 0, 1024),
+            complete(5, "ok", 1024),
+            commit(3, 5),
+            assert_read(
+                3,
+                &(tail.repeat(512) + &"41".repeat(512)),
+                &"1".repeat(1024),
+            ),
+        ]);
+        let result = run_trace(&trace(&initial, &events));
+        let report = result.evidence();
+        assert_eq!(report.outcome, Outcome::Passed, "{status}: {report:?}");
+        assert_eq!(report.terminal, Terminal::Drained);
+        assert_eq!(result.decision(hit), Some(Decision::Rejected));
+        let write_result = result.caller_result(2).unwrap();
+        assert_eq!(write_result.reported(), reported);
+        assert_eq!(write_result.status(), expected);
+    }
+}
+
+#[test]
 fn writer_count_not_boolean_and_failed_partial_write_does_not_restore_visibility() {
     let mut events = warm(0, 2);
     events.extend([
@@ -871,6 +919,434 @@ fn disabled_resume_waits_for_old_children_and_unforwarded_writers() {
     assert_eq!(r.decision(10), Some(Decision::Accepted));
     assert_eq!(r.decision(14), Some(Decision::Pending));
     assert_eq!(r.decision(17), Some(Decision::Accepted));
+}
+
+#[test]
+fn d01_epoch_stop_does_not_hold_an_origin_control_for_a_live_cache_lease() {
+    // Counterexample to treating epoch_invalidate as a maintenance interlock.
+    // Normal origin passthrough is intentional in trace v1.
+    let mut events = warm(0, 1)[..6].to_vec();
+    events.extend([
+        invalidate(),
+        r#"{"event":"cancel_io","io":"2"}"#.to_owned(),
+        bind(0),
+        discard(2, 0, 1),
+        io(3, 2, "origin_discard"),
+    ]);
+    let prefix = run_trace(&trace("41", &events));
+    assert_eq!(prefix.decision(8), Some(Decision::Pending));
+    assert_eq!(prefix.decision(10), Some(Decision::Accepted));
+    assert_eq!(prefix.evidence().pending_ios, 2);
+
+    events.extend([
+        complete(3, "io_error", 0),
+        mutation_commit(2, 3),
+        resume(),
+        transfer(2, 0, 1),
+        complete(2, "ok", 1),
+        publish(2),
+        resume(),
+        cache_visible(false),
+    ]);
+    let result = run_trace(&trace("41", &events));
+    assert_eq!(result.decision(13), Some(Decision::Pending));
+    assert_eq!(result.decision(16), Some(Decision::Rejected));
+    assert_eq!(result.decision(17), Some(Decision::Accepted));
+    assert_eq!(
+        result.caller_result(2).unwrap().status(),
+        cache_types::trace::IoStatus::IoError
+    );
+    assert_eq!(result.evidence().outcome, Outcome::Passed);
+    assert_eq!(result.evidence().terminal, Terminal::Drained);
+}
+
+#[test]
+fn d01_test_controller_releases_one_held_control_after_both_old_owners_retire() {
+    // This test, not trace v1, owns the held request. The cut has exactly one
+    // fill with a live cache child, and one previously admitted origin writer.
+    for fill_first in [true, false] {
+        let mut events = warm(0, 1)[..6].to_vec();
+        events.extend([
+            write(2, 0, "42", false),
+            invalidate(),
+            r#"{"event":"cancel_io","io":"2"}"#.to_owned(),
+            cache_visible(false),
+        ]);
+        let mut retired = [false; 2];
+        let mut held = Some(discard(3, 0, 1));
+        let mut issued = 0;
+        let order = if fill_first { [0, 1] } else { [1, 0] };
+        for step in 0..=3 {
+            if step == 1 || step == 2 {
+                if order[step - 1] == 0 {
+                    events.extend([transfer(2, 0, 1), complete(2, "ok", 1)]);
+                } else {
+                    events.extend([
+                        io(3, 2, "origin_write"),
+                        transfer(3, 0, 1),
+                        complete(3, "ok", 1),
+                        mutation_commit(2, 3),
+                    ]);
+                }
+            }
+            for (i, released) in retired.iter_mut().enumerate() {
+                if !*released {
+                    events.push(control("retire_request", i as u64 + 1));
+                    let prefix = run_trace(&trace("41", &events));
+                    assert!(prefix.evidence().violation.is_none());
+                    let decision = prefix.decision(events.len() - 1).unwrap();
+                    assert!(matches!(decision, Decision::Accepted | Decision::Pending));
+                    *released = decision == Decision::Accepted;
+                }
+            }
+            if retired == [true, true]
+                && let Some(request) = held.take()
+            {
+                events.extend([request, io(4, 3, "origin_discard")]);
+                issued += 1;
+                let prefix = run_trace(&trace("41", &events));
+                assert_eq!(prefix.decision(events.len() - 1), Some(Decision::Accepted));
+            }
+            assert_eq!(issued, usize::from(step >= 2));
+        }
+        events.extend([
+            complete(4, "io_error", 0),
+            mutation_commit(3, 4),
+            control("retire_request", 3),
+            cache_visible(false),
+        ]);
+        let result = run_trace(&trace("41", &events));
+        assert_eq!(result.evidence().outcome, Outcome::Passed);
+        assert_eq!(result.evidence().terminal, Terminal::Drained);
+        assert_eq!(result.caller_result(3).unwrap().reported(), 0);
+        assert_eq!(
+            result.caller_result(3).unwrap().status(),
+            cache_types::trace::IoStatus::IoError
+        );
+    }
+}
+
+#[test]
+fn d01_cold_resume_cannot_certify_that_old_fill_sources_are_retired() {
+    // A source read completed, but its parent still owns a usable buffer.
+    let mut events = warm(0, 1)[..5].to_vec();
+    events.extend([invalidate(), resume()]);
+    let prefix = run_trace(&trace("41", &events));
+    assert_eq!(prefix.evidence().pending_ios, 0);
+    assert_eq!(prefix.decision(6), Some(Decision::Accepted));
+    events.extend([
+        cache_io(2, 1, Some(1)),
+        transfer(2, 0, 1),
+        complete(2, "ok", 1),
+        publish(2),
+        cache_visible(false),
+    ]);
+    let result = run_trace(&trace("41", &events));
+    assert_eq!(result.decision(7), Some(Decision::Accepted));
+    assert_eq!(result.decision(10), Some(Decision::Rejected));
+    assert_eq!(result.evidence().outcome, Outcome::Passed);
+
+    // Retiring the producer instead closes the late-child path. Do this
+    // before changing ownership, not after observing an empty I/O queue.
+    events.truncate(6);
+    events.extend([
+        control("retire_request", 1),
+        resume(),
+        cache_io(2, 1, Some(1)),
+    ]);
+    let retired = run_trace(&trace("41", &events));
+    assert_eq!(retired.decision(6), Some(Decision::Accepted));
+    assert_eq!(retired.decision(7), Some(Decision::Accepted));
+    let violation = retired.evidence().violation.as_ref().unwrap();
+    assert_eq!(violation.event_index, 8);
+    assert_eq!(violation.code, ViolationCode::InvalidPhase);
+}
+
+#[test]
+fn d01_old_hit_and_unforwarded_writer_have_different_drain_points() {
+    let mut events = warm(0, 1);
+    events.extend([
+        read(2, 0, 1),
+        cache_io(3, 2, None),
+        transfer(3, 0, 1),
+        invalidate(),
+        fill(3, 0),
+        bind(0),
+        complete(3, "ok", 1),
+        commit(2, 3),
+        io(4, 2, "origin_read"),
+        transfer(4, 0, 1),
+        complete(4, "ok", 1),
+        commit(2, 4),
+        assert_read(2, "41", "1"),
+        // A reserved writer can block re-entry even with no issued child.
+        write(4, 0, "42", false),
+        resume(),
+    ]);
+    let prefix = run_trace(&trace("41", &events));
+    assert_eq!(prefix.decision(13), Some(Decision::Rejected));
+    assert_eq!(prefix.decision(14), Some(Decision::Pending));
+    assert_eq!(prefix.decision(16), Some(Decision::Rejected));
+    assert_eq!(prefix.decision(20), Some(Decision::Accepted));
+    assert_eq!(prefix.evidence().pending_ios, 0);
+    assert_eq!(prefix.decision(23), Some(Decision::Pending));
+    events.extend([
+        control("flush_submit", 5),
+        io(5, 5, "origin_flush"),
+        io(6, 4, "origin_write"),
+        transfer(6, 0, 1),
+        complete(6, "ok", 1),
+        mutation_commit(4, 6),
+        io(7, 5, "origin_flush"),
+        persist(6, 0, 1),
+        complete(7, "ok", 0),
+        mutation_commit(5, 7),
+        resume(),
+        cache_visible(false),
+    ]);
+    let result = run_trace(&trace("41", &events));
+    assert_eq!(result.decision(25), Some(Decision::Pending));
+    assert_eq!(result.decision(30), Some(Decision::Accepted));
+    assert_eq!(result.decision(34), Some(Decision::Accepted));
+    assert_eq!(result.evidence().outcome, Outcome::Passed);
+    assert_eq!(result.evidence().terminal, Terminal::Drained);
+}
+
+#[test]
+fn d01_invalidations_are_not_counted_stop_owners() {
+    // The two stop owners are hypothetical. The NTFS trace only shows
+    // repeated callbacks. Trace v1 has no owner ID on resume_cache.
+    let mut stopped = warm(0, 1);
+    stopped.extend([control("retire_request", 1), invalidate(), invalidate()]);
+    let cut = stopped.len();
+
+    // A releases its stop while B still needs the gate closed.
+    let mut early = stopped.clone();
+    early.extend([
+        resume(),
+        fill(2, 0),
+        io(3, 2, "origin_read"),
+        transfer(3, 0, 1),
+        complete(3, "ok", 1),
+        cache_io(4, 2, Some(3)),
+    ]);
+    let exposed = run_trace(&trace("41", &early));
+    assert_eq!(exposed.decision(cut), Some(Decision::Accepted));
+    assert_eq!(exposed.decision(cut + 1), Some(Decision::Accepted));
+    assert_eq!(exposed.decision(cut + 5), Some(Decision::Accepted));
+    assert_eq!(exposed.evidence().pending_ios, 1);
+
+    // Another stop cannot revoke the physical write that was admitted.
+    early.extend([
+        invalidate(),
+        bind(0),
+        transfer(4, 0, 1),
+        complete(4, "ok", 1),
+        publish(4),
+        control("retire_request", 2),
+        cache_visible(false),
+    ]);
+    let late = run_trace(&trace("41", &early));
+    assert_eq!(late.decision(cut + 7), Some(Decision::Pending));
+    assert_eq!(late.decision(cut + 10), Some(Decision::Rejected));
+    assert_eq!(late.evidence().outcome, Outcome::Passed);
+    assert_eq!(late.evidence().terminal, Terminal::Drained);
+
+    // Withhold resume until both owners have released. Origin reads still work.
+    stopped.extend([
+        fill(2, 0),
+        control("retire_request", 2),
+        read(3, 0, 1),
+        io(3, 3, "origin_read"),
+        transfer(3, 0, 1),
+        complete(3, "ok", 1),
+        commit(3, 3),
+        assert_read(3, "41", "1"),
+        resume(),
+        cache_visible(false),
+        fill(4, 0),
+        control("retire_request", 4),
+    ]);
+    let held = run_trace(&trace("41", &stopped));
+    assert_eq!(held.decision(cut), Some(Decision::Rejected));
+    assert_eq!(held.decision(cut + 8), Some(Decision::Accepted));
+    assert_eq!(held.decision(cut + 10), Some(Decision::Accepted));
+    assert_eq!(held.evidence().outcome, Outcome::Passed);
+    assert_eq!(held.evidence().terminal, Terminal::Drained);
+}
+
+#[test]
+fn d01_control_waits_for_two_stops_hit_result_and_actual_lease_release() {
+    use cache_model::completion::{CompletionQueue, QueueError};
+    use std::sync::Arc;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Release {
+        Stop(usize),
+        Result,
+        Lease,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Exit {
+        Cancel,
+        Teardown,
+    }
+
+    // The test owns one held control outside trace v1. F06 decides when the
+    // old read can retire. F03 owns the stop notifications and final reply.
+    fn schedule(order: [Release; 4], interrupt: Option<(usize, Exit)>) {
+        let mut events = warm(0, 1);
+        events.extend([
+            control("retire_request", 1),
+            read(2, 0, 1),
+            cache_io(3, 2, None),
+            transfer(3, 0, 1), // old hit sampled 41, still owns its slot
+            write(3, 0, "42", false),
+            io(4, 3, "origin_write"),
+            transfer(4, 0, 1),
+            complete(4, "ok", 1),
+            mutation_commit(3, 4),
+            control("retire_request", 3),
+            invalidate(),
+            invalidate(),
+            io(5, 2, "origin_read"),
+            transfer(5, 0, 1),
+            complete(5, "ok", 1), // fallback 42 ready, caller not committed
+        ]);
+        let mut queue = CompletionQueue::new();
+        let stops = [0, 1].map(|id| queue.reserve(Arc::from([id])).unwrap());
+        let reply = queue.reserve(Arc::from([4])).unwrap();
+        let mut outstanding = [true; 2];
+        let mut retired = false;
+        let mut held = Some(discard(4, 0, 1));
+        let mut issued = 0;
+        let mut replies = 0;
+
+        // Four release points in any order. An interrupt can also win just
+        // before the final claim (4) or arrive after forwarding (5).
+        for step in 0..=5 {
+            if (1..=4).contains(&step) {
+                match order[step - 1] {
+                    Release::Stop(i) => {
+                        let owner = queue.deliver(stops[i]).unwrap();
+                        assert_eq!(&*owner.payload, &[i as u8]);
+                        outstanding[i] = false;
+                        assert_eq!(
+                            queue.deliver(stops[i]).unwrap_err(),
+                            QueueError::UnknownToken
+                        );
+                    }
+                    Release::Result => {
+                        events.extend([commit(2, 5), assert_read(2, "42", "1")]);
+                    }
+                    Release::Lease => events.push(complete(3, "ok", 1)),
+                }
+            }
+            if !retired {
+                events.push(control("retire_request", 2));
+                let r = run_trace(&trace("41", &events));
+                assert!(r.evidence().violation.is_none());
+                let decision = r.decision(events.len() - 1).unwrap();
+                assert!(matches!(decision, Decision::Accepted | Decision::Pending));
+                retired = decision == Decision::Accepted;
+            }
+            if let Some((at, cause)) = interrupt
+                && at == step
+            {
+                if cause == Exit::Cancel {
+                    queue.request_cancel(reply).unwrap();
+                    if issued != 0 {
+                        events.push(r#"{"event":"cancel_io","io":"6"}"#.to_owned());
+                    }
+                }
+                if held.take().is_some() {
+                    let result = queue.deliver(reply).unwrap();
+                    assert_eq!(result.cancel_requested, cause == Exit::Cancel);
+                    replies += 1;
+                }
+            }
+            // Recheck immediately to expose a repeated claim or a stale wake.
+            for _ in 0..2 {
+                if retired
+                    && outstanding == [false, false]
+                    && let Some(request) = held.take()
+                {
+                    events.extend([request, io(6, 4, "origin_discard")]);
+                    issued += 1;
+                    assert_eq!(issued, 1, "duplicate lower submission");
+                }
+            }
+            // Use the position in the schedule as the independent expectation.
+            let denied = interrupt.is_some_and(|(at, _)| at <= step && at <= 4);
+            assert_eq!(
+                issued,
+                usize::from(step >= 4 && !denied),
+                "{order:?} {interrupt:?} step {step}"
+            );
+            assert_eq!(
+                replies,
+                usize::from(denied),
+                "wrong completion owner {interrupt:?} at {step}"
+            );
+            if issued != 0 {
+                let lower = run_trace(&trace("41", &events));
+                assert!(lower.evidence().violation.is_none());
+                assert!(lower.caller_result(4).is_none());
+                assert_eq!(lower.evidence().pending_ios, 1);
+            }
+        }
+        assert!(retired && outstanding == [false, false]);
+        if issued != 0 {
+            events.extend([
+                complete(6, "io_error", 0),
+                mutation_commit(4, 6),
+                control("retire_request", 4),
+            ]);
+        }
+        events.extend([assert_read(2, "42", "1"), cache_visible(false)]);
+        let result = run_trace(&trace("41", &events));
+        assert_eq!(
+            result.evidence().outcome,
+            Outcome::Passed,
+            "{:?}",
+            result.evidence()
+        );
+        assert_eq!(result.evidence().terminal, Terminal::Drained);
+        if let Some(lower) = result.caller_result(4) {
+            assert_eq!(issued, 1);
+            assert_eq!(lower.status(), cache_types::trace::IoStatus::IoError);
+            assert_eq!(lower.reported(), 0);
+            let delivered = queue.deliver(reply).unwrap();
+            assert_eq!(
+                delivered.cancel_requested,
+                interrupt == Some((5, Exit::Cancel))
+            );
+            replies += 1;
+        } else {
+            assert_eq!(issued, 0);
+        }
+        assert_eq!(replies, 1);
+        assert_eq!(queue.deliver(reply).unwrap_err(), QueueError::UnknownToken);
+        assert_eq!(queue.request_cancel(reply), Err(QueueError::UnknownToken));
+    }
+
+    // Pick the next remaining event at each position, covering 4! orders.
+    for a in 0..4 {
+        for b in 1..4 {
+            for c in 2..4 {
+                use Release::{Lease, Result, Stop};
+                let mut order = [Stop(0), Stop(1), Result, Lease];
+                order.swap(0, a);
+                order.swap(1, b);
+                order.swap(2, c);
+                schedule(order, None);
+                for at in 0..=5 {
+                    schedule(order, Some((at, Exit::Cancel)));
+                    schedule(order, Some((at, Exit::Teardown)));
+                }
+            }
+        }
+    }
 }
 
 #[test]

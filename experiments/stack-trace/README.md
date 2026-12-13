@@ -1,12 +1,14 @@
 # D01: Codex向け観測実験の引き継ぎ
 
-**実機で検証済みのprobe driver・collectorはありません。未install・未loadで、実traceも未取得です。** このdirectoryには実験計画、P02の限定source/buildと[P04候補source](probe/README.md)を置きます。P04のsource review/host試験/実WDK buildの実施状況は[証拠](../../docs/evidence/P04.md)を参照してください。G1前の観測実験は製品W01ではない。資料/compile/host model/実Windows traceを混同しない。
+**2026年12月13日現在、隔離Windowsで機器別のP04を装着し、限定したI/Oを観測済みです。** [実測版と証拠](../../docs/evidence/P04.md#dec-versions)と[D01の残件](../../docs/contracts/io-coverage.md)を参照してください。製品の捕捉位置は未採択です。[共有ビューの範囲flush試行](../../docs/evidence/P04.md#dec-paging-479095d0)では、転送前の対象WRITEに `IRP_PAGING_IO=1` が設定されていたことを直接確認しました。
+
+2026年11月のsource/build受入時点では、インストール・ロード・実機観測は未実施でした。以下のP02単体の制約と当時の手順は履歴として残します。G1前の観測実験には製品のキャッシュ処理を含めません。
 
 2026-11-03追記: [P01のoffline capture audit](../../docs/evidence/P01.md)はPR #81で実装・受入済み。P01単体にはproducer/collectorはありませんが、後続[P04](../../docs/evidence/P04.md)の観測driverとRust collectorはPR #91でsource/build受入済みです。installerや実機観測は含みません。[次のWindows工程とCodexプロンプト](../../docs/handoff/2026-11-03-windows-next-step.md)はread-only inventoryから始まります。
 
 ## P02: source/buildだけを準備する部分
 
-[P02契約](../../docs/contracts/capture-producer-v1.md)に従う小さいscalar snapshotです。P02単体にはdispatch/completion callbackはありません。別のP04候補sourceがこの関数を呼ぶ実験用wrapperを実装しましたが、製品の捕捉位置は未採択、実Windows runtimeは未検証です。
+[P02契約](../../docs/contracts/capture-producer-v1.md)に従う小さいscalar snapshotです。P02単体にはdispatch/completion callbackはありません。別のP04候補sourceがこの関数を呼ぶ実験用wrapperを実装しましたが、この時点での検証はソースとビルドまでです。12月の実測は各試行に使ったP04の版と対象に限ります。
 
 | ファイル | 限定した責務 |
 |---|---|
@@ -67,11 +69,57 @@ Microsoftの[PnPUtil構文](https://learn.microsoft.com/en-us/windows-hardware/d
 
 ## probeを作る際の限定契約
 
+ここで扱うP04は観測専用。[NTFSの同期拒否実験](../d01-ntfs-veto/README.md)は別の実行物で、P04の契約や旧試行の許可を引き継がない。
+
 - upper-disk-class案とlower/SRB案を別artifactにする。class-wide登録を無害と仮定せず、対象外bootへの影響を先にreview。
 - forward結果を変えず、boundedな非payload eventだけを記録する。log不足、queue overflow、drop countを隠さない。
 - eventには匿名target、request/parent相関ID、major/control/action、range、submit/complete、status/bytesを含める。raw pointerやbuffer内容を出さない。
 - unsupported pathは未観測/未対応。非対応hardware上でoperationが失敗しただけで対応済みと判定しない。
 - probe自身のcallback・IRQL・buffer lifetime・rundownは、実行前に限定scopeで独立reviewする。製品版の一般契約はD04へ引き継ぐが、D04を待たず未reviewのprobeを実行してよいわけではない。loggingが原因でrequestの寿命を変えない。
+
+<a id="d01-layout-inventory"></a>
+## 区画操作のnative記録を再照合する
+
+[区画拡張の観測](../../docs/evidence/P04.md#dec-grow-41f18802)では、終了マーカーREADの要求と完了の間に、別の要求が入った。[Rustのオフライン例](../../crates/cache-probe-core/examples/d01_layout.rs)は、既存のP04監査を通した記録を要求IDで組み合わせ、送信順に全件出力する。製品の許可リストや固定判定器は変更しない。
+
+リポジトリ直下で次を実行する。
+
+```text
+cargo test --locked --offline -p cache-probe-core --example d01_layout
+cargo build --locked --offline --release -p cache-probe-core --example d01_layout
+```
+
+保全した `collector.stdout.bin` のバイト列を標準入力に渡す。Windowsでは次の例をコマンドプロンプトで実行する。ファイルは手元の専用領域に保ち、公開しない。
+
+```bat
+target\release\examples\d01_layout.exe < collector.stdout.bin
+```
+
+この例の対象は64 MiBの治具と、56 MiB・60 MiBの位置にある4 KiBのREADマーカー。終了コード4は未認定のJSONを出力したことを示す。終了コード2では出力を使わない。欠落・不完全な履歴や曖昧なマーカーは拒否する。制御コード、失敗完了、区間をまたぐ要求も残す。アプリの入力、区画情報、別イベント、装着、保全、復旧の検査はこの例の外で行う。
+
+<a id="d01-partition-window"></a>
+### 再フォーマット中の区画内外を照合する
+
+[再フォーマット試行](../../docs/evidence/P04.md#dec-reformat-d7ef51b3)の固定判定器は区画外のWRITEを検出して保留した。派生解析では当該試行の区画とボリュームの両方で確認した開始位置・長さをバイト単位で渡す。
+
+```bat
+target\release\examples\d01_layout.exe --partition-window 1048576 50331648 < collector.stdout.bin
+```
+
+対象は64 MiBの試験LU。開始・長さは正の4 KiB単位で、56 MiB・60 MiBのREADマーカーと重ならない範囲に限る。各WRITEの `partition.relation` は、全体が区画内なら `inside`、交差しなければ `outside`、一部だけが重なれば `crossing`。論理512バイトのディスク先頭と区画の先頭・末尾への重なりも個別に記録する。時間区分の `phase` は別の値で、区間外のWRITEや失敗完了も除かない。位置は要求の範囲を示す。実際に変化したバイト、要求元や事前停止の成否は判定しない。終了コード4と固定判定の保留を維持する。
+
+`partition.intersection` に、要求と区画が重なる部分の区画相対位置・長さと、[F01の範囲計算](../../crates/cache-types/src/range.rs)による `line_spans` を出力する。キーはライン幅のバイト数、値は0始まりの先頭ライン `first` と本数 `count`。完了バイト数で要求を短くしない。区画と重ならない場合は `null` で、区画外の変更候補として元の要求を保持する。区画をまたぐ場合も外側の扱いは保留する。[要求217](../../docs/evidence/P04.md#dec-reformat-lines)の `line_spans["4096"]` は `first=375, count=9`。
+
+<a id="d01-file-window"></a>
+### ファイル操作と重なるWRITEを調べる
+
+`--file-window` の後に開始READ位置、終了READ位置、変更前のデータ開始位置、データ長を十進のバイト数で指定する。位置は同じ試行で検証したディスク相対値を使う。ファイル内オフセットや過去の試行の位置は流用しない。下は[スパースゼロ化試行](../../docs/evidence/P04.md#dec-sparse-3329f122)の保存原本専用の例。
+
+```bat
+target\release\examples\d01_layout.exe --file-window 7905280 7921664 6914048 65536 < collector.stdout.bin
+```
+
+64 MiB内の連続した旧データ範囲一つと、別ファイルに置いた4 KiBマーカー二つを使う。各値は4 KiB境界に合わせる。`file_window.overlapping_write_ids` には失敗完了やマーカー外も含め、旧範囲と一部でも重なる全WRITEのIDを残す。空の一覧から割当解除や媒体の無変更を判定しない。区画試験の引数なしの動作は維持している。
 
 ## 証拠matrixの埋め方
 

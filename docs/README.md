@@ -18,10 +18,11 @@
 | [P04 probe契約](contracts/upper-candidate-probe-v1.md) / [計画](superpowers/plans/2026-11-03-p04-upper-probe.md) / [証拠](evidence/P04.md) / [候補source](../experiments/stack-trace/probe/README.md) / [C境界ADR](adr/0018-capture-probe-language-boundary.md) | PR91でsource/build受入。host Windows342/Linux344、両OS C69、実WDK link・有効Win32 collector linkを確認。12月の[隔離環境での限定観測](evidence/P04.md#dec-versions)は別承認の対象固定版 |
 | [portable継続境界の監査](portable-boundary-audit-2026-11-03.md) | F11の限定scopeと、解除しないWindows/lab gate |
 | [portable受入・次の観測準備](evidence/2026-11-03-portable-integration.md) | F07/F11 main統合とP01の限定scope・契約review |
-| [Windows工程への引き継ぎ](handoff/2026-11-03-windows-next-step.md) | 12月の観測、保全・復旧結果、未確認のサービス保持起動と実構成の資格審査 |
+| [Windows工程への引き継ぎ](handoff/2026-11-03-windows-next-step.md) | 12月の配置保持・サービス登録保持の起動結果、保全・復旧、実構成の資格審査の残件 |
 | [main統合・D02受入履歴](evidence/2026-11-02-main-integration.md) | PR54〜67、CI、公開範囲、残るlab/owner gate |
 | [host基盤の受入履歴](evidence/2026-11-02-host-foundation.md) | 統合前の10実装、独立レビュー、Linux/Windows実行結果 |
 | [D01捕捉境界](adr/0004-interception-boundary.md) | [経路別の証拠と未受入条件](contracts/io-coverage.md)を比較。捕捉位置は未採択 |
+| [D01のNTFS拒否実験](adr/0021-d01-ntfs-veto-experiment.md) | 対象のロック・マウント解除を転送前に拒否する独立実験。観測専用P04と区別し、実行には別承認が必要 |
 | [D02整合性契約](adr/0013-coherence-model.md) | 受入済みportable traceと有限checkerの範囲 |
 | [D03 engine比較](adr/0005-cache-engine.md) / [境界](contracts/engine.md) / [実測](evidence/D03.md) | OCF source調査とoriginal Rust host spike。Windows/製品受入とは別 |
 | [開発手順](development.md) | exact Rust、CLI例、least-privilege host CIとその限界 |
