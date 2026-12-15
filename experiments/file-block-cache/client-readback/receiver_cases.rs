@@ -13,6 +13,7 @@ pub(super) fn run_all() -> io::Result<()> {
     }
     run("ro-client-short", true)?;
     run("ro-client-short-error", true)?;
+    run("ro-client-pressure", true)?;
     Ok(())
 }
 
@@ -33,10 +34,16 @@ fn run(scenario: &str, grouped: bool) -> io::Result<()> {
     if grouped {
         cache.enable_read_coalescing();
     }
+    let pressure = scenario == "ro-client-pressure";
+    let mut first_submitted = false;
+    if pressure {
+        cache.enable_background()?;
+        cache.background.as_mut().unwrap().fail_next_growth = true;
+    }
     // The broker and independent client have no knowledge of the cache layout.
     // Short reads need only the existing exact-data and medium-error verdicts.
     let wire_case = match scenario {
-        "ro-client-short" => "ro-client-clean",
+        "ro-client-short" | "ro-client-pressure" => "ro-client-clean",
         "ro-client-short-error" => "ro-client-origin-error",
         name => name,
     };
@@ -94,7 +101,23 @@ fn run(scenario: &str, grouped: bool) -> io::Result<()> {
         let before = cache.counts;
         let result = cache.sector_io(req.first, req.count, false, req.op());
         let reply = req.response(&result)?;
-        let expected = if seq == 0 {
+        if pressure {
+            assert_eq!(cache.counts.fill_allocation_skips, 1);
+            assert_eq!(cache.counts.cache_write_errors, 0);
+            if seq == 0 {
+                first_submitted = cache.fill_pending();
+                assert!(!first_submitted);
+                assert_eq!(cache.visible, [None, None]);
+                assert!(images.cache_bytes(0, 8192)?.iter().all(|&b| b == 0));
+            } else {
+                assert!(cache.fill_pending());
+                cache.collect_fills(true);
+                assert_eq!(cache.visible, [Some(0), Some(1)]);
+            }
+        }
+        let expected = if pressure {
+            (1, 0, 0)
+        } else if seq == 0 {
             (if grouped { 1 } else { 2 }, 0, 0)
         } else if short {
             (1, 1, 0)
@@ -115,7 +138,7 @@ fn run(scenario: &str, grouped: bool) -> io::Result<()> {
         assert_eq!(cache.counts.cache_read_errors, u64::from(stopped));
         assert_eq!(matches!(cache.cache, CacheFile::Off), stopped);
         if grouped {
-            let verified = if seq == 0 || short || denied {
+            let verified = if seq == 0 || short || denied || pressure {
                 0
             } else if repair {
                 1
@@ -208,8 +231,18 @@ fn run(scenario: &str, grouped: bool) -> io::Result<()> {
     }
     let counts = cache.counts;
     if grouped {
+        let extra = if pressure {
+            format!(
+                " skipped={} first_submitted={} second_published={}",
+                counts.fill_allocation_skips,
+                u8::from(first_submitted),
+                cache.visible.iter().flatten().count()
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "BACKEND {label} origin_reads={} cache_attempts={} hit_lines={} mismatches={} read_errors={} stopped={} origin_unchanged=1 broker_elevated=0 client_elevated=0",
+            "BACKEND {label} origin_reads={} cache_attempts={} hit_lines={} mismatches={} read_errors={} stopped={} origin_unchanged=1 broker_elevated=0 client_elevated=0{extra}",
             counts.origin_reads,
             counts.cache_reads,
             counts.cache_hit_lines,

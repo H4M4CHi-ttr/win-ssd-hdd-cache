@@ -179,6 +179,153 @@ fn pause_first(c: &mut FileCache, after_write: bool) -> io::Result<(Receiver<()>
     Ok((started, release))
 }
 
+// A known, synchronous test change outside sector_io. No change is queued by
+// the cache. None means the caller still owns an entirely unissued operation.
+fn try_change(
+    cache: &mut FileCache,
+    change: impl FnOnce() -> io::Result<()>,
+) -> Option<io::Result<()>> {
+    if !cache.try_stop_cache() {
+        return None;
+    }
+    assert!(cache.stopped_and_idle());
+    Some(change())
+}
+
+#[test]
+fn stop_before_change_remains_in_force_across_a_read_collecting_the_reply() -> io::Result<()> {
+    for layout in LAYOUTS {
+        for after_write in [false, true] {
+            let mut expected = bytes(4 * BLOCK_BYTES);
+            let files = Images::new(&expected)?;
+            let mut c = open(&files, 4, layout)?;
+            c.enable_read_coalescing();
+            read(&mut c, 0, 8, &expected)?;
+            assert!(c.visible.contains(&Some(0)));
+            let (started, release) = pause_first(&mut c, after_write)?;
+            read(&mut c, 8, 8, &expected)?;
+            started.recv_timeout(LIMIT).unwrap();
+
+            let calls = std::cell::Cell::new(0);
+            let change = || {
+                calls.set(calls.get() + 1);
+                let mut f = files.open("origin.img", false, true)?;
+                f.seek(SeekFrom::Start(3584))?;
+                f.write_all(&[0xbc; 1024])
+            };
+            for _ in 0..2 {
+                assert!(try_change(&mut c, change).is_none());
+                assert!(c.fill_pending() && !c.stopped_and_idle());
+                read(&mut c, 0, 16, &expected)?;
+                assert_eq!(calls.get(), 0);
+                assert!(fs::read(files.dir.join("origin.img"))? == expected);
+            }
+            release.send(()).unwrap();
+            c.background.as_mut().unwrap().finish_producer_for_test();
+            // Even with a reply ready, an unsupported command cannot release
+            // the backing, publish a line or change the origin.
+            let err = c.sector_io(0, 16, false, SectorOp::Unmap).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            assert!(c.fill_pending());
+            let before = c.counts;
+            // Probe the resident line alone first. A broken reactivation is
+            // observable as a hit without even attempting a new worker send.
+            read(&mut c, 0, 8, &expected)?;
+            assert!(c.stopped_and_idle());
+            assert!(c.visible.is_empty());
+            read(&mut c, 8, 8, &expected)?;
+            assert_eq!(calls.get(), 0);
+            assert_eq!(c.counts.origin_reads, before.origin_reads + 2);
+            assert_eq!((c.counts.cache_reads, c.counts.cache_write_errors), (0, 0));
+
+            try_change(&mut c, change).expect("the operation is now admitted")?;
+            assert_eq!(calls.get(), 1);
+            expected[3584..4608].fill(0xbc);
+            assert!(fs::read(files.dir.join("origin.img"))? == expected);
+            read(&mut c, 0, 16, &expected)?;
+            assert_eq!(c.counts.cache_reads, 0);
+            drop(c);
+            let mut cold = open(&files, 4, layout)?;
+            read(&mut cold, 0, 16, &expected)?;
+            assert_eq!((cold.counts.origin_reads, cold.counts.cache_reads), (1, 0));
+            read(&mut cold, 0, 16, &expected)?;
+            assert_eq!((cold.counts.origin_reads, cold.counts.cache_reads), (1, 2));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stop_before_change_separates_a_failed_fill_from_an_issued_partial_change() -> io::Result<()> {
+    for layout in LAYOUTS {
+        let mut expected = bytes(2 * BLOCK_BYTES);
+        let files = Images::new(&expected)?;
+        let mut c = open(&files, 2, layout)?;
+        let (started, rx) = sync_channel(1);
+        let (tx, release) = sync_channel(1);
+        c.enable_background_with(move |file, slot, data| {
+            write_cache_line(file, slot, &data[..512])?;
+            started.send(()).unwrap();
+            release.recv_timeout(LIMIT).map_err(io::Error::other)?;
+            Err(io::ErrorKind::WriteZero.into())
+        })?;
+        read(&mut c, 0, 8, &expected)?;
+        rx.recv_timeout(LIMIT).unwrap();
+        assert!(try_change(&mut c, || panic!("forwarded early")).is_none());
+        tx.send(()).unwrap();
+        c.background.as_mut().unwrap().finish_producer_for_test();
+        let mut calls = 0;
+        let result = try_change(&mut c, || {
+            calls += 1;
+            let mut update = files.open("origin.img", false, true)?;
+            update.seek(SeekFrom::Start(3584))?;
+            update.write_all(&[0xad; 513])?;
+            Err(io::ErrorKind::WouldBlock.into())
+        });
+        // The very same OS status from the *issued* operation is not a
+        // pending admission. Replaying it would perform a second change.
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(c.counts.cache_write_errors, 1);
+        expected[3584..4097].fill(0xad);
+        for _ in 0..2 {
+            read(&mut c, 7, 2, &expected)?;
+            assert!(c.try_stop_cache());
+            assert!(c.stopped_and_idle());
+        }
+        assert_eq!((calls, c.counts.cache_reads), (1, 0));
+        assert!(fs::read(files.dir.join("origin.img"))? == expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unseen_origin_change_can_leave_an_internally_valid_stale_hit() -> io::Result<()> {
+    // Negative control for the interception boundary. This fixture deliberately
+    // allows two origin writers. A valid CRC is no proof of origin freshness.
+    for layout in LAYOUTS {
+        let old = bytes(2 * BLOCK_BYTES);
+        let files = Images::new(&old)?;
+        let mut c = open(&files, 2, layout)?;
+        read(&mut c, 0, 8, &old)?;
+        let mut new = old.clone();
+        new[0] ^= 1;
+        files
+            .open("origin.img", false, true)?
+            .write_all(&new[..1])?;
+        assert!(fs::read(files.dir.join("origin.img"))? == new);
+        let hit = c.read_block(0)?;
+        assert_eq!(hit.from, ReadFrom::Cache);
+        assert_eq!(hit.bytes[0], old[0]);
+        assert_eq!(c.counts.checksum_mismatches, 0);
+        assert!(c.try_stop_cache());
+        read(&mut c, 0, 8, &new)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn writes_revoke_only_overlaps_while_real_cache_writes_are_in_flight() -> io::Result<()> {
     for layout in LAYOUTS {
@@ -285,6 +432,137 @@ fn failed_origin_operations_still_revoke_the_entire_requested_span() -> io::Resu
         read(&mut c, 0, 24, &expected)?;
         assert_eq!((c.counts.origin_reads, c.counts.cache_reads), (3, 1));
         assert!(fs::read(images.dir.join("origin.img"))? == expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn background_fill_allocation_failure_skips_one_request_without_evicting_hits() -> io::Result<()> {
+    for layout in LAYOUTS {
+        for grouping in [
+            ReadGrouping::Default,
+            ReadGrouping::Misses,
+            ReadGrouping::Reads,
+        ] {
+            let mut source = bytes(8 * BLOCK_BYTES);
+            let files = Images::new(&source)?;
+            let mut cache = open(&files, 4, layout)?;
+            cache.grouping = grouping;
+            // Keep two old tags in the way of the next multi-line request.
+            read(&mut cache, 0, 16, &source)?;
+            let tags = cache.visible.clone();
+            let scratch = fs::read(files.dir.join("cache.img"))?;
+            let (tx, rx) = sync_channel(8);
+            cache.enable_background_with(move |file, slot, bytes| {
+                tx.try_send(slot).unwrap();
+                write_cache_line(file, slot, bytes)
+            })?;
+            cache.background.as_mut().unwrap().fail_next_growth = true;
+            read(&mut cache, 33, 30, &source)?;
+            assert!(
+                !cache.fill_pending(),
+                "a declined batch must never be submitted"
+            );
+            assert_eq!(cache.counts.fill_allocation_skips, 1);
+            assert_eq!(cache.visible, tags);
+            assert_eq!(fs::read(files.dir.join("cache.img"))?, scratch);
+            assert!(rx.try_recv().is_err());
+            let prior = cache.counts;
+            read(&mut cache, 0, 16, &source)?;
+            assert_eq!(cache.counts.origin_reads, prior.origin_reads);
+            assert_eq!(cache.counts.cache_hit_lines - prior.cache_hit_lines, 2);
+            assert_eq!(cache.counts.cache_write_errors, 0);
+            // Subsequent admission is independent, including writes that revoke a fill.
+            read(&mut cache, 32, 32, &source)?;
+            assert!(cache.fill_pending());
+            cache.write_at(5 * 4096 - 1, &[0x2e, 0xa6])?;
+            source[5 * 4096 - 1..5 * 4096 + 1].copy_from_slice(&[0x2e, 0xa6]);
+            cache.collect_fills(true);
+            assert!(!cache.visible.contains(&Some(4)));
+            assert!(!cache.visible.contains(&Some(5)));
+            assert!(cache.visible.contains(&Some(6)));
+            assert!(cache.visible.contains(&Some(7)));
+            read(&mut cache, 39, 2, &source)?;
+            cache.stop_cache()?;
+            assert_eq!(cache.counts.fill_allocation_skips, 1);
+            assert!(fs::read(files.dir.join("origin.img"))? == source);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn background_fill_retains_reservation_storage_across_completed_writes() -> io::Result<()> {
+    let source = bytes(34 * BLOCK_BYTES);
+    for layout in LAYOUTS {
+        let files = Images::new(&source)?;
+        let mut cache = open(&files, 17, layout)?;
+        cache.enable_read_coalescing();
+        cache.enable_background()?;
+        let mut capacity = 0;
+        let mut idle = None;
+        // A 64 KiB sector read that starts partway through a line touches 17 lines.
+        for first in [1, 137, 1, 137] {
+            read(&mut cache, first, 128, &source)?;
+            assert!(cache.fill_pending());
+            let (reserved, lines, payload) = cache.background.as_ref().unwrap().fill_capacities();
+            assert_eq!((lines, payload), (0, 0), "the worker owns the transfer");
+            if capacity == 0 {
+                capacity = reserved;
+                assert!(capacity >= 17);
+            }
+            cache.collect_fills(true);
+            let returned = cache.background.as_ref().unwrap().fill_capacities();
+            assert_eq!(
+                returned.0, capacity,
+                "discarded reservation storage for {layout:?}"
+            );
+            assert!(returned.1 >= 17 && returned.2 >= 17 * BLOCK_BYTES);
+            assert_eq!(*idle.get_or_insert(returned), returned);
+            assert!(!cache.fill_pending());
+            assert_eq!(cache.counts.cache_write_errors, 0);
+        }
+        assert!(cache.try_stop_cache());
+        assert!(cache.background.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn recycled_fill_shrinks_to_one_sector_without_replaying_the_previous_batch() -> io::Result<()> {
+    let source = bytes(17 * BLOCK_BYTES + 512);
+    for layout in LAYOUTS {
+        let files = Images::new(&source)?;
+        let mut cache = open(&files, 17, layout)?;
+        cache.enable_read_coalescing();
+        let (tx, rx) = sync_channel(20);
+        cache.enable_background_with(move |file, slot, data| {
+            tx.try_send((slot, data.len())).unwrap();
+            write_cache_line(file, slot, data)
+        })?;
+        read(&mut cache, 1, 128, &source)?;
+        cache.collect_fills(true);
+        let writes: Vec<_> = rx.try_iter().collect();
+        assert_eq!(writes, [(0, 65536), (16, 4096)]);
+        let slot = cache.slot(17);
+        let mut wanted = fs::read(files.dir.join("cache.img"))?;
+        wanted[slot * BLOCK_BYTES..slot * BLOCK_BYTES + 512]
+            .copy_from_slice(&source[17 * BLOCK_BYTES..]);
+        let worker = cache.background.as_mut().unwrap();
+        worker.fail_next_growth = true;
+        let high_water = worker.fill_capacities();
+        read(&mut cache, 136, 1, &source)?;
+        cache.collect_fills(true);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(slot, 512)]);
+        assert!(fs::read(files.dir.join("cache.img"))? == wanted);
+        let worker = cache.background.as_ref().unwrap();
+        assert!(worker.fail_next_growth);
+        assert_eq!(worker.fill_capacities(), high_water);
+        assert_eq!(cache.counts.fill_allocation_skips, 0);
+        let before = cache.counts;
+        read(&mut cache, 136, 1, &source)?;
+        assert_eq!(cache.counts.cache_hit_lines - before.cache_hit_lines, 1);
+        assert_eq!(cache.counts.origin_reads, before.origin_reads);
     }
     Ok(())
 }

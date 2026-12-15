@@ -69,6 +69,7 @@ struct Counts {
     cache_read_errors: u64,
     checksum_mismatches: u64,
     cache_write_errors: u64,
+    fill_allocation_skips: u64,
 }
 
 struct Fill {
@@ -82,6 +83,8 @@ enum CacheFile {
     Active(File),
     // The unique file is owned by the worker or its unread reply.
     Writing,
+    // Same owner, but the reply can only release the file, never reactivate it.
+    Stopping,
     // The already reserved fill alone may finish using this file.
     Draining(File),
     Off,
@@ -386,7 +389,7 @@ impl FileCache {
             fill.publishable = false;
             self.cache = match std::mem::replace(&mut self.cache, CacheFile::Off) {
                 CacheFile::Active(file) | CacheFile::Draining(file) => CacheFile::Draining(file),
-                CacheFile::Off | CacheFile::Writing => {
+                CacheFile::Off | CacheFile::Writing | CacheFile::Stopping => {
                     unreachable!("a pending fill owns its cache file")
                 }
             };
@@ -550,7 +553,9 @@ impl FileCache {
             return Ok(SectorReply::Data(bytes));
         }
 
-        let mut output = Vec::with_capacity(length as usize);
+        // A complete ordered hit can return its verified file buffer directly.
+        // Allocate a separate reply only when the first slice needs copying.
+        let mut output = Vec::new();
         let mut hit_lines = 0;
         let mut pos = range.start;
         while pos < range.end {
@@ -563,23 +568,17 @@ impl FileCache {
                         pos = range.start + output.len() as u64;
                         continue;
                     }
-                    Err(_) => {
-                        // Even a one-line hit is handled here. A cache I/O error
-                        // abandons the entire reply and any unsent fills.
-                        drop(batch);
-                        drop(output);
-                        self.counts.cache_read_errors += 1;
-                        self.begin_stop();
-                        self.counts.origin_reads += 1;
-                        return read_at(&mut self.origin, range.start, length as usize)
-                            .map(SectorReply::Data);
-                    }
+                    Err(_) => break,
                 }
             }
+            // Reserve the reply before an origin read can queue optional fills.
+            output.reserve_exact(length as usize - output.len());
             let bytes = match self.miss_run_end(block, last_block) {
                 Some(end) => self.read_origin_run(block, end, last_block, &mut batch)?,
                 None => {
-                    let part = self.read_block_through(block, last_block, &mut batch)?;
+                    let Some(part) = self.read_block_through(block, last_block, &mut batch)? else {
+                        break;
+                    };
                     hit_lines += u64::from(part.from == ReadFrom::Cache);
                     part.bytes
                 }
@@ -591,6 +590,14 @@ impl FileCache {
             let take = part.len().min((range.end - pos) as usize);
             output.extend_from_slice(&part[..take]);
             pos += take as u64;
+        }
+        // Only a failed cache read breaks the loop. Earlier hits and queued
+        // fills belong to the abandoned reply, even when a prefix passed CRC.
+        if pos != range.end {
+            drop(batch);
+            drop(output);
+            let retry = self.fallback_after_cache_read_error(range.start, length as usize)?;
+            return Ok(SectorReply::Data(retry.bytes));
         }
         self.submit_fills(batch);
         self.counts.cache_hit_lines += hit_lines;
@@ -708,7 +715,10 @@ impl FileCache {
 
     fn read_block(&mut self, block: u64) -> io::Result<BlockRead> {
         let mut batch = background::Batch::default();
-        let reply = self.read_block_through(block, block, &mut batch)?;
+        let Some(reply) = self.read_block_through(block, block, &mut batch)? else {
+            let (offset, length) = self.block_range(block)?;
+            return self.fallback_after_cache_read_error(offset, length);
+        };
         self.submit_fills(batch);
         Ok(reply)
     }
@@ -721,16 +731,28 @@ impl FileCache {
         })
     }
 
+    fn fallback_after_cache_read_error(
+        &mut self,
+        offset: u64,
+        length: usize,
+    ) -> io::Result<BlockRead> {
+        self.counts.cache_read_errors += 1;
+        self.begin_stop();
+        self.origin_block(offset, length)
+    }
+
+    // Ok(None) asks the caller to retry its entire request. Origin errors
+    // propagate directly and must never be reinterpreted as cache failures.
     fn read_block_through(
         &mut self,
         block: u64,
         last_block: u64,
         batch: &mut background::Batch,
-    ) -> io::Result<BlockRead> {
+    ) -> io::Result<Option<BlockRead>> {
         let (offset, length) = self.block_range(block)?;
         self.collect_fills(false);
         if !matches!(self.cache, CacheFile::Active(_)) {
-            return self.origin_block(offset, length);
+            return self.origin_block(offset, length).map(Some);
         }
         let slot = self.slot(block);
         if self.visible[slot] == Some(block) {
@@ -738,29 +760,24 @@ impl FileCache {
             match read_at(self.cache.active()?, slot_offset(slot), length) {
                 Ok(bytes) if line_checksum(block, &bytes) == self.checksums[slot] => {
                     self.record_use(slot);
-                    return Ok(BlockRead {
+                    return Ok(Some(BlockRead {
                         bytes,
                         from: ReadFrom::Cache,
-                    });
+                    }));
                 }
                 Ok(_) => self.counts.checksum_mismatches += 1,
-                Err(_) => {
-                    self.counts.cache_read_errors += 1;
-                    if self.bypass_on_io_error {
-                        self.begin_stop();
-                        return self.origin_block(offset, length);
-                    }
-                }
+                Err(_) if self.bypass_on_io_error => return Ok(None),
+                Err(_) => self.counts.cache_read_errors += 1,
             }
             self.visible[slot] = None;
         }
         let fill = self.sample(block, offset, length, slot)?;
         // The origin read has already succeeded. Cache storage is best effort.
         let _ = self.fill_or_queue(batch, block, last_block, fill.slot, &fill.bytes);
-        Ok(BlockRead {
+        Ok(Some(BlockRead {
             bytes: fill.bytes,
             from: ReadFrom::Origin,
-        })
+        }))
     }
 
     // Splitting capture and completion gives the test a deterministic delayed write.

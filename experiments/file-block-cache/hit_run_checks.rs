@@ -8,6 +8,72 @@ fn grouped(files: &Images, slots: u64, mapping: Mapping) -> io::Result<FileCache
 }
 
 #[test]
+fn only_complete_ordered_hits_replace_the_reply_buffer() -> io::Result<()> {
+    for (mapping, sectors, ordered) in [
+        (Mapping::Direct, 128, true),
+        (Mapping::Direct, 17, true), // The last line is just one sector.
+        (Mapping::TwoWayLru, 16, true),
+        (Mapping::TwoWayLru, 32, false), // Physical order 0, 2, 1, 3.
+    ] {
+        let expected = source(sectors);
+        let files = Images::new(&expected)?;
+        let mut c = grouped(&files, 16, mapping)?;
+        checked(&mut c, 0, sectors as u32, &expected)?;
+        let lines = sectors.div_ceil(8);
+        let run = c.hit_run(0, lines as u64 - 1).unwrap();
+        for (start, end) in [
+            (0, expected.len()),
+            (512, expected.len()),
+            (0, expected.len() - 512),
+        ] {
+            // A copy fits the existing allocation. A move replaces it with the
+            // separate allocation from the cache read, still alive at assignment.
+            let mut reply = Vec::with_capacity(expected.len());
+            let before = reply.as_ptr();
+            assert_eq!(
+                run.append(&mut c, 0, start, end - start, &mut reply)?,
+                lines
+            );
+            assert!(reply == expected[start..end]);
+            assert_eq!(
+                before != reply.as_ptr(),
+                ordered && start == 0 && end == expected.len(),
+                "{mapping:?} sectors={sectors} slice={start}..{end}"
+            );
+        }
+        // A corrupted final byte must prevent handing off even a full-size buffer.
+        let slot = c.slot(lines as u64 - 1);
+        let last = (expected.len() - 1) % BLOCK_BYTES;
+        let file = c.cache.active()?;
+        file.seek(SeekFrom::Start(slot_offset(slot) + last as u64))?;
+        file.write_all(&[expected[expected.len() - 1] ^ 1])?;
+        let mut reply = Vec::new();
+        assert_eq!(run.append(&mut c, 0, 0, expected.len(), &mut reply)?, 0);
+        assert!(reply.is_empty());
+        assert_eq!(c.visible[slot], None);
+        assert_eq!(c.counts.checksum_mismatches, 1);
+        assert_eq!(checked(&mut c, 0, sectors as u32, &expected)?.0, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_hit_as_long_as_the_request_can_still_need_a_miss_on_either_side() -> io::Result<()> {
+    let expected = source(16);
+    for mapping in LAYOUTS {
+        for (warm, start) in [(0, 1), (8, 7)] {
+            let files = Images::new(&expected)?;
+            let mut c = grouped(&files, 2, mapping)?;
+            checked(&mut c, warm, 8, &expected)?;
+            // The run and the reply both span 4096 bytes, at different offsets.
+            assert_eq!(checked(&mut c, start, 8, &expected)?, (1, 1));
+            assert_eq!(c.counts.cache_hit_lines, 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn holes_permutations_and_short_last_lines_bound_the_physical_read() -> io::Result<()> {
     // Keep one unused but reachable fourth slot for the full-line case.
     // A 17-sector origin has exactly three reachable slots, including its tail.
@@ -103,11 +169,32 @@ fn a_bad_crc_outside_the_slice_is_repaired_in_logical_lru_order() -> io::Result<
 
 #[test]
 fn short_cache_read_replays_the_whole_request_without_submitting_the_batch() -> io::Result<()> {
+    for grouping in [
+        ReadGrouping::Reads,
+        ReadGrouping::Default,
+        ReadGrouping::Misses,
+    ] {
+        check_short_cache_read(grouping)?;
+    }
+    Ok(())
+}
+
+fn check_short_cache_read(grouping: ReadGrouping) -> io::Result<()> {
     let expected = source(40);
     for count in [22, 30] {
         for fail_origin in [false, true] {
             let files = Images::new(&expected)?;
-            let mut c = grouped(&files, 5, Mapping::Direct)?;
+            let mut c = FileCache::with_mapping(
+                files.open("origin.img", true, true)?,
+                files.open("cache.img", true, true)?,
+                5 * BLOCK_BYTES as u64,
+                Mapping::Direct,
+            )?;
+            match grouping {
+                ReadGrouping::Default => {}
+                ReadGrouping::Misses => c.enable_miss_coalescing(),
+                ReadGrouping::Reads => c.enable_read_coalescing(),
+            }
             for block in [0, 2, 3] {
                 checked(&mut c, block * 8, 1, &expected)?;
             }
@@ -130,7 +217,10 @@ fn short_cache_read_replays_the_whole_request_without_submitting_the_batch() -> 
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
             } else {
                 let end = (1 + count as usize) * 512;
-                assert!(result? == SectorReply::Data(expected[512..end].to_vec()));
+                assert!(
+                    result? == SectorReply::Data(expected[512..end].to_vec()),
+                    "{grouping:?} returned an abandoned cache prefix"
+                );
                 assert_eq!(c.origin.stream_position()?, end as u64);
             }
             assert_eq!(c.counts.cache_reads - before.cache_reads, 2);

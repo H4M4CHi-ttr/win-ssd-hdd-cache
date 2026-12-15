@@ -451,6 +451,41 @@ def check_grouped_hits(exe, directory):
     return results
 
 
+def check_poll_stop(exe, directory):
+    """A worker may finish before the command arrives. Only cache_off confirms release."""
+    verdicts = {}
+    scratch = directory / "buffered-reader.tmp"
+    for layout in ("direct", "two-way"):
+        with Peer(exe, directory, "--serve", "65536", layout, "--background-fill",
+                  "--coalesce-reads", "--allow-cold-restart") as peer:
+            assert peer.frame()["background_fill"] is True
+            peer.send(b"READ 0 128\nTRY-CACHE-OFF\n")
+            row = peer.frame()
+            assert row["fill_pending"] and bytes.fromhex(row["hex"]) == ORIGIN[:65536]
+            first = peer.frame()
+            assert first in ({"event": "cache_draining"}, {"event": "cache_off"})
+            peer.send(b"WAIT-FILL\nTRY-CACHE-OFF\nREAD 0 1\n")
+            assert peer.frame() == {"event": "fill_idle"}
+            assert peer.frame() == {"event": "cache_off"}
+            row = peer.frame()
+            assert not row["fill_pending"] and row["origin_reads"] == 2
+            assert row["cache_read_attempts"] == 0 and bytes.fromhex(row["hex"]) == ORIGIN[:512]
+            assert write_access(directory / "origin.img") == 32
+            free_scratch(scratch)
+            peer.send(b"CACHE-ON\nREAD 0 128\nWAIT-FILL\nREAD 0 128\nQUIT\n")
+            assert peer.frame() == {"event": "cache_on", "cold": True}
+            cold = peer.frame()
+            assert peer.frame() == {"event": "fill_idle"}
+            hit = peer.frame()
+            assert bytes.fromhex(cold["hex"]) == bytes.fromhex(hit["hex"]) == ORIGIN[:65536]
+            assert (cold["origin_reads"], cold["cache_hit_lines"]) == (3, 0)
+            assert (hit["origin_reads"], hit["cache_hit_lines"]) == (3, 16)
+            assert peer.frame() == {"event": "closed"}
+            peer.finish(0)
+            verdicts[layout] = {"initial": first["event"], "released": True, "cold_then_hits": 16}
+    return verdicts
+
+
 def check_cold_restart(exe, directory):
     """Keep the origin protected across failed and successful explicit restarts."""
     origin = directory / "origin.img"
@@ -736,6 +771,7 @@ def main():
         results["grouped_hits"] = check_grouped_hits(exe, directory)
         results["cold_restart"] = check_cold_restart(exe, directory)
         results["start_cache_off"] = check_start_cache_off(exe, directory)
+        results["poll_stop"] = check_poll_stop(exe, directory)
 
         layout_counts = {}
         for size, policy, wanted in (("8192", "direct", (4, 0)), ("8192", "two-way", (2, 2)), ("16384", "direct", (2, 2))):

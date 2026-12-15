@@ -18,6 +18,12 @@ Read README.md, docs/README.md, docs/agent-routing.md, and the assigned issue be
 - Follow issue ownership/review labels. Escalate undefined safety semantics; do not improvise them.
 - Preserve unrelated work. Never force-push or remove user labels automatically.
 
+## Optional local source navigation
+- If `.codex/tools/code-intel/bin` exists in this checkout, prepend it to the current PowerShell process only with `$env:Path = (Resolve-Path .\.codex\tools\code-intel\bin).Path + ';' + $env:Path`. Do not require these tools for builds or CI.
+- Start with `ast-grep outline <file-or-directory>` for structure and `ast-grep run` for syntax patterns. Inspect the relevant source lines before editing.
+- Use the local CodeGraph MCP or `codegraph callers <symbol>` to find candidate callers and dependencies. Check `codegraph status` and run `codegraph sync` if stale. Keep the index local to each checkout.
+- Confirm WDK macros, FFI, function-pointer registrations and indirect calls in source and relevant tests or traces. For example, a graph edge to `probe/host/ddi_fake.c` describes a host stub. Missing edges do not prove a path is absent. Never infer safety or gate acceptance from a graph.
+
 ## Work unit and validation
 - One bounded issue per PR; record dependencies and exact commands/results.
 - Red test -> minimal implementation -> passing test -> independent review.

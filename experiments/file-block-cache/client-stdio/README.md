@@ -119,7 +119,20 @@ Combining `--background-fill` with `--coalesce-reads` also groups cache writes f
 
 Only this mode adds `"background_fill":true` to the ready frame, adds `fill_pending` to data frames, and accepts `WAIT-FILL`. A failed background write stops cache use. The first successful response that collects the failure carries `"cache_off_reason":"write_error"`, including a `fill_idle`, `cache_off` or `closed` response. The earlier origin data remains valid. After cache use stops, `WAIT-FILL` is harmless.
 
+If one of the optional background buffers cannot grow, the affected `data` frame includes `"fill_skipped":"allocation"` and `"fill_pending":false`. The origin read still succeeds, caching stays enabled and the next read can try to fill again. A failed origin read still produces no data frame.
+
 `CACHE-OFF`, `QUIT` and clean EOF finish the pending work before acknowledging release. Malformed input or an output error also joins the worker during cleanup. A hung file operation can delay a wait or close indefinitely. This experiment makes no physical latency or device cancellation guarantee.
+
+## Request a stop during a fill
+
+With `--background-fill`, send `TRY-CACHE-OFF` to stop using cached data without waiting for an outstanding scratch write. It accepts no arguments.
+
+| Response | Meaning |
+|---|---|
+| `{"event":"cache_draining"}` | The outstanding transfer still owns the scratch file. Reads use the origin. No hit, new fill, restart or release is allowed while the transfer is pending. |
+| `{"event":"cache_off"}` | The reader released the scratch file. It still protects the same origin. |
+
+A fill may have finished by the first poll. After `cache_draining`, poll again or use the existing blocking `CACHE-OFF` to obtain the release acknowledgement. A regular `READ` or `WAIT-FILL` can collect a late completion, but it cannot publish those lines or restart caching. A failed transfer reports `cache_off_reason` on the collecting response. Only an explicit, permitted `CACHE-ON` starts a fresh session. There is no automatic retry of a storage change and the reader accepts no command to modify the origin.
 
 ## Release the scratch file during a session
 
@@ -178,7 +191,7 @@ An existing scratch name, directory mismatch or failure preparing the new cache 
 
 ## Protocol
 
-Synchronous scratch I/O errors are reported once in the affected `data` frame as `"cache_off_reason":"read_error"` or `"cache_off_reason":"write_error"` if the origin supplies the data. A background write error is reported by the command that collects it, as described above. Subsequent reads use the origin until a successful explicit cold restart or a new session. A checksum mismatch on a readable file invalidates the affected line and permits a fresh fill. Any origin error ends the request without a data frame. A stalled device that never reports an error is outside this experiment.
+Synchronous scratch I/O errors are reported once in the affected `data` frame as `"cache_off_reason":"read_error"` or `"cache_off_reason":"write_error"` if the origin supplies the data. In every read mode a cache read error discards all bytes assembled for that request. The reader returns data only if the origin supplies the entire requested range. A background write error is reported by the command that collects it, as described above. Subsequent reads use the origin until a successful explicit cold restart or a new session. A checksum mismatch on a readable file invalidates the affected line and permits a fresh fill. Any origin error ends the request without a data frame. A stalled device that never reports an error is outside this experiment.
 
 Standard input is a stream of LF- or CRLF-terminated ASCII records, at most 64 bytes per record including the line ending. Command names are case sensitive. Use unsigned decimal integers; the first sector is zero-based and the count is 1–128. Stdout is one flushed JSON object per line:
 

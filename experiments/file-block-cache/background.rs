@@ -2,6 +2,7 @@
 //! The worker owns the cache file during a write. Only the caller owns tags.
 
 use super::{BLOCK_BYTES, CacheFile, FileCache, ReadGrouping, line_checksum, write_cache_line};
+use std::collections::TryReserveError;
 use std::fs::File;
 use std::io;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
@@ -20,31 +21,21 @@ pub(super) struct Batch {
     // Logical request order. Only the final entry may be short.
     lines: Vec<Line>,
     payload: Vec<u8>,
+    declined: bool,
 }
 
 impl Batch {
-    fn push(&mut self, line: Line, bytes: &[u8], remaining: usize) -> io::Result<()> {
-        // Reserve once. Appending the 17th line must not double a 64 KiB Vec.
-        if self.lines.is_empty() {
-            let count = remaining.min(MAX_LINES);
-            self.lines
-                .try_reserve_exact(count)
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
-            self.payload
-                .try_reserve_exact(count * BLOCK_BYTES)
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        }
+    fn push(&mut self, line: Line, bytes: &[u8]) {
         debug_assert!(self.lines.len() < MAX_LINES && self.lines.len() < self.lines.capacity());
         debug_assert_eq!(self.payload.len(), self.lines.len() * BLOCK_BYTES);
         debug_assert!(!bytes.is_empty() && bytes.len() <= BLOCK_BYTES);
         debug_assert!(self.payload.len() + bytes.len() <= self.payload.capacity());
         self.lines.push(line);
         self.payload.extend_from_slice(bytes);
-        Ok(())
     }
 
     fn write_to(
-        mut self,
+        &mut self,
         file: &mut File,
         group: bool,
         write: &mut impl FnMut(&mut File, usize, &[u8]) -> io::Result<()>,
@@ -106,12 +97,24 @@ struct Reservation {
 
 pub(super) struct Worker {
     input: Option<SyncSender<Transfer>>,
-    output: Receiver<io::Result<File>>,
+    output: Receiver<io::Result<(File, Batch)>>,
     handle: Option<JoinHandle<()>>,
     reservations: Vec<Reservation>,
+    spare: Batch,
+    #[cfg(test)]
+    pub(super) fail_next_growth: bool,
 }
 
 impl Worker {
+    #[cfg(test)]
+    pub(super) fn fill_capacities(&self) -> (usize, usize, usize) {
+        (
+            self.reservations.capacity(),
+            self.spare.lines.capacity(),
+            self.spare.payload.capacity(),
+        )
+    }
+
     #[cfg(windows)]
     pub(super) fn file_writer() -> io::Result<Box<Self>> {
         Self::start(write_cache_line).map(Box::new)
@@ -135,13 +138,16 @@ impl Worker {
             .name("file-cache-fill".into())
             .spawn(move || {
                 for mut transfer in work {
-                    // write_to consumes the batch. Drop its private payload before
-                    // sending the reply which admits the next transfer.
                     let result =
                         transfer
                             .batch
                             .write_to(&mut transfer.file, transfer.group, &mut write);
-                    let reply = result.map(|()| transfer.file);
+                    let reply = result.map(|()| {
+                        // Return only empty storage, and only after the last file write.
+                        transfer.batch.lines.clear();
+                        transfer.batch.payload.clear();
+                        (transfer.file, transfer.batch)
+                    });
                     if done.send(reply).is_err() {
                         break;
                     }
@@ -152,6 +158,9 @@ impl Worker {
             output,
             handle: Some(handle),
             reservations: Vec::new(),
+            spare: Batch::default(),
+            #[cfg(test)]
+            fail_next_growth: false,
         })
     }
 
@@ -159,7 +168,25 @@ impl Worker {
         self.reservations.retain(|r| !blocks.contains(&r.block));
     }
 
-    fn completion(&self, wait: bool) -> Option<io::Result<File>> {
+    // Reserve all three vectors before changing any tags or handing off the file.
+    // At most one reservation per slot and per remaining logical line is possible.
+    fn take_batch(&mut self, count: usize) -> Result<Batch, TryReserveError> {
+        let count = count.min(MAX_LINES);
+        debug_assert!(self.reservations.is_empty());
+        debug_assert!(self.spare.lines.is_empty() && self.spare.payload.is_empty());
+        self.spare.lines.try_reserve_exact(count)?;
+        self.spare.payload.try_reserve_exact(count * BLOCK_BYTES)?;
+        #[cfg(test)]
+        if self.fail_next_growth && self.reservations.capacity() < count {
+            self.fail_next_growth = false;
+            // Deterministically reject the last reservation without exhausting host RAM.
+            self.reservations.try_reserve_exact(usize::MAX)?;
+        }
+        self.reservations.try_reserve_exact(count)?;
+        Ok(std::mem::take(&mut self.spare))
+    }
+
+    fn completion(&self, wait: bool) -> Option<io::Result<(File, Batch)>> {
         if wait {
             return Some(
                 self.output
@@ -206,7 +233,24 @@ impl FileCache {
     }
 
     pub(super) fn fill_pending(&self) -> bool {
-        matches!(self.cache, CacheFile::Writing)
+        matches!(self.cache, CacheFile::Writing | CacheFile::Stopping)
+    }
+
+    // Stop admission immediately. Polling never queues an origin operation or
+    // waits for the outstanding cache write. Only true acknowledges release.
+    pub(super) fn try_stop_cache(&mut self) -> bool {
+        if self.fill_pending() {
+            self.cache = CacheFile::Stopping;
+            self.background
+                .as_mut()
+                .expect("active transfer")
+                .reservations
+                .clear();
+            self.collect_fills(false);
+        } else {
+            self.begin_stop();
+        }
+        self.stopped_and_idle()
     }
 
     pub(super) fn fill_or_queue(
@@ -217,7 +261,7 @@ impl FileCache {
         preferred: usize,
         bytes: &[u8],
     ) -> io::Result<()> {
-        if self.pending.is_some() {
+        if self.pending.is_some() || batch.declined {
             return Ok(());
         }
         let needed_later =
@@ -237,8 +281,18 @@ impl FileCache {
             .chain(self.set_slots(block))
             .find(free)
         {
-            let remaining = (last_block - block + 1).min(self.visible.len() as u64) as usize;
-            batch.push(Line { block, slot }, bytes, remaining)?;
+            if batch.lines.is_empty() {
+                let remaining = (last_block - block + 1).min(self.visible.len() as u64) as usize;
+                let worker = self.background.as_mut().expect("checked above");
+                let Ok(storage) = worker.take_batch(remaining) else {
+                    batch.declined = true;
+                    self.counts.fill_allocation_skips =
+                        self.counts.fill_allocation_skips.saturating_add(1);
+                    return Ok(());
+                };
+                *batch = storage;
+            }
+            batch.push(Line { block, slot }, bytes);
         }
         Ok(())
     }
@@ -257,6 +311,7 @@ impl FileCache {
         // One exclusive borrow covers the first origin sample through this
         // handoff. All subsequent origin writes can revoke these permissions.
         debug_assert!(worker.reservations.is_empty());
+        debug_assert!(batch.lines.len() <= worker.reservations.capacity());
         for (line, bytes) in batch.lines.iter().zip(batch.payload.chunks(BLOCK_BYTES)) {
             self.visible[line.slot] = None;
             worker.reservations.push(Reservation {
@@ -285,11 +340,18 @@ impl FileCache {
                 self.counts.cache_write_errors += 1;
                 self.begin_stop();
             }
-            Some(Ok(file)) => {
+            Some(Ok(completed)) if matches!(self.cache, CacheFile::Stopping) => {
+                drop(completed);
+                self.begin_stop();
+            }
+            Some(Ok((file, empty))) => {
                 self.cache = CacheFile::Active(file);
-                for entry in std::mem::take(&mut worker.reservations) {
+                worker.spare = empty;
+                let mut ready = std::mem::take(&mut worker.reservations);
+                for entry in ready.drain(..) {
                     self.publish_line(entry.block, entry.slot, entry.checksum);
                 }
+                self.background.as_mut().expect("live worker").reservations = ready;
             }
         }
     }

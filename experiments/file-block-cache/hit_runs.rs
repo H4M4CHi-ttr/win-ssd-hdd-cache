@@ -86,11 +86,20 @@ impl HitRun {
         if !intact {
             return Ok(0);
         }
-        for (i, &slot) in slots.iter().enumerate() {
-            let line = self.line(&data, slot);
-            let skip = if i == 0 { within } else { 0 };
-            let take = (line.len() - skip).min(limit - output.len());
-            output.extend_from_slice(&line[skip..skip + take]);
+        // Slots are distinct and dense. Only an ordered, fully verified run
+        // spanning the exact reply can transfer its allocation to the caller.
+        if output.is_empty() && within == 0 && data.len() == limit && slots.is_sorted() {
+            *output = data;
+        } else {
+            output.reserve_exact(limit - output.len());
+            for (i, &slot) in slots.iter().enumerate() {
+                let line = self.line(&data, slot);
+                let skip = if i == 0 { within } else { 0 };
+                let take = (line.len() - skip).min(limit - output.len());
+                output.extend_from_slice(&line[skip..skip + take]);
+            }
+        }
+        for &slot in slots {
             cache.record_use(slot);
         }
         Ok(self.count)

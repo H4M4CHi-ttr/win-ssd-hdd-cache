@@ -270,6 +270,10 @@ impl BufferedReadSession {
         self.cache.stop_cache()
     }
 
+    pub(super) fn try_stop_cache(&mut self) -> bool {
+        self.cache.try_stop_cache()
+    }
+
     pub(super) fn enable_miss_coalescing(&mut self) {
         self.cache.enable_miss_coalescing();
     }

@@ -9,6 +9,104 @@ const SCRATCH: &str = "buffered-reader.tmp";
 mod cold_restart_checks;
 
 #[test]
+fn try_cache_off_acknowledges_idle_storage_and_keeps_restart_cold() -> io::Result<()> {
+    let (images, expected) = fixture()?;
+    let (result, output) = invoke(
+        &images,
+        &["--serve", "--background-fill", "--allow-cold-restart"],
+        b"READ 0 1\nWAIT-FILL\nREAD 0 1\nTRY-CACHE-OFF\nREAD 0 1\nTRY-CACHE-OFF\nCACHE-ON\nREAD 0 1\nWAIT-FILL\nREAD 0 1\nQUIT\n",
+    );
+    result?;
+    let rows = frames(&output);
+    assert_eq!(rows.len(), 12);
+    for i in [4, 6] {
+        assert_eq!(rows[i], serde_json::json!({"event":"cache_off"}));
+    }
+    assert_eq!(rows[7], serde_json::json!({"event":"cache_on","cold":true}));
+    let hex: String = expected[..512].iter().map(|b| format!("{b:02x}")).collect();
+    for (index, origins, hits, pending) in [
+        (1, 1, 0, true),
+        (3, 1, 1, false),
+        (5, 2, 1, false),
+        (8, 3, 1, true),
+        (10, 3, 2, false),
+    ] {
+        assert_eq!(rows[index]["hex"], hex);
+        assert_eq!(rows[index]["origin_reads"], origins);
+        assert_eq!(rows[index]["cache_read_attempts"], hits);
+        assert_eq!(rows[index]["fill_pending"], pending);
+    }
+    assert!(!images.dir.join(SCRATCH).try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn allocation_pressure_reports_one_skipped_batch_then_fills_normally() -> io::Result<()> {
+    use crate::cache::buffered_read::BufferedReadSession;
+    let (images, expected) = fixture()?;
+    let mut session = BufferedReadSession::open_in(&images.dir, 8192, Mapping::TwoWayLru)?;
+    session.enable_read_coalescing();
+    session.enable_background()?;
+    session
+        .test_state()
+        .background
+        .as_mut()
+        .unwrap()
+        .fail_next_growth = true;
+    let mut out = Vec::new();
+    read_stream::serve(
+        session,
+        Cursor::new(b"READ 7 2\nREAD 7 2\nWAIT-FILL\nREAD 7 2\nQUIT\n"),
+        &mut out,
+    )?;
+    let rows = frames(&out);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["fill_skipped"], "allocation");
+    assert!(rows[1..].iter().all(|r| r.get("fill_skipped").is_none()));
+    assert!(rows.iter().all(|r| r.get("cache_off_reason").is_none()));
+    assert_eq!(rows[2]["event"], "fill_idle");
+    assert_eq!(rows[4]["event"], "closed");
+    let hex: String = expected[3584..4608]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    for (i, pending, origins, hits) in [(0, false, 1, 0), (1, true, 2, 0), (3, false, 2, 2)] {
+        assert!(rows[i]["hex"] == hex);
+        assert_eq!(rows[i]["fill_pending"], pending);
+        assert_eq!(rows[i]["origin_reads"], origins);
+        assert_eq!(rows[i]["cache_hit_lines"], hits);
+    }
+    Ok(())
+}
+
+#[test]
+fn try_cache_off_reports_a_queued_write_failure_exactly_once() -> io::Result<()> {
+    use crate::cache::buffered_read::BufferedReadSession;
+    let (images, expected) = fixture()?;
+    let mut session = BufferedReadSession::open_in(&images.dir, 8192, Mapping::Direct)?;
+    *session.test_cache_file()? = images.open("cache.img", true, false)?;
+    session.enable_background()?;
+    assert_eq!(session.read_sectors(0, 1)?, expected[..512]);
+    session.finish_producer_for_test();
+    assert!(session.fill_pending());
+    let mut out = Vec::new();
+    read_stream::serve(
+        session,
+        Cursor::new(b"TRY-CACHE-OFF\nTRY-CACHE-OFF\nQUIT\n"),
+        &mut out,
+    )?;
+    assert_eq!(
+        frames(&out),
+        [
+            serde_json::json!({"event":"cache_off","cache_off_reason":"write_error"}),
+            serde_json::json!({"event":"cache_off"}),
+            serde_json::json!({"event":"closed"}),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn next_regular_read_reports_a_failed_background_write_exactly_once() -> io::Result<()> {
     use crate::cache::buffered_read::BufferedReadSession;
     let (images, expected) = fixture()?;
@@ -88,6 +186,12 @@ fn waiting_for_a_fill_does_not_expand_the_default_protocol() -> io::Result<()> {
     let (images, _) = fixture()?;
     for (opts, commands, ready) in [
         (vec!["--serve"], "WAIT-FILL\n", true),
+        (vec!["--serve"], "TRY-CACHE-OFF\n", true),
+        (
+            vec!["--serve", "--background-fill"],
+            "TRY-CACHE-OFF 0\n",
+            true,
+        ),
         (vec!["--serve", "--background-fill"], "WAIT-FILL 0\n", true),
         (vec!["--serve", "--background-fill"], "WRITE 0 1\n", true),
         (
@@ -181,6 +285,7 @@ fn blocked_background_write_allows_data_and_holds_both_handles_through_all_exits
     for tail in [
         "WAIT-FILL\nQUIT\n",
         "CACHE-OFF\nQUIT\n",
+        "TRY-CACHE-OFF\nTRY-CACHE-OFF\nCACHE-ON\nREAD 0 1\nWAIT-FILL\nTRY-CACHE-OFF\nQUIT\n",
         "QUIT\n",
         "",
         "invalid\n",
@@ -191,7 +296,11 @@ fn blocked_background_write_allows_data_and_holds_both_handles_through_all_exits
             None,
             8192,
             Mapping::Direct,
-            crate::cache::buffered_read::Startup::Active,
+            if tail.starts_with("TRY-CACHE-OFF") {
+                crate::cache::buffered_read::Startup::Restartable
+            } else {
+                crate::cache::buffered_read::Startup::Active
+            },
         )?;
         let (began, writing) = sync_channel(1);
         let (release, go) = sync_channel(1);
@@ -229,6 +338,23 @@ fn blocked_background_write_allows_data_and_holds_both_handles_through_all_exits
                     .collect::<String>()
             );
         }
+        if tail.starts_with("TRY-CACHE-OFF") {
+            for _ in 0..2 {
+                assert_eq!(
+                    rows.recv_timeout(LIMIT).unwrap(),
+                    serde_json::json!({"event":"cache_draining"})
+                );
+            }
+            assert_eq!(
+                rows.recv_timeout(LIMIT).unwrap(),
+                serde_json::json!({"event":"cache_on_rejected","reason":"not_stopped"})
+            );
+            let row = rows.recv_timeout(LIMIT).unwrap();
+            assert_eq!(row["event"], "data");
+            assert_eq!(row["origin_reads"], 3);
+            assert_eq!(row["cache_read_attempts"], 0);
+            assert_eq!(row["fill_pending"], true);
+        }
         // A timeout here is only an additional negative check. The file opens
         // and resulting events independently verify the release boundary.
         assert!(matches!(
@@ -254,10 +380,10 @@ fn blocked_background_write_allows_data_and_holds_both_handles_through_all_exits
             _ => {
                 result?;
                 let mut events = Vec::new();
-                if tail.starts_with("WAIT-FILL") {
+                if tail.starts_with("WAIT-FILL") || tail.starts_with("TRY-CACHE-OFF") {
                     events.push(serde_json::json!({"event":"fill_idle"}));
                 }
-                if tail.starts_with("CACHE-OFF") {
+                if tail.starts_with("CACHE-OFF") || tail.starts_with("TRY-CACHE-OFF") {
                     events.push(serde_json::json!({"event":"cache_off"}));
                 }
                 events.push(serde_json::json!({"event":"closed"}));
@@ -271,7 +397,7 @@ fn blocked_background_write_allows_data_and_holds_both_handles_through_all_exits
         drop(images.open("origin.img", false, true)?);
         assert!(fs::read(images.dir.join("origin.img"))? == expected);
         println!(
-            "BACKGROUND_CLOSE tail={tail:?} frames_before_release={n} guarded_origin=true scratch_released=true"
+            "BACKGROUND_CLOSE tail={tail:?} initial_data_frames={n} guarded_origin=true scratch_released=true"
         );
     }
     Ok(())
@@ -649,6 +775,59 @@ fn read_once_preserves_hot_lines_during_a_scan() -> io::Result<()> {
                 );
             }
             assert_eq!(frames[6]["event"], "closed");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn short_cache_read_discards_the_prefix_in_both_ungrouped_reader_modes() -> io::Result<()> {
+    use crate::cache::buffered_read::{BufferedReadSession, Startup};
+    let (images, origin) = fixture()?;
+    let want: String = origin[3584..4608]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    for mapping in [Mapping::Direct, Mapping::TwoWayLru] {
+        for group_misses in [false, true] {
+            let mut session = BufferedReadSession::open_with_scratch(
+                &images.dir,
+                None,
+                8192,
+                mapping,
+                Startup::Active,
+            )?;
+            if group_misses {
+                session.enable_miss_coalescing();
+            }
+            assert_eq!(session.read_sectors(0, 16)?, origin);
+            // The first line passes its own CRC, but is not the origin data.
+            // Even the requested part of the second line fits in the short file.
+            let prefix = [0xcc; BLOCK_BYTES];
+            write_cache_line(session.test_cache_file()?, 0, &prefix)?;
+            session.test_state().checksums[0] = line_checksum(0, &prefix);
+            session.test_cache_file()?.set_len(4096 + 512)?;
+
+            let mut bytes = Vec::new();
+            read_stream::serve(
+                session,
+                Cursor::new(b"READ 7 2\nREAD 7 2\nQUIT\n"),
+                &mut bytes,
+            )?;
+            let rows = frames(&bytes);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0]["cache_off_reason"], "read_error");
+            assert!(rows[1].get("cache_off_reason").is_none());
+            for (i, row) in rows[..2].iter().enumerate() {
+                assert!(
+                    row["hex"] == want,
+                    "{mapping:?} group_misses={group_misses}"
+                );
+                assert_eq!(row["origin_reads"], 2 + i);
+                assert_eq!(row["cache_read_attempts"], 2);
+            }
+            assert_eq!(rows[2]["event"], "closed");
+            assert!(!images.dir.join(SCRATCH).try_exists()?);
         }
     }
     Ok(())

@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
 const MAX_LINE: u64 = 64; // Includes LF (and CR when present).
-const USAGE: &str = "buffered-image-reader --serve [CACHE_BYTES direct|two-way] [--background-fill] [--coalesce-misses|--coalesce-reads] [--allow-cold-restart|--start-cache-off] [--cache-dir ABSOLUTE_DIR]\nReads origin.img in the current trusted local directory. Commands: READ LBA COUNT, READ-ONCE LBA COUNT, CACHE-OFF, QUIT. Background mode also accepts WAIT-FILL. --start-cache-off defers scratch creation. Both restart options allow CACHE-ON after a complete stop.";
+const USAGE: &str = "buffered-image-reader --serve [CACHE_BYTES direct|two-way] [--background-fill] [--coalesce-misses|--coalesce-reads] [--allow-cold-restart|--start-cache-off] [--cache-dir ABSOLUTE_DIR]\nReads origin.img in the current trusted local directory. Commands: READ LBA COUNT, READ-ONCE LBA COUNT, CACHE-OFF, QUIT. Background mode also accepts WAIT-FILL and TRY-CACHE-OFF. --start-cache-off defers scratch creation. Both restart options allow CACHE-ON after a complete stop.";
 
 fn invalid() -> io::Error {
     io::Error::new(
@@ -127,10 +127,19 @@ pub(super) fn serve(
         let mut fields = text.split_ascii_whitespace();
         match (fields.next(), fields.next(), fields.next(), fields.next()) {
             (Some("QUIT"), None, None, None) => break,
-            (Some("CACHE-OFF"), None, None, None) => {
+            (Some(cmd @ ("CACHE-OFF" | "TRY-CACHE-OFF")), None, None, None)
+                if cmd == "CACHE-OFF" || background =>
+            {
                 let before = session.counts();
-                session.stop_cache()?;
-                let mut frame = json!({"event":"cache_off"});
+                let event = if cmd == "CACHE-OFF" {
+                    session.stop_cache()?;
+                    "cache_off"
+                } else if session.try_stop_cache() {
+                    "cache_off"
+                } else {
+                    "cache_draining"
+                };
+                let mut frame = json!({"event":event});
                 report_error(&mut frame, before, session.counts());
                 emit(&mut out, frame)?;
             }
@@ -169,6 +178,9 @@ pub(super) fn serve(
                     "origin_reads":counts.origin_reads,"cache_read_attempts":counts.cache_reads});
                 if background {
                     frame["fill_pending"] = json!(session.fill_pending());
+                    if counts.fill_allocation_skips != before.fill_allocation_skips {
+                        frame["fill_skipped"] = json!("allocation");
+                    }
                 }
                 if session.coalesces_hits() {
                     frame["cache_hit_lines"] = json!(counts.cache_hit_lines);

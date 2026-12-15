@@ -40,19 +40,21 @@ GROUPED = {
     "grouped-bad-delivery": ("1 data differences=1 first=73 payload=1024", 42, 1, 1, 2, 0, 0),
     "grouped-short": (EXACT, 0, 2, 1, 0, 0, 1),
     "grouped-short-error": (MEDIUM_ERROR, 43, 2, 1, 0, 0, 1),
+    "grouped-pressure": (EXACT, 0, 2, 0, 0, 0, 0),
 }
 
 
 def verify_grouped(receipts):
     expected = []
     for name, (second, code, origins, attempts, hits, crc, errors) in GROUPED.items():
+        extra = " skipped=1 first_submitted=0 second_published=2" if name == "grouped-pressure" else ""
         expected.extend([
             f"CLIENT {name} RECEIVED 0 data exact payload=1024",
             f"CLIENT {name} RECEIVED {second}",
             f"CLIENT {name} RECEIVER_REAPED code={code}",
             f"BACKEND {name} origin_reads={origins} cache_attempts={attempts} hit_lines={hits} "
             f"mismatches={crc} read_errors={errors} stopped={errors} "
-            "origin_unchanged=1 broker_elevated=0 client_elevated=0",
+            f"origin_unchanged=1 broker_elevated=0 client_elevated=0{extra}",
         ])
     if receipts != expected:
         raise ValueError("grouped client, exit or backend receipts differ")
@@ -101,7 +103,7 @@ def verify_readonly(lines):
         raise ValueError("client, exit or backend receipts differ")
     grouped = raw[len(required):]
     verify_grouped(grouped)
-    return {"scope": "four per-line and six grouped cases on synthetic data over private local pipes",
+    return {"scope": "four per-line and seven grouped cases on synthetic data over private local pipes",
             "official_client_cases": stock, "test_peer_receipts": raw[:len(required)],
             "grouped_peer_receipts": grouped}
 
