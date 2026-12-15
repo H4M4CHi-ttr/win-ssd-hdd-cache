@@ -111,6 +111,10 @@ raw 2経路の根拠は、[試行別の全要求・完了と復旧結果](../evi
 
 [Windows実I/O対照](../evidence/P04.md#dec-pending-host)では、二つのディレクトリ通知の終端を照合し、専用ファイルで先に取得した競合ロックを解除した。待機要求を取り消すと後続の照会は0回。ロックは既にNTFSに到達している。制御要求そのものを保留した証拠は次の隔離ゲスト試験で取得した。
 
+[通常ファイルの未完了READ](../evidence/P04.md#dec-inflight-host)では、停止後の非待機照会で未完了を確認し、対応する全量終端と旧結果の破棄を待ってから書き換えた。旧結果の返却を先に禁止した場合も、終端を先に回収した場合も、両条件がそろうまで書込みを保留した。発行時の997だけで未完了と認定しない。試験アプリによる順序制御に限る。第7試行のカーネル内保留とこの結果を合成して、同じ障壁が実際のSSD子I/Oを待てるとは判定しない。
+
+[同一プロセスでの結合試験](../evidence/P04.md#dec-read-join)では、実READの終端回収と旧結果の返却禁止を別条件にし、片方だけでは模擬キューから変更要求を転送しなかった。保留した変更要求自身は先行READに数えない。通知取消を返却禁止の代わりに使えるのは試験が意味を固定した場合に限る。実カーネルでこの2条件を同じ要求に結び付ける根拠は未取得。
+
 ### NTFSで保留を選べる条件
 
 [ファイルシステム制御](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/flt-parameters-for-irp-mj-file-system-control)はIRPベースで、到達した要求を[pre-operationで保留できる](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/pending-an-i-o-operation-in-a-preoperation-callback-routine)。第2試行での個別拒否、第3試行での照会継続、第4試行でのキュー内取消は別の観測である。照会の成功を変更要求の安全な転送に広げない。

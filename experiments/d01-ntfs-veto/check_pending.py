@@ -29,6 +29,24 @@ def audit(log, mode):
         require(n == count if count is not None else n > 0, "length " + name)
         i += 1
 
+    if mode in ("inflight", "revoke-first"):
+        take("read", 1, (0, 997), 1 << 20)
+        take("stop")
+        if mode == "revoke-first":
+            take("revoke", 1)
+        observed = rows[i][3] == 996 if i < len(rows) else False
+        take("probe", 1, (996,) if observed else (0,))
+        if observed:
+            require(rows[1][3] == 997, "inline read claimed pending")
+        take("terminal", 1, count=1 << 20)
+        take("discard", 1, count=1 << 20)
+        if observed:
+            take("write", count=4096)
+            take("fallback", count=4096)
+        take("empty", 0, (258,))
+        take("closed")
+        require(i == len(rows), "unconsumed records")
+        return observed
     if mode in ("drop-first", "drain-first", "committed"):
         take("waiting", 3, (997,))
         take("read", 1, (0, 997), 4096)
@@ -79,7 +97,7 @@ def audit(log, mode):
     require(i == len(rows), "unconsumed records")
 
 
-def run(source):
+def run(source, modes):
     require(sys.platform == "win32", "requires Win32 on NTFS")
     with tempfile.TemporaryDirectory(prefix="d01-pending-") as tmp:
         work = Path(tmp)
@@ -87,7 +105,7 @@ def run(source):
         subprocess.run(["cl.exe", "/nologo", "/TC", "/std:c17", "/O2", "/W4", "/WX",
                         "/D_WIN32_WINNT=0x0A00", "/Fe:pending.exe", str(source)],
                        cwd=work, check=True, timeout=60)
-        for mode in ("drop-first", "drain-first", "committed", "forward", "reverse", "cancel"):
+        for mode in modes:
             case = work / mode
             case.mkdir()
             p = subprocess.run([str(exe), mode], cwd=case, timeout=20, capture_output=True)
@@ -97,10 +115,15 @@ def run(source):
             if p.stderr:
                 sys.stderr.buffer.write(p.stderr)
             require(p.returncode == 0 and not p.stderr, f"{mode}: exit {p.returncode}")
-            audit(log, mode)
+            observed = audit(log, mode)
             require(not any(case.iterdir()), "temporary objects remain")
+            if observed is False:
+                print("READ complete at probe, no overwrite")
+                raise SystemExit(3)
             print(mode, "ok")
 
 
 if __name__ == "__main__":
-    run(Path(__file__).resolve().with_name("pending.c"))
+    require(sys.argv[1:] in ([], ["--inflight"], ["--revoke-first"]), "expected --inflight or --revoke-first")
+    cases = ("drop-first", "drain-first", "committed", "forward", "reverse", "cancel")
+    run(Path(__file__).resolve().with_name("pending.c"), (sys.argv[1][2:],) if sys.argv[1:] else cases)
