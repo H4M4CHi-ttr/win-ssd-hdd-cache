@@ -31,6 +31,30 @@ class PendingRead(unittest.TestCase):
             self.replay(rows, "revoke-first")
         self.assertIs(self.replay(rows[:7] + rows[9:], "revoke-first"), False)
 
+    def test_two_private_reads(self):
+        rows = ["read 1 0 4096", "read 3 997 1048576", "stop 0 0 0",
+                "terminal 1 0 4096", "probe 3 996 0", "private 1 0 4096",
+                "terminal 3 0 1048576", "private 3 0 1048576"]
+        def check(body, write=True):
+            return self.replay(self.rows[:1] + body + self.rows[6 if write else 8:], "two")
+        self.assertTrue(check(rows))
+        reverse = [rows[0].replace("1 0 ", "1 997 "), *rows[1:3], rows[6],
+                   "probe 1 996 0", rows[7], rows[3], rows[5]]
+        self.assertTrue(check(reverse))
+        for i in range(len(rows)):
+            with self.subTest(i=i), self.assertRaises(ValueError):
+                check(rows[:i] + rows[i+1:])
+        for i, bad in [(1, "read 3 0 1048576"), (4, "probe 1 996 0"),
+                       (5, "commit 1 0 4096"), (6, rows[3]), (6, "terminal 3 0 4096")]:
+            with self.subTest(i=i), self.assertRaises(ValueError):
+                check(rows[:i] + [bad] + rows[i+1:])
+        with self.assertRaises(ValueError):
+            check(rows[:6] + self.rows[6:7] + rows[6:], False)
+        rows[4] = "probe 3 0 0"
+        self.assertIs(check(rows, False), False)
+        with self.assertRaises(ValueError):
+            check(rows)
+
     def test_incomplete_after_stop(self):
         self.assertTrue(self.replay(self.rows))
 

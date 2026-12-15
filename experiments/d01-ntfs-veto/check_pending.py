@@ -29,6 +29,29 @@ def audit(log, mode):
         require(n == count if count is not None else n > 0, "length " + name)
         i += 1
 
+    if mode == "two":
+        sizes = {1: 4096, 3: 1 << 20}
+        for key, size in sizes.items():
+            take("read", key, (0, 997), size)
+        take("stop")
+        require(i < len(rows) and rows[i][2] in sizes, "first child")
+        first = rows[i][2]
+        last = 4 - first
+        take("terminal", first, count=sizes[first])
+        observed = i < len(rows) and rows[i][3] == 996
+        take("probe", last, (996,) if observed else (0,))
+        if observed:
+            require(rows[1 if last == 1 else 2][3] == 997, "inline child")
+        take("private", first, count=sizes[first])
+        take("terminal", last, count=sizes[last])
+        take("private", last, count=sizes[last])
+        if observed:
+            take("write", count=4096)
+            take("fallback", count=4096)
+        take("empty", 0, (258,))
+        take("closed")
+        require(i == len(rows), "extra operation")
+        return observed
     if mode in ("inflight", "revoke-first"):
         take("read", 1, (0, 997), 1 << 20)
         take("stop")
@@ -124,6 +147,6 @@ def run(source, modes):
 
 
 if __name__ == "__main__":
-    require(sys.argv[1:] in ([], ["--inflight"], ["--revoke-first"]), "expected --inflight or --revoke-first")
+    require(sys.argv[1:] in ([], ["--inflight"], ["--revoke-first"], ["--two"]), "unknown mode")
     cases = ("drop-first", "drain-first", "committed", "forward", "reverse", "cancel")
     run(Path(__file__).resolve().with_name("pending.c"), (sys.argv[1][2:],) if sys.argv[1:] else cases)
