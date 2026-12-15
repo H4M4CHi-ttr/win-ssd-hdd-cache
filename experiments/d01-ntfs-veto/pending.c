@@ -1,0 +1,306 @@
+/* Windows host only. Use check_pending.py in a fresh NTFS directory.
+ * Never opens a volume, issues an FSCTL or loads a driver. */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <wchar.h>
+
+enum { LimitMs = 3000, Share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE };
+typedef struct {
+    HANDLE file;
+    OVERLAPPED ov;
+    DWORD notice[256];
+    BOOL pending;
+} Request;
+
+/* All storage submitted to the kernel survives until a matched completion.
+ * A failed child exits with its storage intact. No timeouts enable progress. */
+static Request requests[4];
+static HANDLE port, blocker, marker;
+static OVERLAPPED held;
+static int released, queried, cancelled;
+
+static void fail(int line, DWORD error)
+{
+    fprintf(stderr, "pending host check stopped at %d, Win32 %lu\n", line, error);
+    for (int i = 1; i <= 3; ++i) {
+        if (requests[i].pending) (void)CancelIoEx(requests[i].file, &requests[i].ov);
+    }
+    ExitProcess(2);
+}
+
+#define CHECK(expr) do { if (!(expr)) fail(__LINE__, GetLastError()); } while (0)
+
+static void record(const char *name, DWORD key, DWORD status, DWORD bytes)
+{
+    LARGE_INTEGER tick;
+    CHECK(QueryPerformanceCounter(&tick));
+    CHECK(printf("%lld %s %lu %lu %lu\n", tick.QuadPart, name, key, status, bytes) > 0);
+    CHECK(fflush(stdout) == 0);
+}
+
+static void bind_request(DWORD key, HANDLE file)
+{
+    Request *r = &requests[key];
+    CHECK(file != INVALID_HANDLE_VALUE);
+    r->file = file;
+    r->ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(r->ov.hEvent && !((ULONG_PTR)r->ov.hEvent & 1));
+    CHECK(CreateIoCompletionPort(file, port, key, 0) == port);
+}
+
+static void watch(DWORD key, PCWSTR path)
+{
+    Request *r = &requests[key];
+    CHECK(CreateDirectoryW(path, NULL));
+    bind_request(key, CreateFileW(path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT |
+        FILE_FLAG_OVERLAPPED, NULL));
+    CHECK(ReadDirectoryChangesW(r->file, r->notice, sizeof(r->notice), FALSE,
+        FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &r->ov, NULL));
+    r->pending = TRUE;
+    record("watch", key, 0, 0);
+}
+
+static void expect_empty(void)
+{
+    LPOVERLAPPED ov = NULL;
+    ULONG_PTR key = 0;
+    DWORD bytes = 0;
+    BOOL ok = GetQueuedCompletionStatus(port, &bytes, &key, &ov, 0);
+    DWORD err = ok ? 0 : GetLastError();
+    CHECK(!ok && !ov && err == WAIT_TIMEOUT);
+    record("empty", 0, err, 0);
+}
+
+static void terminal(DWORD expected, DWORD status)
+{
+    Request *r = &requests[expected];
+    ULONG_PTR key = 0;
+    LPOVERLAPPED ov = NULL;
+    DWORD bytes = 0;
+    BOOL ok = GetQueuedCompletionStatus(port, &bytes, &key, &ov, LimitMs);
+    DWORD err = ok ? 0 : GetLastError();
+    if (!ov) fail(__LINE__, err);
+    CHECK(r->pending && key == expected && ov == &r->ov);
+    r->pending = FALSE;
+    record("terminal", expected, err, bytes);
+    CHECK(err == status && (!!ok == !status));
+    if (expected == 2) {
+        const FILE_NOTIFY_INFORMATION *n = (const FILE_NOTIFY_INFORMATION *)r->notice;
+        const WCHAR name[] = L"done";
+        const DWORD size = sizeof(name) - sizeof(WCHAR);
+        CHECK(bytes >= FIELD_OFFSET(FILE_NOTIFY_INFORMATION, FileName) + size);
+        CHECK(bytes <= sizeof(r->notice) && !n->NextEntryOffset);
+        CHECK(n->Action == FILE_ACTION_ADDED && n->FileNameLength == size);
+        CHECK(!memcmp(n->FileName, name, size));
+    } else {
+        CHECK(bytes == (expected == 1 && status == ERROR_SUCCESS ? 4096u : 0u));
+    }
+}
+
+static void try_release(void)
+{
+    if (released || requests[1].pending || requests[2].pending) return;
+    CHECK(UnlockFileEx(blocker, 0, 1, 0, &held));
+    released = 1;
+    record("unlocked", 0, 0, 0);
+}
+
+static void cancel(DWORD key)
+{
+    Request *r = &requests[key];
+    CHECK(r->pending && CancelIoEx(r->file, &r->ov));
+    record("cancel", key, 0, 0);
+    try_release();
+    terminal(key, ERROR_OPERATION_ABORTED);
+}
+
+static void complete_change(void)
+{
+    Request *r = &requests[2];
+    marker = CreateFileW(L"change\\done", FILE_READ_ATTRIBUTES | DELETE, Share, NULL,
+        CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(marker != INVALID_HANDLE_VALUE);
+    CHECK(WaitForSingleObject(r->ov.hEvent, LimitMs) == WAIT_OBJECT_0);
+    record("signaled", 2, 0, 0);
+    BOOL ok = CancelIoEx(r->file, &r->ov);
+    DWORD err = ok ? 0 : GetLastError();
+    record("late_cancel", 2, err, 0);
+    CHECK(ok || err == ERROR_NOT_FOUND);
+    try_release();
+    terminal(2, ERROR_SUCCESS);
+}
+
+static void try_query(void)
+{
+    if (!released || cancelled || requests[3].pending || queried) return;
+    FILE_STANDARD_INFO info;
+    CHECK(GetFileInformationByHandleEx(blocker, FileStandardInfo, &info, sizeof(info)));
+    CHECK(!info.Directory && info.EndOfFile.QuadPart == 0);
+    queried = 1;
+    record("query", 0, 0, 0);
+}
+
+/* A pending lock beyond the data and an unresolved read result are separate
+ * owners. IOCP retirement is observed here, not a physical DMA boundary. */
+enum { Block = 4096 };
+static BYTE sample[Block], result[Block];
+static int stopped, resolved, written, committed;
+
+static void try_write(void)
+{
+    if (!stopped || written || requests[1].pending || requests[3].pending || !resolved) return;
+    BYTE data[Block];
+    memset(data, 0x42, sizeof(data));
+    DWORD n;
+    written = 1;
+    CHECK(SetFilePointer(blocker, 0, NULL, FILE_BEGIN) == 0);
+    CHECK(WriteFile(blocker, data, Block, &n, NULL) && n == Block);
+    record("write", 0, 0, n);
+}
+
+static void resolve_read(void)
+{
+    CHECK(!resolved && !requests[1].pending);
+    for (int i = 0; i < Block; i++) CHECK(sample[i] == 0x41);
+    committed = !stopped;
+    if (committed) memcpy(result, sample, Block);
+    memset(sample, 0, Block);
+    resolved = 1;
+    record(committed ? "commit" : "discard", 1, 0, Block);
+    try_write();
+}
+
+static void result_case(int early, int discard_first)
+{
+    DWORD n;
+    BYTE data[Block];
+    memset(data, 0x41, Block);
+    CHECK(WriteFile(blocker, data, Block, &n, NULL) && n == Block);
+    bind_request(1, ReOpenFile(blocker, GENERIC_READ, Share, FILE_FLAG_OVERLAPPED));
+    held.Offset = Block;
+    requests[3].ov.Offset = Block;
+    CHECK(LockFileEx(blocker, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &held));
+    CHECK(!LockFileEx(requests[3].file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &requests[3].ov)
+          && GetLastError() == ERROR_IO_PENDING);
+    requests[3].pending = TRUE;
+    record("waiting", 3, ERROR_IO_PENDING, 0);
+
+    Request *r = &requests[1];
+    BOOL ok = ReadFile(r->file, sample, Block, NULL, &r->ov);
+    DWORD err = ok ? 0 : GetLastError();
+    CHECK(ok || err == ERROR_IO_PENDING);
+    r->pending = TRUE;
+    record("read", 1, err, Block);
+    CHECK(WaitForSingleObject(r->ov.hEvent, LimitMs) == WAIT_OBJECT_0);
+    record("signaled", 1, 0, 0);
+    if (early) {
+        terminal(1, 0);
+        resolve_read();
+    }
+    stopped = 1;
+    record("stop", 0, 0, 0);
+    try_write();
+    if (!early) terminal(1, 0);
+    if (discard_first) resolve_read();
+    CHECK(WaitForSingleObject(requests[3].ov.hEvent, 0) == WAIT_TIMEOUT);
+    CHECK(CancelIoEx(requests[3].file, &requests[3].ov));
+    record("cancel", 3, 0, 0);
+    try_write();
+    terminal(3, ERROR_OPERATION_ABORTED);
+    try_write();
+    if (!resolved) resolve_read();
+    try_write();
+    CHECK(written && committed == early);
+    CHECK(SetFilePointer(blocker, 0, NULL, FILE_BEGIN) == 0);
+    CHECK(ReadFile(blocker, data, Block, &n, NULL) && n == Block);
+    for (int i = 0; i < Block; i++) CHECK(data[i] == 0x42);
+    record("readback", 0, 0, n);
+    if (!committed) memcpy(result, data, Block);
+    for (int i = 0; i < Block; i++) CHECK(result[i] == (early ? 0x41 : 0x42));
+    record(committed ? "snapshot" : "fallback", 0, 0, Block);
+    expect_empty();
+    CHECK(UnlockFileEx(blocker, 0, 1, 0, &held));
+    for (int i = 1; i <= 3; i += 2)
+        CHECK(!requests[i].pending && CloseHandle(requests[i].file) && CloseHandle(requests[i].ov.hEvent));
+    CHECK(CloseHandle(blocker) && CloseHandle(port));
+    record("closed", 0, 0, 0);
+}
+
+int main(int argc, char **argv)
+{
+    CHECK(argc == 2);
+    cancelled = !strcmp(argv[1], "cancel");
+    int reverse = !strcmp(argv[1], "reverse");
+    int early = !strcmp(argv[1], "committed");
+    int discard_first = !strcmp(argv[1], "drop-first");
+    int drain = early || discard_first || !strcmp(argv[1], "drain-first");
+    CHECK(drain || reverse || cancelled || !strcmp(argv[1], "forward"));
+    LARGE_INTEGER freq;
+    CHECK(QueryPerformanceFrequency(&freq) && freq.QuadPart > 0 && freq.QuadPart <= MAXDWORD);
+    record("clock", 0, 0, (DWORD)freq.QuadPart);
+    WCHAR root[MAX_PATH], cwd[MAX_PATH], fs[32];
+    DWORD length = GetCurrentDirectoryW(MAX_PATH, cwd);
+    CHECK(length && length < MAX_PATH && GetVolumePathNameW(cwd, root, MAX_PATH));
+    CHECK(GetDriveTypeW(root) == DRIVE_FIXED);
+    CHECK(GetVolumeInformationW(root, NULL, 0, NULL, NULL, NULL, fs, 32) && !_wcsicmp(fs, L"NTFS"));
+    port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    CHECK(port);
+    blocker = CreateFileW(L"hold.tmp", GENERIC_READ | GENERIC_WRITE | DELETE, Share, NULL,
+        CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(blocker != INVALID_HANDLE_VALUE);
+    bind_request(3, ReOpenFile(blocker, GENERIC_READ | GENERIC_WRITE, Share, FILE_FLAG_OVERLAPPED));
+    if (drain) {
+        result_case(early, discard_first);
+        return 0;
+    }
+    CHECK(LockFileEx(blocker, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &held));
+    record("held", 0, 0, 0);
+    watch(1, L"cancelled");
+    watch(2, L"change");
+    Request *r = &requests[3];
+    BOOL ok = LockFileEx(r->file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &r->ov);
+    DWORD err = ok ? 0 : GetLastError();
+    CHECK(!ok && err == ERROR_IO_PENDING);
+    r->pending = TRUE;
+    record("waiting", 3, err, 0);
+    for (int i = 1; i <= 3; ++i)
+        CHECK(WaitForSingleObject(requests[i].ov.hEvent, 0) == WAIT_TIMEOUT);
+    expect_empty();
+    if (cancelled) cancel(3);
+    for (int i = 0; i < 2; ++i) {
+        if (i == reverse) cancel(1);
+        else complete_change();
+        expect_empty();
+        try_release();
+        try_query();
+    }
+    try_release();
+    CHECK(released);
+    if (!cancelled) terminal(3, 0);
+    try_query();
+    try_query();
+    CHECK(queried == !cancelled);
+    /* A second open must independently see the grant or its absence. */
+    OVERLAPPED check = {0};
+    ok = LockFileEx(blocker, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0, 1, 0, &check);
+    err = ok ? 0 : GetLastError();
+    record("verify", 0, err, 0);
+    if (cancelled) {
+        CHECK(ok && UnlockFileEx(blocker, 0, 1, 0, &check));
+    } else {
+        CHECK(!ok && err == ERROR_LOCK_VIOLATION);
+    }
+    expect_empty();
+    for (int i = 1; i <= 3; ++i) {
+        Request *item = &requests[i];
+        CHECK(!item->pending && CloseHandle(item->file) && CloseHandle(item->ov.hEvent));
+    }
+    CHECK(CloseHandle(marker) && CloseHandle(blocker) && CloseHandle(port));
+    CHECK(RemoveDirectoryW(L"cancelled") && RemoveDirectoryW(L"change"));
+    record("closed", 0, 0, 0);
+    return 0;
+}

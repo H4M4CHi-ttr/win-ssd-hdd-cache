@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use cache_probe_core::{MAX_ARCHIVE_BYTES, Record, audit_archive, decode_archive};
-use cache_types::range::{LineSize, checked_range, line_span};
+use cache_types::range::{ByteRange, LineSize, checked_range, line_span};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -21,12 +21,10 @@ type Pair = (Record, Record);
 
 // The caller supplies disk-relative bytes verified separately in this run.
 // Membership says nothing about who issued a WRITE or whether data changed.
-enum Window {
-    File {
-        markers: [u64; 2],
-        former: std::ops::Range<u64>,
-    },
-    Partition(std::ops::Range<u64>),
+struct Window {
+    markers: [u64; 2],
+    former: Option<ByteRange>,
+    partition: Option<ByteRange>,
 }
 
 fn parse_window(args: &[std::ffi::OsString]) -> Result<Option<Window>, &'static str> {
@@ -42,35 +40,46 @@ fn parse_window(args: &[std::ffi::OsString]) -> Result<Option<Window>, &'static 
             .filter(|n| *n <= LU_BYTES && n.is_multiple_of(MARKER_BYTES))
             .ok_or(bad)
     };
-    let (markers, data, length) = match args {
-        [] => return Ok(None),
-        [flag, first, last, data, length] if flag == "--file-window" => {
-            (Some([number(first)?, number(last)?]), data, length)
-        }
-        [flag, data, length] if flag == "--partition-window" => (None, data, length),
+    let range = |start: &std::ffi::OsString, length: &std::ffi::OsString| {
+        let r = checked_range(number(start)?, number(length)?, LU_BYTES).map_err(|_| bad)?;
+        (r.start != r.end).then_some(r).ok_or(bad)
+    };
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let (markers, former, rest) = match args {
+        [flag, first, last, data, len, tail @ ..] if flag == "--file-window" => (
+            [number(first)?, number(last)?],
+            Some(range(data, len)?),
+            tail,
+        ),
+        _ => ([BEGIN, END], None, args),
+    };
+    let partition = match rest {
+        [] => None,
+        [flag, offset, len] if flag == "--partition-window" => Some(range(offset, len)?),
         _ => return Err(bad),
     };
-    let offset = number(data)?;
-    let end = checked_range(offset, number(length)?, LU_BYTES)
-        .map_err(|_| bad)?
-        .end;
-    let [first, last] = markers.unwrap_or([BEGIN, END]);
-    if first == last
-        || end == offset
-        || [first, last]
-            .iter()
-            .any(|&m| m + MARKER_BYTES > LU_BYTES || (m < end && offset < m + MARKER_BYTES))
+    if let Some(p) = partition
+        && (p.start == 0 || former.is_some_and(|f| f.start < p.start || f.end > p.end))
+    {
+        return Err("D01_INVALID_PARTITION_WINDOW");
+    }
+    // Partition-only probes reserve the two raw marker blocks outside the
+    // partition. File markers may live in the filesystem, outside its test data.
+    let protected = former.or(partition).ok_or(bad)?;
+    if markers[0] == markers[1]
+        || markers.iter().any(|&m| {
+            m + MARKER_BYTES > LU_BYTES || (m < protected.end && protected.start < m + MARKER_BYTES)
+        })
     {
         return Err(bad);
     }
-    match markers {
-        Some(markers) => Ok(Some(Window::File {
-            markers,
-            former: offset..end,
-        })),
-        None if offset > 0 => Ok(Some(Window::Partition(offset..end))),
-        None => Err(bad),
-    }
+    Ok(Some(Window {
+        markers,
+        former,
+        partition,
+    }))
 }
 
 fn marker(pairs: &[Pair], offset: u64) -> Option<(u64, u64)> {
@@ -123,13 +132,27 @@ fn phase(s: u64, c: u64, begin: (u64, u64), end: (u64, u64)) -> &'static str {
     }
 }
 
+fn partition_relative(part: ByteRange, left: u64, right: u64) -> Result<Value, &'static str> {
+    let offset = left - part.start;
+    let length = right - left;
+    let mut spans = json!({});
+    for (bytes, size) in [
+        ("4096", LineSize::K4),
+        ("8192", LineSize::K8),
+        ("16384", LineSize::K16),
+        ("32768", LineSize::K32),
+        ("65536", LineSize::K64),
+    ] {
+        let span = line_span(offset, length, part.end - part.start, size)
+            .map_err(|_| "D01_INVALID_PARTITION_WINDOW")?;
+        spans[bytes] = json!({"first":span.first, "count":span.count});
+    }
+    Ok(json!({"offset":offset,"length":length,"line_spans":spans}))
+}
+
 // A projection onto the verified partition, not permission to discard the
 // rest of a crossing WRITE. Use the submitted length even on partial failure.
-fn partition_write(
-    part: &std::ops::Range<u64>,
-    start: u64,
-    stop: u64,
-) -> Result<Value, &'static str> {
+fn partition_write(part: ByteRange, start: u64, stop: u64) -> Result<Value, &'static str> {
     let left = start.max(part.start);
     let right = stop.min(part.end);
     let relation = if left >= right {
@@ -146,21 +169,7 @@ fn partition_write(
         "intersection":null
     });
     if left < right {
-        let offset = left - part.start;
-        let length = right - left;
-        let mut spans = json!({});
-        for (bytes, size) in [
-            ("4096", LineSize::K4),
-            ("8192", LineSize::K8),
-            ("16384", LineSize::K16),
-            ("32768", LineSize::K32),
-            ("65536", LineSize::K64),
-        ] {
-            let span = line_span(offset, length, part.end - part.start, size)
-                .map_err(|_| "D01_INVALID_PARTITION_WINDOW")?;
-            spans[bytes] = json!({"first":span.first, "count":span.count});
-        }
-        result["intersection"] = json!({"offset":offset,"length":length,"line_spans":spans});
+        result["intersection"] = partition_relative(part, left, right)?;
     }
     Ok(result)
 }
@@ -189,10 +198,7 @@ fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> 
                 .ok_or("D01_INCOMPLETE_HISTORY")
         })
         .collect::<Result<_, _>>()?;
-    let offsets = match &window {
-        Some(Window::File { markers, .. }) => *markers,
-        _ => [BEGIN, END],
-    };
+    let offsets = window.as_ref().map_or([BEGIN, END], |w| w.markers);
     let begin = marker(&pairs, offsets[0]).ok_or("D01_AMBIGUOUS_BEGIN")?;
     let end = marker(&pairs, offsets[1]).ok_or("D01_AMBIGUOUS_END")?;
     if begin.1 >= end.0 {
@@ -220,38 +226,40 @@ fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> 
             let range = submit.range().ok_or("D01_UNKNOWN_WRITE_RANGE")?;
             let start = range.offset();
             let stop = start + range.length();
-            match w {
-                Window::File { former, .. } => {
-                    if start < former.end && stop > former.start {
-                        overlapping.push(record.request_id().to_string());
-                    }
-                }
-                Window::Partition(part) => {
-                    row["partition"] = partition_write(part, start, stop)?;
-                }
+            if let Some(former) = w.former
+                && start < former.end
+                && stop > former.start
+            {
+                overlapping.push(record.request_id().to_string());
+            }
+            if let Some(part) = w.partition {
+                row["partition"] = partition_write(part, start, stop)?;
             }
         }
         rows.push(row);
     }
     let native: Value = serde_json::from_str(&audit.to_json()).map_err(|_| "D01_AUDIT_ENCODING")?;
     let mut report = json!({"native":native,"marker_offsets":offsets,"pairs":rows});
-    match window {
-        Some(Window::File { former, .. }) => {
+    if let Some(w) = window {
+        if let Some(former) = w.former {
             report["file_window"] = json!({"offset":former.start,"length":former.end-former.start,"overlapping_write_ids":overlapping});
+            if let Some(part) = w.partition {
+                report["file_window"]["partition_relative"] =
+                    partition_relative(part, former.start, former.end)?;
+            }
         }
-        Some(Window::Partition(part)) => {
+        if let Some(part) = w.partition {
             report["partition_window"] = json!({
                 "offset":part.start, "length":part.end-part.start,
                 "logical_sector_bytes":SECTOR_BYTES
             });
         }
-        None => {}
     }
     Ok(report)
 }
 
 fn run() -> Result<(), &'static str> {
-    let window = parse_window(&std::env::args_os().skip(1).take(6).collect::<Vec<_>>())?;
+    let window = parse_window(&std::env::args_os().skip(1).take(9).collect::<Vec<_>>())?;
     let mut input = Vec::new();
     io::stdin()
         .lock()
@@ -527,6 +535,127 @@ mod tests {
             parse_window(&bad).err(),
             Some("D01_INVALID_PARTITION_WINDOW")
         );
+    }
+
+    // An ordinary file marker can be inside the partition. The file data
+    // range excludes the adjacent WRITE, yet both occupy the same 8 KiB line.
+    #[test]
+    fn combine_file_markers_with_the_actual_partition() {
+        let args = [
+            "--file-window",
+            "4096",
+            "61440",
+            "12288",
+            "4096",
+            "--partition-window",
+            "4096",
+            "65536",
+        ]
+        .map(Into::into);
+        let mut data = fixture();
+        set64(&mut data, common::SUBMIT + 48, 4096);
+        set64(&mut data, common::SUBMIT + 4 * 96 + 48, 61440);
+        set64(&mut data, common::SUBMIT + 2 * 96 + 48, 16384);
+        let report = inspect(&data, parse_window(&args).unwrap()).unwrap();
+        assert_eq!(report["file_window"]["overlapping_write_ids"], json!([]));
+        assert_eq!(report["marker_offsets"], json!([4096, 61440]));
+        let target = &report["file_window"]["partition_relative"];
+        let other = &report["pairs"][1]["partition"]["intersection"];
+        assert_eq!(target["offset"], 8192);
+        assert_eq!(other["offset"], 12288);
+        assert_eq!(target["line_spans"]["4096"]["first"], 2);
+        assert_eq!(other["line_spans"]["4096"]["first"], 3);
+        for x in [target, other] {
+            assert_eq!(x["line_spans"]["8192"], json!({"first":1,"count":1}));
+        }
+        assert_eq!(report["pairs"][3]["phase"], "overlaps_end");
+        assert_eq!(report["pairs"][3]["control"], 0x002d1190);
+        assert_eq!(report["native"]["verdict"], "unqualified");
+    }
+
+    #[test]
+    fn combined_window_retains_a_late_failed_write_after_both_markers() {
+        let mut data = fixture();
+        let last = common::SUBMIT + 5 * 96;
+        let end_done = last + 96;
+        let mut swapped = [0; 192];
+        swapped[..96].copy_from_slice(&data[end_done..end_done + 96]);
+        swapped[96..].copy_from_slice(&data[last..last + 96]);
+        data[last..last + 192].copy_from_slice(&swapped);
+        set64(&mut data, last, 5);
+        set64(&mut data, end_done, 6);
+        set32(&mut data, end_done + 24, 4);
+        set32(&mut data, end_done + 36, 0);
+        set32(&mut data, end_done + 40, 1);
+        set32(&mut data, end_done + 44, 0);
+        set64(&mut data, end_done + 48, 1052672);
+        set64(&mut data, end_done + 56, 8192);
+        let args = [
+            "--file-window",
+            "58720256",
+            "62914560",
+            "1056768",
+            "4096",
+            "--partition-window",
+            "1048576",
+            "50331648",
+        ]
+        .map(Into::into);
+        let report = inspect(&data, parse_window(&args).unwrap()).unwrap();
+        assert_eq!(report["file_window"]["overlapping_write_ids"], json!(["4"]));
+        assert_eq!(report["pairs"][1]["partition"]["relation"], "outside");
+        let late = &report["pairs"][3];
+        assert_eq!(late["phase"], "after");
+        assert_eq!(late["status"], 0xc0000010u32);
+        assert!(late["information"].is_null());
+        assert_eq!(
+            late["partition"]["intersection"]["line_spans"]["8192"],
+            json!({"first":0,"count":2})
+        );
+    }
+
+    #[test]
+    fn combined_window_requires_the_entire_old_extent_in_a_checked_partition() {
+        for (offset, size, valid) in [
+            ("4096", "4096", false),
+            ("4096", "8192", false),
+            ("4096", "12288", true),
+            ("8192", "8192", true),
+            ("12288", "4096", false),
+            ("0", "16384", false),
+            ("1", "32768", false),
+            ("8192", "0", false),
+            ("8192", "67108864", false),
+        ] {
+            let args = [
+                "--file-window",
+                "0",
+                "20480",
+                "8192",
+                "8192",
+                "--partition-window",
+                offset,
+                size,
+            ]
+            .map(Into::into);
+            assert_eq!(parse_window(&args).is_ok(), valid, "{offset}/{size}");
+        }
+        let mut args = [
+            "--file-window",
+            "0",
+            "20480",
+            "8192",
+            "8192",
+            "--partition-window",
+            "8192",
+            "8192",
+        ]
+        .map(std::ffi::OsString::from)
+        .to_vec();
+        args.push("extra".into());
+        assert!(parse_window(&args).is_err());
+        args.truncate(7);
+        assert!(parse_window(&args).is_err());
     }
 
     #[test]

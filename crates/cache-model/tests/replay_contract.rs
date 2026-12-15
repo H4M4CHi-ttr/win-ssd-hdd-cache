@@ -7,12 +7,17 @@ use cache_types::{
 };
 
 fn trace(initial: &str, events: &[String]) -> cache_types::trace::TraceV1 {
-    trace_options(initial, events, u64::MAX)
+    trace_options(initial, events, u64::MAX, 4096)
 }
 
-fn trace_options(initial: &str, events: &[String], limit: u64) -> cache_types::trace::TraceV1 {
+fn trace_options(
+    initial: &str,
+    events: &[String],
+    limit: u64,
+    line_size: usize,
+) -> cache_types::trace::TraceV1 {
     parse_trace(&format!(
-        r#"{{"schema_version":1,"seed":"42","capacity":"{}","line_size":4096,"slot_count":1,"counter_limit":"{limit}","initial_hex":"{initial}","events":[{}]}}"#,
+        r#"{{"schema_version":1,"seed":"42","capacity":"{}","line_size":{line_size},"slot_count":1,"counter_limit":"{limit}","initial_hex":"{initial}","events":[{}]}}"#,
         initial.len() / 2, events.join(",")
     )).unwrap()
 }
@@ -767,6 +772,89 @@ fn reformat_write_invalidates_the_ninth_line_before_forwarding() {
 }
 
 #[test]
+fn d01_late_write_after_flush_invalidates_a_new_hit_or_fill() {
+    // E88AFEA82B: after the end marker, WRITEs 7 and 9 hit disjoint ranges of
+    // partition line 1194 (16 KiB) on either side of FLUSH 8. Rebase that line
+    // to zero. Only the ranges, order and successful WRITEs come from P04.
+    // The payloads, persistence step and intervening cache work are synthetic.
+    const BLOCK: u64 = 4096;
+    const LINE: usize = 16384;
+    let initial = "41".repeat(LINE);
+    let first = "42".repeat(BLOCK as usize);
+    let last = "43".repeat(BLOCK as usize);
+    let expected = format!("{last}{}{first}", "41".repeat(BLOCK as usize));
+
+    for hit in [true, false] {
+        let mut events = vec![
+            write(7, 2 * BLOCK, &first, false),
+            io(7, 7, "origin_write"),
+            transfer(7, 0, BLOCK),
+            complete(7, "ok", BLOCK),
+            mutation_commit(7, 7),
+            control("flush_submit", 8),
+            io(8, 8, "origin_flush"),
+            persist(7, 0, BLOCK),
+            complete(8, "ok", 0),
+            mutation_commit(8, 8),
+        ];
+        let warmup = warm(0, LINE as u64);
+        // Start from the post-flush snapshot. In the fill case leave the
+        // completed origin read available for a delayed physical cache write.
+        events.extend_from_slice(&warmup[..5]);
+        if hit {
+            events.extend_from_slice(&warmup[5..]);
+            events.extend([
+                cache_visible(true),
+                read(2, 0, 3 * BLOCK),
+                cache_io(3, 2, None),
+                transfer(3, 0, 3 * BLOCK),
+            ]);
+        }
+        events.extend([
+            write(9, 0, &last, false),
+            cache_visible(false),
+            io(9, 9, "origin_write"),
+            transfer(9, 0, BLOCK),
+            complete(9, "ok", BLOCK),
+            mutation_commit(9, 9),
+        ]);
+        if hit {
+            events.extend([complete(3, "ok", 3 * BLOCK), commit(2, 3)]);
+        } else {
+            events.extend_from_slice(&warmup[5..]);
+        }
+        let stale = events.len() - 1;
+        events.push(cache_visible(false));
+        if !hit {
+            events.push(read(2, 0, 3 * BLOCK));
+        }
+        events.extend([
+            io(4, 2, "origin_read"),
+            transfer(4, 0, 3 * BLOCK),
+            complete(4, "ok", 3 * BLOCK),
+            commit(2, 4),
+            assert_read(2, &expected, &"1".repeat(3 * BLOCK as usize)),
+        ]);
+        let input = trace_options(&initial, &events, u64::MAX, LINE);
+        let result = run_trace(&input);
+        assert_eq!(
+            result.evidence().outcome,
+            Outcome::Passed,
+            "hit={hit}: {:?}",
+            result.evidence()
+        );
+        assert_eq!(result.evidence().terminal, Terminal::Drained);
+        assert_eq!(result.decision(stale), Some(Decision::Rejected));
+        if !hit {
+            let bad = run_trace_with_fault(&input, Fault::StaleFill);
+            let failure = bad.evidence().violation.as_ref().unwrap();
+            assert_eq!(failure.code, ViolationCode::StalePublication);
+            assert_eq!(failure.event_index, stale as u64);
+        }
+    }
+}
+
+#[test]
 fn writer_count_not_boolean_and_failed_partial_write_does_not_restore_visibility() {
     let mut events = warm(0, 2);
     events.extend([
@@ -888,7 +976,7 @@ fn counter_exhaustion_never_wraps_and_origin_passthrough_stays_available() {
         resume(),
         origin("42", "1"),
     ]);
-    let r = run_trace(&trace_options("41", &events, 1));
+    let r = run_trace(&trace_options("41", &events, 1, 4096));
     assert_eq!(r.evidence().violation, None);
     assert_eq!(r.decision(5), Some(Decision::Rejected));
     assert_eq!(r.decision(7), Some(Decision::Rejected));

@@ -121,6 +121,19 @@ target\release\examples\d01_layout.exe --file-window 7905280 7921664 6914048 655
 
 64 MiB内の連続した旧データ範囲一つと、別ファイルに置いた4 KiBマーカー二つを使う。各値は4 KiB境界に合わせる。`file_window.overlapping_write_ids` には失敗完了やマーカー外も含め、旧範囲と一部でも重なる全WRITEのIDを残す。空の一覧から割当解除や媒体の無変更を判定しない。区画試験の引数なしの動作は維持している。
 
+<a id="d01-file-lines"></a>
+### 同じ試行のファイル割当と区画から失効範囲を照合する
+
+`--file-window` の後に `--partition-window` と区画の開始・長さを追加すると、指定データと全WRITEの両方を区画相対のラインに換算できる。次は[以前の通常ファイルのゼロ化](../../docs/evidence/P04.md#dec-late-writes)（e88afea82b）の原本に限る。
+
+```bat
+target\release\examples\d01_layout.exe --file-window 7905280 7921664 6914048 4096 --partition-window 1048576 65011712 < collector.stdout.bin
+```
+
+指定データは区画に完全に収まる必要がある。マーカーはデータ範囲と重ねない。ファイル内のマーカーは区画内でもよい。区画だけを指定する従来の形式では、予約済みの二つのREAD位置と区画を分離する条件を維持する。
+
+`file_window.partition_relative.line_spans` は指定データ、各WRITEの `partition.intersection.line_spans` は要求範囲に対応する。バイト範囲が隣接していても同じラインを共有し得る。`overlapping_write_ids` はバイト単位の重なりだけを示す。別範囲のWRITE、マーカーをまたぐ要求、終了後の要求、未分類の制御も `pairs` で確認する。履歴の終端と有効範囲を区別し、失効や処理の因果関係をこの出力だけで認定しない。
+
 ## 証拠matrixの埋め方
 
 [coverage](../../docs/contracts/io-coverage.md)の各行ごとに、workload API/handle type、期待される候補経路、実測filter/stack、range translation、forward/completion、欠落counter、rollback結果を記録する。buffered/paging/raw、DSM、zero/offload、ATA/SCSI/protocol、layout/format、BypassIO、lifecycle、no-target/OS diskを省略しない。

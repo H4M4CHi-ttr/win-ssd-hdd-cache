@@ -1,6 +1,6 @@
 # D01 NTFS pre-operation veto experiment
 
-**Isolated test guest only.** The [first run](../../docs/evidence/P04.md#dec-veto-first) reached a verified load and stopped before manual attachment. The [second run](../../docs/evidence/P04.md#dec-veto-89f5cd2d) recorded four pre-forward denials. Its whole-window verdict stayed on hold. See [ADR-021](../../docs/adr/0021-d01-ntfs-veto-experiment.md). This experiment deliberately denies two requests. It is separate from the [observation-only P04](../stack-trace/README.md). Neither the source nor any host test is authority to install, sign, load or run a driver.
+**Isolated test guest only.** The [first run](../../docs/evidence/P04.md#dec-veto-first) reached a verified load and stopped before manual attachment. The [second run](../../docs/evidence/P04.md#dec-veto-89f5cd2d) recorded four pre-forward denials. Its whole-window verdict stayed on hold. See [ADR-021](../../docs/adr/0021-d01-ntfs-veto-experiment.md). This experiment deliberately denies two requests. It is separate from the [observation-only P04](../stack-trace/README.md). Neither the source nor any host test is authority to install, sign, load or run a driver. The [third run](../../docs/evidence/P04.md#dec-hold-eb2e6753) and [fourth run](../../docs/evidence/P04.md#dec-cancel-9cef6af8) used a separate [one-query version](hold-v2/README.md). The synchronous source in this directory keeps its original identity.
 
 ## Exact scope and ownership
 
@@ -44,3 +44,16 @@ powershell.exe -NoProfile -NonInteractive -File .\experiments\d01-ntfs-veto\test
 ```
 
 [TrialImageRead.cs](TrialImageRead.cs) scans the complete report, one event at a time. It requires a single matching Image/Load filename, an exact provider and opcode, and explicit zero lost-event and lost-buffer counts. The caller still checks the exact image path, held file identity and SHA-256. Unknown targets, conflicting evidence, malformed or oversized reports and a second matching basename at any path must stop admission. This check reduces time spent reading XML inside the existing watchdog interval. It cannot demonstrate attachment or rejection.
+
+<a id="pending-host"></a>
+## Pending Windows operations without a driver
+
+Run `python -I -B experiments/d01-ntfs-veto/check_pending.py` from an x64 Visual Studio developer shell with a local NTFS temporary directory. The [runner](check_pending.py) uses the existing Windows SDK. Each child gets a fresh directory and a deadline. [The child](pending.c) opens only newly created test objects. No volume handle, FSCTL, driver or VM is required.
+
+An exclusive byte-range lock on a disposable zero-length file keeps a second [LockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex) pending on another opening. Two independent directory notifications must finish before the holder unlocks. One is cancelled, the other receives a single file creation. The program checks both orders. A third case cancels the queued lock itself. Each operation has a distinct event and OVERLAPPED. [CancelIoEx](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex) never counts as retirement. A failed [completion-port dequeue](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-getqueuedcompletionstatus) with a matching pointer is a terminal error. A timeout without a packet is not.
+
+The lock has already reached NTFS. Only the follow-up metadata query is withheld by the caller. The independent lock check must see a conflicting lock after grant and no conflict after cancellation. Timestamps describe observations on the calling thread. They do not measure device completion or prove kernel-level interception. See [the Windows evidence](../../docs/evidence/P04.md#dec-pending-host).
+
+The same runner also checks a separate stop during a 4 KiB read on a fresh delete-on-close NTFS file. A second opening has a pending exclusive byte lock immediately beyond the data. The test waits for a READ signal before stopping admission in the two discard cases. A matched READ completion alone cannot authorize the write. The caller must discard the uncommitted sample and collect the cancellation terminal for the independent lock, in either order. In the third case a result committed before the stop remains an immutable snapshot.
+
+On Windows, all three READ submissions returned 997 and all three lock cancellations completed with 995. The two fallback reads returned the new pattern and the committed snapshot retained the old pattern. The test deliberately delays result disposition in user mode. It does not establish an outstanding physical READ at the stop, an SSD lease, or a product driver barrier.
