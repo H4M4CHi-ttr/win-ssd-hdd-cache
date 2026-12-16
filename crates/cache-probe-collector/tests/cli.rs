@@ -62,6 +62,15 @@ fn usage_never_collects() {
         vec!["collect", "--experimental-live", "--duration-ms", "01"],
         vec!["collect", "--experimental-live", "--duration-ms", "0"],
         vec!["collect", "--experimental-live", "--duration-ms", "30001"],
+        vec!["collect", "--stream-begin", "--duration-ms", "1"],
+        vec![
+            "collect",
+            "--experimental-live",
+            "--duration-ms",
+            "1",
+            "--stream-begin",
+            "--stream-begin",
+        ],
     ] {
         fixed(run(&args), 2, "PROBE_USAGE");
     }
@@ -78,6 +87,17 @@ fn usage_never_collects() {
 #[cfg(any(not(windows), not(feature = "experimental-live")))]
 #[test]
 fn live_disabled_before_platform_calls() {
+    fixed(
+        run(&[
+            "collect",
+            "--experimental-live",
+            "--duration-ms",
+            "1",
+            "--stream-begin",
+        ]),
+        2,
+        "PROBE_LIVE_DISABLED",
+    );
     fixed(
         run(&["collect", "--experimental-live", "--duration-ms", "1"]),
         2,

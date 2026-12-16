@@ -161,6 +161,44 @@ fn detects_live_reuse(input: &str, bind_index: u64) {
 }
 
 #[test]
+fn shared_reads_block_reuse_and_resume_until_the_last_terminal() {
+    let input = include_str!("../../../tests/fixtures/portable-lifetime/shared-read-drain.json");
+    detects_live_reuse(input, 30);
+    // One publication and two admitted hits. Both committed reads use the origin.
+    let r = reference(input, 306, 44, 3, 3, 3);
+    for index in [10, 12, 22, 27, 32, 38, 39, 40] {
+        assert_eq!(r.decision(index), Some(Decision::Accepted), "{index}");
+    }
+    for index in [30, 31, 33] {
+        assert_eq!(r.decision(index), Some(Decision::Pending), "{index}");
+    }
+    for request in [2, 4] {
+        read_result(&r, request, IoStatus::Ok, b"B");
+    }
+
+    // Isolate cancellation from session shutdown. Reverse the two child outcomes
+    // as well, so a check that considers only the first slot reader cannot pass.
+    let mut active: serde_json::Value = serde_json::from_str(input).unwrap();
+    let events = active["events"].as_array_mut().unwrap();
+    events[29]["io"] = "6".into();
+    events[38]["request"] = "2".into();
+    for index in [34, 35] {
+        events[index]["io"] = "3".into();
+    }
+    for index in [40, 31, 28] {
+        events.remove(index); // both resumes and the epoch change
+    }
+    let active = active.to_string();
+    detects_live_reuse(&active, 29);
+    let r = reference(&active, 306, 41, 3, 3, 3);
+    assert_eq!(r.decision(29), Some(Decision::Pending));
+    assert_eq!(r.decision(30), Some(Decision::Pending));
+    assert_eq!(r.decision(31), Some(Decision::Accepted));
+    assert_eq!(r.decision(36), Some(Decision::Accepted));
+    assert_eq!(r.decision(37), Some(Decision::Accepted));
+}
+
+#[test]
 fn same_cancel_fixture_detects_live_lease_reuse_before_any_assertion() {
     detects_live_reuse(CANCEL, 8);
 }

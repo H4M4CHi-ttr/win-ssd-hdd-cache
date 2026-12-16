@@ -274,6 +274,388 @@ static void observer_stopped_release_only(void)
     expect(stats().active_contexts==0 && stats().attempted==0 && h_remove_holds(&extension()->RemoveLock)==1);
     h_complete_lower(value); expect(stats().attempted==0 && h_remove_holds(&extension()->RemoveLock)==0); finish_fixture();
 }
+/* BEGIN and ordinary dispatch must agree on the same side of the cut.
+ * Keep the old interleaving: pause after releasing StateLock, before forwarding. */
+static void boundary_marker(ULONG offset)
+{
+    HLowerPlan plan = {0, STATUS_SUCCESS, STATUS_SUCCESS, 4096, FALSE, FALSE, DISPATCH_LEVEL};
+    PIRP marker = request(IRP_MJ_READ, 0);
+    marker->Stack[0].Parameters.Read.ByteOffset.QuadPart = offset;
+    marker->Stack[0].Parameters.Read.Length = 4096;
+    h_plan(marker, plan);
+    expect(h_dispatch(h_fdo(), marker) == STATUS_SUCCESS);
+    expect(h_result(marker).completed == 1 && h_result(marker).information == 4096);
+}
+
+/* A dispatch can hold removal protection before the final marker and
+ * still lose the recorder lock to STOP. Sealed is not a storage barrier. */
+static void stop_selection_boundary(void)
+{
+    enum { NONE, LATE, INSIDE };
+    UCHAR reference[1152] = {0};
+    for (int mode = NONE; mode <= INSIDE; ++mode) {
+        Job writer = {0};
+        P04HostThread *thread = NULL;
+        start_fixture(); attach(); start(); create_a();
+        CommandResult begin = command(0x8337e000u, 1);
+        expect(begin.returned == STATUS_SUCCESS && begin.result.information == 144);
+        boundary_marker(56u << 20);
+        PIRP tail = request(IRP_MJ_READ, 0);
+        h_plan(tail, delayed(STATUS_SUCCESS));
+        expect(h_dispatch(h_fdo(), tail) == STATUS_PENDING);
+        if (mode != NONE) {
+            writer.device = h_fdo(); writer.label = 1;
+            writer.irp = request(IRP_MJ_WRITE, 0);
+            writer.irp->Stack[0].Parameters.Write.ByteOffset.QuadPart = 1u << 20;
+            writer.irp->Stack[0].Parameters.Write.Length = 4096;
+            HLowerPlan plan = delayed(STATUS_SUCCESS);
+            plan.information = 4096;
+            h_plan(writer.irp, plan);
+            h_gate_arm(H_SPIN_ACQUIRE_BEFORE, &extension()->StateLock, 1);
+            thread = p04_host_thread_start(job_dispatch, &writer);
+            h_gate_wait();
+            expect(h_remove_holds(&extension()->RemoveLock) == 2);
+            expect(!h_count_operation(H_FORWARD, writer.irp));
+            if (mode == INSIDE) {
+                h_gate_release(); p04_host_thread_join(thread);
+                h_complete_lower(writer.irp);
+            }
+        }
+        boundary_marker(60u << 20);
+        CommandResult first = command(0x8337e008u, 2);
+        expect(first.returned == STATUS_SUCCESS);
+        expect(first.result.information == (mode == INSIDE ? 816u : 624u));
+        CommandResult stop = command(0x8337e00cu, 3);
+        expect(stop.returned == STATUS_SUCCESS && stop.result.information == 144);
+        expect(stats().observer_state == WIN_CACHE_P04_STOPPING && stats().active_contexts == 1);
+        if (mode == LATE) {
+            h_gate_release(); p04_host_thread_join(thread);
+            expect(h_remove_holds(&extension()->RemoveLock) == 2 && stats().active_contexts == 1);
+            h_complete_lower(writer.irp);
+            expect(stats().observer_state == WIN_CACHE_P04_STOPPING);
+        }
+        if (mode != NONE) {
+            expect(writer.result == STATUS_PENDING && h_count_operation(H_FORWARD, writer.irp) == 1);
+            HResult result = h_result(writer.irp);
+            expect(result.completed == 1 && result.status == STATUS_SUCCESS && result.information == 4096);
+        }
+        h_complete_lower(tail);
+        CommandResult last = command(0x8337e008u, 4);
+        expect(last.returned == STATUS_SUCCESS && last.result.information == 240);
+        WinCacheP04Stats s = stats();
+        expect(s.observer_state == WIN_CACHE_P04_SEALED && !s.skipped && !s.dropped && !s.fault_mask);
+        expect(!s.active_contexts && !s.queued_records && !h_remove_holds(&extension()->RemoveLock));
+        if (mode == INSIDE) {
+            expect(s.attempted == 8 && get32(first.bytes + 144 + 3 * 96 + 24) == IRP_MJ_WRITE);
+        } else {
+            UCHAR all[sizeof(reference)];
+            expect(s.attempted == 6);
+            memcpy(all, begin.bytes, 144);
+            memcpy(all + 144, first.bytes, 624);
+            memcpy(all + 768, stop.bytes, 144);
+            memcpy(all + 912, last.bytes, 240);
+            if (mode == NONE) memcpy(reference, all, sizeof(all));
+            else expect(!memcmp(reference, all, sizeof(all)));
+        }
+        finish_fixture();
+    }
+}
+
+static void expect_begin_blocked(void)
+{
+    CommandResult b = command(0x8337e000u, 1);
+    WinCacheP04Stats s = stats();
+    h_expect(b.returned == STATUS_DEVICE_NOT_READY, "begin_accepted_before_prior_completion");
+    expect(b.result.completed == 1 && b.result.information == 0);
+    expect(s.observer_state == WIN_CACHE_P04_UNARMED && s.session_id == 0);
+    expect(!s.active_contexts && !s.attempted && !s.queued_records);
+    expect(!extension()->LastCallId && !((P04ControlExtension *)h_cdo()->DeviceExtension)->Owner);
+}
+
+static void begin_boundary_write_visibility(void)
+{
+    Job write = {0};
+    start_fixture(); attach(); start(); create_a();
+    write.irp = request(IRP_MJ_WRITE, 0);
+    write.label = 1;
+    write.device = h_fdo();
+    h_plan(write.irp, delayed(STATUS_SUCCESS));
+    h_gate_arm(H_SPIN_RELEASE, &extension()->StateLock, write.label);
+    P04HostThread *writer = p04_host_thread_start(job_dispatch, &write);
+    h_gate_wait();
+    expect(!h_count_operation(H_FORWARD, write.irp));
+    expect(h_remove_holds(&extension()->RemoveLock) == 1);
+    expect_begin_blocked();
+    h_gate_release();
+    p04_host_thread_join(writer);
+    expect(write.result == STATUS_PENDING && h_count_operation(H_FORWARD, write.irp) == 1);
+    expect_begin_blocked();
+    h_complete_lower(write.irp);
+    expect(h_result(write.irp).completed == 1 && h_result(write.irp).marked == 1);
+    expect(!h_remove_holds(&extension()->RemoveLock));
+
+    /* The rejected command consumed no session, owner or call ID. */
+    close_a(); create_b();
+    CommandResult begin = command_for(&file_b, 0x8337e000u, 1);
+    expect(begin.returned == STATUS_SUCCESS && begin.result.information == 144);
+    boundary_marker(56u << 20);
+    PIRP tracked = request(IRP_MJ_WRITE, 0);
+    h_plan(tracked, delayed(STATUS_SUCCESS));
+    expect(h_dispatch(h_fdo(), tracked) == STATUS_PENDING && stats().active_contexts == 1);
+    h_complete_lower(tracked);
+    boundary_marker(60u << 20);
+    CommandResult drain = command_for(&file_b, 0x8337e008u, 2);
+    CommandResult stop = command_for(&file_b, 0x8337e00cu, 3);
+    WinCacheP04Stats s = stats();
+    expect(drain.returned == STATUS_SUCCESS && drain.result.information == 720);
+    expect(get32(drain.bytes + 144 + 2 * 96 + 24) == IRP_MJ_WRITE);
+    expect(stop.returned == STATUS_SUCCESS && stop.result.information == 144);
+    expect(s.observer_state == WIN_CACHE_P04_SEALED && s.known_mask == 7);
+    expect(s.attempted == 6 && s.popped == 6 && !s.active_contexts && !s.queued_records);
+    expect(!s.dropped && !s.skipped && !s.fault_mask);
+    finish_fixture();
+}
+
+/* No command is sent to a disk. The fake lower entry receives the request
+ * only after we have sampled what this position can observe before forwarding. */
+/* The two requests are independent. A WRITE completing inside a GROW
+ * record pair need not have been generated by that control. */
+static void grow_submit_order_is_not_forward_order(void)
+{
+    enum { DRAIN_BYTES = 144 + 8 * 96 };
+    UCHAR reference[DRAIN_BYTES + 2 * 144] = {0};
+    for (int pause = 0; pause < 2; ++pause) {
+        Job grow = {0};
+        UCHAR input[16] = {1};
+        P04HostThread *thread = NULL;
+        HLowerPlan plan = delayed(STATUS_SUCCESS);
+        start_fixture(); attach(); start(); create_a();
+        CommandResult begin = command(0x8337e000u, 1);
+        expect(begin.returned == STATUS_SUCCESS && begin.result.information == 144);
+        boundary_marker(56u << 20);
+        grow.label = 1; grow.device = h_fdo();
+        grow.irp = request(IRP_MJ_DEVICE_CONTROL, 0);
+        put64(input + 8, 1048576);
+        grow.irp->AssociatedIrp.SystemBuffer = input;
+        grow.irp->Stack[0].Parameters.DeviceIoControl.IoControlCode = 0x0007c0d0u;
+        grow.irp->Stack[0].Parameters.DeviceIoControl.InputBufferLength = sizeof(input);
+        plan.information = 0;
+        h_plan(grow.irp, plan);
+        if (pause) {
+            h_gate_arm(H_SPIN_RELEASE, &extension()->StateLock, grow.label);
+            thread = p04_host_thread_start(job_dispatch, &grow);
+            h_gate_wait();
+        } else {
+            grow.result = h_dispatch(grow.device, grow.irp);
+        }
+        expect(h_count_operation(H_FORWARD, grow.irp) == (pause ? 0u : 1u));
+        PIRP write = request(IRP_MJ_WRITE, 0);
+        write->Stack[0].Parameters.Write.ByteOffset.QuadPart = 0;
+        h_plan(write, delayed(STATUS_SUCCESS));
+        expect(h_dispatch(h_fdo(), write) == STATUS_PENDING);
+        h_complete_lower(write);
+        expect(h_count_operation(H_FORWARD, write) == 1 && h_result(write).completed == 1);
+        expect(h_count_operation(H_FORWARD, grow.irp) == (pause ? 0u : 1u));
+        if (pause) {
+            h_gate_release();
+            p04_host_thread_join(thread);
+        }
+        expect(grow.result == STATUS_PENDING && h_count_operation(H_FORWARD, grow.irp) == 1);
+        h_complete_lower(grow.irp);
+        boundary_marker(60u << 20);
+        CommandResult drain = command(0x8337e008u, 2);
+        CommandResult stop = command(0x8337e00cu, 3);
+        expect(drain.returned == STATUS_SUCCESS && drain.result.information == DRAIN_BYTES);
+        expect(stop.returned == STATUS_SUCCESS && stop.result.information == 144);
+        const UCHAR *r = drain.bytes + 144 + 2 * 96;
+        expect(get32(r + 44) == 0x0007c0d0u && get32(r + 96 + 24) == IRP_MJ_WRITE);
+        expect(get64(r + 8) == get64(r + 3 * 96 + 8));
+        expect(get64(r + 96 + 8) == get64(r + 2 * 96 + 8));
+        WinCacheP04Stats s = stats();
+        expect(s.observer_state == WIN_CACHE_P04_SEALED && !s.fault_mask && !s.skipped && !s.dropped);
+        UCHAR bytes[sizeof(reference)];
+        memcpy(bytes, begin.bytes, 144);
+        memcpy(bytes + 144, drain.bytes, DRAIN_BYTES);
+        memcpy(bytes + 144 + DRAIN_BYTES, stop.bytes, 144);
+        if (pause) expect(!memcmp(bytes, reference, sizeof(bytes)));
+        else memcpy(reference, bytes, sizeof(bytes));
+        finish_fixture();
+    }
+}
+
+static void grow_code_before_lower_call(void)
+{
+    UCHAR first[96] = {0};
+    for (unsigned delta = 1; delta <= 2; ++delta) {
+        UCHAR input[16] = {0}, copy[16];
+        Job job = {0};
+        running_fixture();
+        put32(input, 1); /* synthetic partition 1 */
+        put64(input + 8, (ULONGLONG)delta << 20);
+        memcpy(copy, input, sizeof(copy));
+        job.label = 1;
+        job.device = h_fdo();
+        job.irp = request(IRP_MJ_DEVICE_CONTROL, 0);
+        job.irp->AssociatedIrp.SystemBuffer = input;
+        job.irp->Stack[0].Parameters.DeviceIoControl.IoControlCode = 0x0007c0d0u;
+        job.irp->Stack[0].Parameters.DeviceIoControl.InputBufferLength = sizeof(input);
+        HLowerPlan plan = delayed(STATUS_SUCCESS);
+        plan.information = 0;
+        h_plan(job.irp, plan);
+        h_gate_arm(H_SPIN_RELEASE, &extension()->StateLock, job.label);
+        P04HostThread *thread = p04_host_thread_start(job_dispatch, &job);
+        h_gate_wait();
+        CommandResult submit = command(0x8337e008u, 2);
+        expect(submit.returned == STATUS_SUCCESS && submit.result.information == 240);
+        expect(!h_count_operation(H_FORWARD, job.irp) && stats().active_contexts == 1);
+        const UCHAR *r = submit.bytes + 144;
+        expect(get32(r + 16) == 1 && get32(r + 24) == IRP_MJ_DEVICE_CONTROL);
+        expect(get32(r + 28) == 0 && get32(r + 36) == 1 && get32(r + 44) == 0x0007c0d0u);
+        expect(!get32(r + 40) && !get64(r + 48) && !get64(r + 56));
+        if (delta == 1) memcpy(first, r, sizeof(first));
+        else expect(!memcmp(first, r, sizeof(first)));
+        h_gate_release();
+        p04_host_thread_join(thread);
+        expect(job.result == STATUS_PENDING && h_count_operation(H_FORWARD, job.irp) == 1);
+        h_complete_lower(job.irp);
+        expect(!memcmp(copy, input, sizeof(input)));
+        CommandResult done = command(0x8337e008u, 3);
+        expect(done.returned == STATUS_SUCCESS && done.result.information == 240);
+        expect(get32(done.bytes + 160) == 2 && get64(done.bytes + 152) == get64(r + 8));
+        expect(command(0x8337e00cu, 4).returned == STATUS_SUCCESS);
+        expect(stats().observer_state == WIN_CACHE_P04_SEALED && !stats().fault_mask);
+        finish_fixture();
+    }
+}
+
+static void begin_wins_before_dispatch_selection(void)
+{
+    Job job = {0};
+    start_fixture(); attach(); start(); create_a();
+    job.irp = request(IRP_MJ_WRITE, 0);
+    job.device = h_fdo();
+    job.label = 1;
+    h_plan(job.irp, delayed(STATUS_SUCCESS));
+    h_gate_arm(H_SPIN_ACQUIRE_BEFORE, &extension()->StateLock, job.label);
+    P04HostThread *thread = p04_host_thread_start(job_dispatch, &job);
+    h_gate_wait();
+    expect(h_remove_holds(&extension()->RemoveLock) == 1);
+    expect(!h_count_operation(H_FORWARD, job.irp));
+    expect(command(0x8337e000u, 1).returned == STATUS_SUCCESS);
+    h_gate_release();
+    p04_host_thread_join(thread);
+    expect(job.result == STATUS_PENDING && h_count_operation(H_FORWARD, job.irp) == 1);
+    expect(stats().active_contexts == 1 && extension()->BeforeBegin == 0);
+    expect(command(0x8337e00cu, 2).returned == STATUS_SUCCESS);
+    expect(stats().observer_state == WIN_CACHE_P04_STOPPING);
+    h_complete_lower(job.irp);
+    CommandResult drain = command(0x8337e008u, 3);
+    expect(drain.returned == STATUS_SUCCESS && drain.result.information == 336);
+    expect(get32(drain.bytes + 144 + 24) == IRP_MJ_WRITE);
+    expect(get64(drain.bytes + 152) == get64(drain.bytes + 248));
+    expect(get64(drain.bytes + 312) == 512 && stats().observer_state == WIN_CACHE_P04_SEALED);
+    expect(!stats().active_contexts && !h_remove_holds(&extension()->RemoveLock));
+    finish_fixture();
+}
+
+static void begin_waits_for_every_earlier_dispatch(void)
+{
+    const UCHAR major[] = { IRP_MJ_READ, IRP_MJ_WRITE, IRP_MJ_DEVICE_CONTROL,
+                            IRP_MJ_INTERNAL_DEVICE_CONTROL, IRP_MJ_FLUSH_BUFFERS };
+    const NTSTATUS outcome[] = { STATUS_SUCCESS, STATUS_CANCELLED, STATUS_UNSUCCESSFUL };
+    for (unsigned i = 0; i < sizeof(major); ++i) {
+        for (unsigned j = 0; j < sizeof(outcome)/sizeof(outcome[0]); ++j) {
+            for (unsigned first = 0; first < 2; ++first) {
+                start_fixture(); attach(); start(); create_a();
+                PIRP earlier[] = {request(major[i], 0), request(IRP_MJ_WRITE, 0)};
+                HLowerPlan plan = delayed(outcome[j]);
+                plan.cancel = (BOOLEAN)(outcome[j] == STATUS_CANCELLED);
+                h_plan(earlier[0], plan);
+                h_plan(earlier[1], delayed(STATUS_SUCCESS));
+                for (unsigned k = 0; k < 2; ++k)
+                    expect(h_dispatch(h_fdo(), earlier[k]) == STATUS_PENDING);
+                expect_begin_blocked();
+                /* Neither a power completion nor one ordinary completion
+                 * retires both outstanding requests. */
+                expect(h_dispatch(h_fdo(), request(IRP_MJ_POWER, 0)) == STATUS_SUCCESS);
+                h_complete_lower(earlier[first]);
+                expect_begin_blocked();
+                h_complete_lower(earlier[1 - first]);
+                for (unsigned k = 0; k < 2; ++k) {
+                    HResult r = h_result(earlier[k]);
+                    expect(r.completed == 1 && r.forwarded == 1 && r.marked == 1);
+                    expect(r.status == (k ? STATUS_SUCCESS : outcome[j]) && r.information == 512);
+                }
+                expect(!h_remove_holds(&extension()->RemoveLock));
+                expect(command(0x8337e000u, 1).returned == STATUS_SUCCESS);
+                finish_fixture();
+            }
+        }
+    }
+}
+
+static void begin_counter_is_independent_and_saturates(void)
+{
+    PIRP a[WIN_CACHE_P04_CONTEXTS + 1];
+    start_fixture(); attach(); start(); create_a();
+    for (unsigned i = 0; i <= WIN_CACHE_P04_CONTEXTS; ++i) {
+        a[i] = request(IRP_MJ_WRITE, 0);
+        h_plan(a[i], delayed(STATUS_SUCCESS));
+        expect(h_dispatch(h_fdo(), a[i]) == STATUS_PENDING);
+    }
+    expect_begin_blocked();
+    for (unsigned i = 1; i <= WIN_CACHE_P04_CONTEXTS; ++i) h_complete_lower(a[i]);
+    expect_begin_blocked();
+    h_complete_lower(a[0]);
+    expect(command(0x8337e000u, 1).returned == STATUS_SUCCESS && !stats().fault_mask);
+    finish_fixture();
+    for (int corrupt = 0; corrupt < 2; ++corrupt) {
+        start_fixture(); attach(); start(); create_a();
+        if (!corrupt) extension()->BeforeBegin = WIN_CACHE_P02_MAX_U64 - 1;
+        PIRP irp = request(IRP_MJ_WRITE, 0);
+        h_plan(irp, delayed(STATUS_SUCCESS));
+        expect(h_dispatch(h_fdo(), irp) == STATUS_PENDING);
+        if (corrupt) extension()->BeforeBegin = 0; /* forced underflow */
+        h_complete_lower(irp);
+        expect(h_result(irp).completed == 1 && h_result(irp).forwarded == 1);
+        expect(h_dispatch(h_fdo(), request(IRP_MJ_READ, 0)) == STATUS_SUCCESS);
+        expect(extension()->BeforeBegin == WIN_CACHE_P02_MAX_U64);
+        expect_begin_blocked();
+        finish_fixture();
+    }
+}
+
+static void begin_does_not_release_earlier_remove_hold(void)
+{
+    Job completing = {0}, removing = {0};
+    start_fixture(); attach(); start(); create_a();
+    PDEVICE_OBJECT target = h_fdo();
+    P04FilterExtension *ext = extension();
+    completing.irp = request(IRP_MJ_WRITE, 0);
+    completing.label = 1;
+    h_plan(completing.irp, delayed(STATUS_SUCCESS));
+    expect(h_dispatch(target, completing.irp) == STATUS_PENDING);
+    expect_begin_blocked();
+    h_gate_arm(H_SPIN_RELEASE, &ext->StateLock, 1);
+    P04HostThread *callback = p04_host_thread_start(job_complete, &completing);
+    h_gate_wait();
+    /* The lower completion has been observed. The callback has not returned. */
+    expect(command(0x8337e000u, 1).returned == STATUS_SUCCESS);
+    expect(h_remove_holds(&ext->RemoveLock) == 1 && !stats().active_contexts);
+    removing.device = target;
+    removing.irp = request(IRP_MJ_PNP, IRP_MN_REMOVE_DEVICE);
+    removing.label = 2;
+    P04HostThread *remove = p04_host_thread_start(job_dispatch, &removing);
+    h_wait_operation(H_ANDWAIT_ENTER, &ext->RemoveLock, 1);
+    expect(!h_device_freed(target) && !h_count_operation(H_DETACH, NULL));
+    h_gate_release();
+    p04_host_thread_join(callback);
+    p04_host_thread_join(remove);
+    expect(removing.result == STATUS_SUCCESS && h_device_freed(target));
+    expect(h_result(completing.irp).completed == 1 && h_result(completing.irp).marked == 1);
+    finish_fixture();
+}
+
 static void observer_ring_full_does_not_fail_original_io(void)
 {
     unsigned i; WinCacheP04Stats s;
@@ -536,15 +918,102 @@ static void control_old_close_preserves_new_owner(void)
     expect(stats().observer_state==1 && stats().fault_mask==0); finish_fixture();
 }
 
+#ifdef P04_LAB_REQUIRE_TOP
+static void top_required_on_begin(void)
+{
+    start_fixture(); attach(); start(); create_a();
+    h_set_above(1);
+    h_expect(command(0x8337e000u, 1).returned == STATUS_DEVICE_NOT_READY, "top_mismatch_accepted");
+    expect(!extension()->LastCallId && stats().observer_state == WIN_CACHE_P04_UNARMED);
+    expect(!((P04ControlExtension *)h_cdo()->DeviceExtension)->Owner);
+    expect(h_count_operation(H_TOP_RELEASE, NULL) == 1 && !h_remove_holds(&extension()->RemoveLock));
+    boundary_marker(56u << 20);
+    expect(stats().attempted == 0);
+    finish_fixture();
+
+    running_fixture();
+    expect(h_count_operation(H_TOP_RELEASE, h_fdo()) == 1);
+    h_set_above(1);
+    expect(command(0x8337e000u, 1).returned == STATUS_INVALID_DEVICE_STATE);
+    expect(command(0x8337e00cu, 2).returned == STATUS_SUCCESS);
+    expect(h_count_operation(H_TOP_SAMPLE, NULL) == 2);
+    finish_fixture();
+}
+
+static void top_sample_is_not_a_lease(void)
+{
+    start_fixture(); attach(); start(); create_a();
+    Job begin = {0};
+    UCHAR *buffer;
+    begin.device = h_cdo(); begin.label = 1;
+    begin.irp = prepare_command(&file_a, 0x8337e000u, 7, 1, 0, 48, 144, &buffer);
+    h_gate_arm(H_TOP_SAMPLE, h_fdo(), 1);
+    P04HostThread *thread = p04_host_thread_start(job_dispatch, &begin);
+    h_gate_wait();
+    h_set_above(1); /* A simulated attachment after sampling. */
+    h_gate_release();
+    p04_host_thread_join(thread);
+    expect(begin.result == STATUS_SUCCESS && h_count_operation(H_TOP_RELEASE, h_fdo()) == 1);
+    expect(command(0x8337e00cu, 2).returned == STATUS_SUCCESS);
+    finish_fixture();
+}
+
+static void top_sample_loses_owner_or_target(void)
+{
+    for (int remove = 0; remove <= 1; ++remove) {
+        start_fixture(); attach(); start(); create_a();
+        Job begin = {0}, deletion = {0};
+        UCHAR *buffer;
+        P04HostThread *other = NULL;
+        begin.device = h_cdo(); begin.label = 1;
+        begin.irp = prepare_command(&file_a, 0x8337e000u, 7, 1, 0, 48, 144, &buffer);
+        PDEVICE_OBJECT target = h_fdo();
+        h_gate_arm(H_TOP_SAMPLE, target, 1);
+        P04HostThread *thread = p04_host_thread_start(job_dispatch, &begin);
+        h_gate_wait();
+        if (remove) {
+            deletion.device = target; deletion.label = 2;
+            deletion.irp = request(IRP_MJ_PNP, IRP_MN_REMOVE_DEVICE);
+            other = p04_host_thread_start(job_dispatch, &deletion);
+            h_wait_operation(H_ANDWAIT_ENTER, &extension()->RemoveLock, 1);
+            expect(!h_device_freed(target));
+        } else {
+            expect(file_irp(&file_a, IRP_MJ_CLEANUP) == STATUS_SUCCESS);
+        }
+        h_gate_release();
+        p04_host_thread_join(thread);
+        if (remove) p04_host_thread_join(other);
+        expect(begin.result == (remove ? STATUS_DELETE_PENDING : STATUS_ACCESS_DENIED));
+        expect(h_result(begin.irp).information == 0 && h_count_operation(H_TOP_RELEASE, target) == 1);
+        expect(!((P04ControlExtension *)h_cdo()->DeviceExtension)->Owner);
+        if (remove) expect(h_device_freed(target));
+        else expect(!extension()->LastCallId && stats().observer_state == WIN_CACHE_P04_UNARMED);
+        finish_fixture();
+    }
+}
+#endif
+
 #define RUN(name) do { name(); pass(#name); } while (0)
 int main(void)
 {
+#ifdef P04_LAB_REQUIRE_TOP
+    RUN(top_required_on_begin);
+    RUN(top_sample_loses_owner_or_target);
+    RUN(top_sample_is_not_a_lease);
+#endif
     RUN(add_absent_no_attach); RUN(add_malformed_no_attach); RUN(add_mismatch_no_attach); RUN(add_exact_once);
     RUN(add_concurrent_exact_single_claim); RUN(add_create_fdo_failure); RUN(add_create_cdo_failure);
     RUN(add_link_failure); RUN(add_attach_failure); RUN(add_inline_dispatch_before_return);
     RUN(io_inline_success); RUN(io_inline_complete_pending_return); RUN(io_inline_return_after_target_freed);
     RUN(io_delayed_completion); RUN(io_cancel_and_error);
     RUN(observer_no_context_release_only); RUN(observer_stopped_release_only); RUN(observer_ring_full_does_not_fail_original_io);
+    RUN(begin_boundary_write_visibility);
+    RUN(grow_code_before_lower_call);
+    RUN(grow_submit_order_is_not_forward_order);
+    RUN(stop_selection_boundary);
+    RUN(begin_wins_before_dispatch_selection);
+    RUN(begin_waits_for_every_earlier_dispatch); RUN(begin_counter_is_independent_and_saturates);
+    RUN(begin_does_not_release_earlier_remove_hold);
     RUN(context_retire_reuse_before_old_remove_release);
     RUN(remove_waits_for_tracked_completion); RUN(remove_waits_for_unobserved_completion); RUN(active_zero_is_not_rundown);
     RUN(remove_waits_for_control_call_not_open_handle); RUN(cdo_close_after_fdo_deleted);

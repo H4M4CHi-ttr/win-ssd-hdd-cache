@@ -1,8 +1,9 @@
-"""Read-only, point-in-time PnP model check. Prints counts only."""
+"""Read-only, point-in-time PnP model check. No device identifiers in reports."""
 import argparse
 import ctypes
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -111,14 +112,61 @@ def private_target(stream):
     return identifier(first.removesuffix("\n").removesuffix("\r"))
 
 
+def private_binding(stream):
+    """One private lab binding: target instance, literal model, OS instance."""
+    if stream.isatty():
+        raise Hold("private_stdin_required")
+    fields = []
+    for _ in range(3):
+        line = stream.readline(202)
+        value = identifier(line.removesuffix("\n").removesuffix("\r"))
+        if len(value) >= 200 or value.strip() != value:
+            raise Hold("invalid_binding")
+        fields.append(value)
+    if stream.read(1) or not re.fullmatch(r"[A-Z0-9_]+\\[A-Z0-9_&.+-]+", fields[1]):
+        raise Hold("invalid_binding")
+    return tuple(fields)
+
+
+def examine_bound(snapshot, native_matches, target, model, system):
+    # A different hardware ID that happens to be unique is irrelevant to this INF.
+    before = snapshot()
+    roster, connected = before
+    if target == system or not {target, system}.issubset(connected):
+        raise Hold("target_or_os_not_distinct_and_connected")
+    if model not in roster[target][0]:
+        raise Hold("model_not_target_hardware_id")
+    if any(model in group for key, groups in roster.items() if key != target for group in groups):
+        return False
+    first = native_matches(model)
+    if target not in first:
+        raise Hold("inconsistent_native_match")
+    if before != snapshot():
+        raise Hold("disk_inventory_changed")
+    if native_matches(model) != first:
+        raise Hold("all_class_matches_changed")
+    return first == {target}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     args = parser.add_mutually_exclusive_group(required=True)
     args.add_argument("--survey", action="store_true", help="aggregate all connected disk nodes")
+    args.add_argument("--bound-stdin", action="store_true",
+                      help="three private lines: target instance, literal lab model, OS instance")
     args.add_argument("--target-stdin", action="store_true", help="read one independently verified instance ID from private stdin")
     options = parser.parse_args()
     try:
         query = system_query()
+        if options.bound_stdin:
+            exclusive = examine_bound(
+                lambda: read_snapshot(query),
+                lambda candidate: set(device_rows(query("/deviceid", candidate))),
+                *private_binding(sys.stdin),
+            )
+            print(json.dumps({"result": "only_bound_target_observed" if exclusive else "additional_match",
+                              "os_role_verified": False, "registration_authorized": False}))
+            return 0 if exclusive else 2
         target = private_target(sys.stdin) if options.target_stdin else None
         total, connected, selected, witnessed = examine(
             lambda: read_snapshot(query),

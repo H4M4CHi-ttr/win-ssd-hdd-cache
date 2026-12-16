@@ -43,7 +43,7 @@ pub fn emit_archive(writer: &mut impl Write, bytes: &[u8]) -> Result<(), Collect
 #[cfg(any(test, all(windows, feature = "experimental-live")))]
 pub use runtime::{
     CaptureClock, ProbeTransport, SessionError, SessionSource, TransportError, collect,
-    fresh_session,
+    collect_streamed, fresh_session,
 };
 
 #[cfg(any(test, all(windows, feature = "experimental-live")))]
@@ -101,6 +101,43 @@ mod runtime {
         session: NonZeroU64,
         duration_ms: u32,
     ) -> Result<Vec<u8>, CollectError> {
+        collect_with_begin(transport, clock, session, duration_ms, |_| Ok(()))
+    }
+
+    /// Emit the actual first frame early on explicit request. No second channel,
+    /// extra bytes, or change to the final archive. A caller must validate the
+    /// entire first frame, not just the presence of bytes on the pipe.
+    pub fn collect_streamed(
+        transport: &mut impl ProbeTransport,
+        clock: &mut impl CaptureClock,
+        session: NonZeroU64,
+        duration_ms: u32,
+        output: &mut impl std::io::Write,
+    ) -> Result<(), CollectError> {
+        let mut emitted = None;
+        let bytes = collect_with_begin(transport, clock, session, duration_ms, |builder| {
+            if let Some(prefix) = builder.begin_prefix() {
+                super::emit_archive(output, &prefix)?;
+                emitted = Some(prefix);
+            }
+            Ok(())
+        })?;
+        let tail = match &emitted {
+            Some(prefix) => bytes
+                .strip_prefix(prefix.as_slice())
+                .ok_or(CollectError::InvalidArchive)?,
+            None => &bytes[..],
+        };
+        super::emit_archive(output, tail)
+    }
+
+    pub(super) fn collect_with_begin(
+        transport: &mut impl ProbeTransport,
+        clock: &mut impl CaptureClock,
+        session: NonZeroU64,
+        duration_ms: u32,
+        on_begin: impl FnOnce(&CaptureBuilder) -> Result<(), CollectError>,
+    ) -> Result<Vec<u8>, CollectError> {
         if !(1..=30_000).contains(&duration_ms) {
             return Err(CollectError::Usage);
         }
@@ -109,6 +146,11 @@ mod runtime {
             return Err(CollectError::DeviceUnavailable);
         }
         let start = clock.elapsed_ms();
+        if let Err(error) = on_begin(&builder) {
+            // The observer has started, but output failed. Never resume writing.
+            exchange(&mut builder, transport, Command::Stop, 0);
+            return Err(error);
+        }
         while clock.elapsed_ms().saturating_sub(start) < u64::from(duration_ms) {
             if !builder.normal_draining_allowed() {
                 break;
@@ -289,6 +331,138 @@ mod tests {
         );
         assert!(transport.rows.is_empty());
     }
+    #[test]
+    fn streamed_begin_is_visible_before_drain_and_never_repeated() {
+        use std::cell::RefCell;
+        struct Seen<'a>(&'a RefCell<Vec<u8>>);
+        impl Write for Seen<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Checked<'a>(Script, &'a RefCell<Vec<u8>>);
+        impl ProbeTransport for Checked<'_> {
+            fn exchange(&mut self, request: Request) -> Result<Vec<u8>, TransportError> {
+                let count = if request.command() == Command::Begin {
+                    0
+                } else {
+                    208
+                };
+                assert_eq!(self.1.borrow().as_slice(), &literal()[..count]);
+                self.0.exchange(request)
+            }
+        }
+        let captured = RefCell::new(Vec::new());
+        let script = || {
+            scripted(vec![
+                (Command::Begin, 1, 0, Ok(empty(Command::Begin, 1, 1, 0))),
+                (Command::Drain, 2, 16, Ok(empty(Command::Drain, 2, 1, 0))),
+                (Command::Stop, 3, 0, Ok(empty(Command::Stop, 3, 3, 0))),
+            ])
+        };
+        let normal = collect(&mut script(), &mut Clock(0), session(), 1).unwrap();
+        let mut t = Checked(script(), &captured);
+        collect_streamed(&mut t, &mut Clock(0), session(), 1, &mut Seen(&captured)).unwrap();
+        assert!(t.0.rows.is_empty());
+        assert_eq!(captured.into_inner(), normal);
+    }
+
+    #[test]
+    fn streamed_begin_rejection_does_not_signal_or_retry() {
+        for response in [Err(TransportError), Ok(vec![0; 144])] {
+            let mut t = scripted(vec![(Command::Begin, 1, 0, response)]);
+            let mut bytes = Vec::new();
+            assert_eq!(
+                collect_streamed(&mut t, &mut Clock(0), session(), 1, &mut bytes),
+                Err(CollectError::DeviceUnavailable)
+            );
+            assert!(bytes.is_empty() && t.rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn unclean_begin_is_preserved_but_not_published_early() {
+        let mut t = scripted(vec![
+            (Command::Begin, 1, 0, Ok(empty(Command::Begin, 1, 1, 1))),
+            (Command::Stop, 2, 0, Ok(empty(Command::Stop, 2, 3, 0))),
+        ]);
+        let mut consulted = false;
+        let bytes = runtime::collect_with_begin(&mut t, &mut Clock(0), session(), 1, |builder| {
+            consulted = true;
+            assert!(builder.begin_prefix().is_none());
+            Ok(())
+        })
+        .unwrap();
+        assert!(consulted && t.rows.is_empty());
+        assert_eq!(decode_archive(&bytes).unwrap().frames().len(), 2);
+        assert!(!audit_archive(&bytes).unwrap().retained_records_reconciled());
+    }
+
+    #[test]
+    fn failed_drain_after_signal_keeps_incomplete_history_once() {
+        let script = || {
+            scripted(vec![
+                (Command::Begin, 1, 0, Ok(empty(Command::Begin, 1, 1, 0))),
+                (Command::Drain, 2, 16, Err(TransportError)),
+                (Command::Stop, 3, 0, Ok(empty(Command::Stop, 3, 3, 0))),
+            ])
+        };
+        let normal = collect(&mut script(), &mut Clock(0), session(), 1).unwrap();
+        let mut output = Vec::new();
+        collect_streamed(&mut script(), &mut Clock(0), session(), 1, &mut output).unwrap();
+        assert_eq!(normal, output);
+        assert!(
+            !audit_archive(&output)
+                .unwrap()
+                .retained_records_reconciled()
+        );
+    }
+
+    #[test]
+    fn broken_begin_pipe_attempts_one_stop_and_no_drain_or_footer() {
+        let mut t = scripted(vec![
+            (Command::Begin, 1, 0, Ok(empty(Command::Begin, 1, 1, 0))),
+            (Command::Stop, 2, 0, Err(TransportError)),
+        ]);
+        let mut short = [0u8; 207];
+        assert_eq!(
+            collect_streamed(&mut t, &mut Clock(0), session(), 1, &mut &mut short[..]),
+            Err(CollectError::OutputIo)
+        );
+        assert!(t.rows.is_empty());
+        assert_eq!(short, literal()[..207]);
+    }
+
+    #[test]
+    fn full_begin_then_flush_failure_does_not_start_drain() {
+        #[derive(Default)]
+        struct Broken(Vec<u8>);
+        impl io::Write for Broken {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let mut t = scripted(vec![
+            (Command::Begin, 1, 0, Ok(empty(Command::Begin, 1, 1, 0))),
+            (Command::Stop, 2, 0, Ok(empty(Command::Stop, 2, 3, 0))),
+        ]);
+        let mut sink = Broken::default();
+        assert_eq!(
+            collect_streamed(&mut t, &mut Clock(0), session(), 1, &mut sink),
+            Err(CollectError::OutputIo)
+        );
+        assert!(t.rows.is_empty());
+        assert_eq!(sink.0, literal()[..208]);
+    }
+
     #[test]
     fn live_first_drain_failure_stops_normal_collection() {
         let mut transport = scripted(vec![

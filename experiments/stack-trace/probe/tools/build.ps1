@@ -74,6 +74,13 @@ try {
     $buildTestCount = Get-ResultCount $tapProof 'tap'
     $headerResult = Invoke-Recorded 'pwsh' @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', (Join-Path $PSScriptRoot 'test-header-paths.ps1')) 'header-path-tests.txt'
     if ($headerResult.Lines -cnotcontains 'P04_HEADER_PATH_TESTS_PASSED cases=25') { throw 'P04_HEADER_PATH_PROOF_MISSING' }
+    # Only the host stub, with no file workload or device access.
+    $claimSource = Join-Path $repository 'experiments/d01-ntfs-veto/test_flush_claim.c'
+    $claimExe = Join-Path $stage 'test-flush-claim.exe'
+    $claimObj = Join-Path $stage 'test-flush-claim.obj'
+    $null = Invoke-Recorded 'cl.exe' @('/nologo','/TC','/std:c17','/W4','/WX','/O2','/D_WIN32_WINNT=0x0A00',"/Fe:$claimExe","/Fo:$claimObj",$claimSource) 'flush-claim-compile.txt'
+    $claimResult = Invoke-Recorded $claimExe @() 'flush-claim-test.txt'
+    if ($claimResult.Lines.Count -ne 1 -or $claimResult.Lines[0] -cne 'D01_FLUSH_CLAIM_PASS') { throw 'D01_FLUSH_CLAIM_MISSING' }
     $hostResult = Invoke-Recorded 'node' @('tools/test-host.mjs', '--suite', 'all') 'host-suites.txt'
     $suiteCounts = @{}
     foreach ($suite in @('wire', 'recorder', 'driver')) {

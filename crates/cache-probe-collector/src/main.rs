@@ -11,14 +11,14 @@ use cache_probe_core::{MAX_ARCHIVE_BYTES, audit_archive, project_v2};
 use std::{ffi::OsString, io, path::PathBuf, process::ExitCode};
 
 const HELP: &str = "Experimental P04 evidence only: always unqualified.\n\
-Usage:\n  cache-probe-collector audit --input <ordinary-file>\n  cache-probe-collector project --input <ordinary-file>\n  cache-probe-collector collect --experimental-live --duration-ms <1..30000>\n\
+Usage:\n  cache-probe-collector audit --input <ordinary-file>\n  cache-probe-collector project --input <ordinary-file>\n  cache-probe-collector collect --experimental-live --duration-ms <1..30000> [--stream-begin]\n\
 Live capture requires a separately authorized lab and an experimental-live build.\n";
 
 enum Mode {
     Help,
     Audit(PathBuf),
     Project(PathBuf),
-    Collect(u32),
+    Collect(u32, bool),
 }
 
 fn parse(args: &[OsString]) -> Result<Mode, &'static str> {
@@ -33,7 +33,8 @@ fn parse(args: &[OsString]) -> Result<Mode, &'static str> {
             return Ok(Mode::Project(PathBuf::from(&args[2])));
         }
     }
-    if args.len() == 4
+    let stream = args.len() == 5 && args[4] == "--stream-begin";
+    if (args.len() == 4 || stream)
         && args[0] == "collect"
         && args[1] == "--experimental-live"
         && args[2] == "--duration-ms"
@@ -43,7 +44,7 @@ fn parse(args: &[OsString]) -> Result<Mode, &'static str> {
         && text.bytes().all(|b| b.is_ascii_digit())
         && let Ok(value @ 1..=30_000) = text.parse::<u32>()
     {
-        return Ok(Mode::Collect(value));
+        return Ok(Mode::Collect(value, stream));
     }
     Err("PROBE_USAGE")
 }
@@ -55,7 +56,7 @@ fn run(args: &[OsString]) -> Result<u8, (&'static str, u8)> {
             output(HELP.as_bytes())?;
             Ok(0)
         }
-        Mode::Collect(duration) => live(duration),
+        Mode::Collect(duration, stream) => live(duration, stream),
         Mode::Audit(ref path) | Mode::Project(ref path) => {
             let bytes =
                 input::read_input(path, MAX_ARCHIVE_BYTES).map_err(|error| match error {
@@ -79,12 +80,12 @@ fn output(bytes: &[u8]) -> Result<(), (&'static str, u8)> {
 }
 
 #[cfg(not(all(windows, feature = "experimental-live")))]
-fn live(_duration: u32) -> Result<u8, (&'static str, u8)> {
+fn live(_duration: u32, _stream: bool) -> Result<u8, (&'static str, u8)> {
     Err(("PROBE_LIVE_DISABLED", 2))
 }
 
 #[cfg(all(windows, feature = "experimental-live"))]
-fn live(duration: u32) -> Result<u8, (&'static str, u8)> {
+fn live(duration: u32, stream: bool) -> Result<u8, (&'static str, u8)> {
     // Pipe validation precedes both randomness and the fixed CDO open.
     if !win32::stdout_is_pipe() {
         return Err(("PROBE_STDOUT_PIPE_REQUIRED", 2));
@@ -92,18 +93,28 @@ fn live(duration: u32) -> Result<u8, (&'static str, u8)> {
     let session =
         capture::fresh_session(&mut win32::SystemRng).map_err(|error| (error.code(), 2))?;
     let mut device = win32::Device::open().map_err(|_| ("PROBE_DEVICE_UNAVAILABLE", 3))?;
-    let bytes = capture::collect(&mut device, &mut win32::Clock::new(), session, duration)
-        .map_err(|error| {
-            (
-                error.code(),
-                if error == capture::CollectError::DeviceUnavailable {
-                    3
-                } else {
-                    2
-                },
-            )
-        })?;
-    output(&bytes)?;
+    let failure = |error: capture::CollectError| {
+        let exit = match error {
+            capture::CollectError::DeviceUnavailable | capture::CollectError::OutputIo => 3,
+            _ => 2,
+        };
+        (error.code(), exit)
+    };
+    let mut clock = win32::Clock::new();
+    if stream {
+        capture::collect_streamed(
+            &mut device,
+            &mut clock,
+            session,
+            duration,
+            &mut io::stdout().lock(),
+        )
+        .map_err(failure)?;
+    } else {
+        let bytes =
+            capture::collect(&mut device, &mut clock, session, duration).map_err(failure)?;
+        output(&bytes)?;
+    }
     Ok(4)
 }
 

@@ -12,7 +12,7 @@ const build = () => read('experiments/stack-trace/probe/tools/build.ps1');
 const output = (suite,names) => names.map(n=>'P04_CASE_PASS '+n).join('\n')+`\nP04_SUITE_PASS suite=${suite} cases=${names.length}\n`;
 
 test('all three suites require their independently named fixed schedules',()=>{
-  assert.equal(requiredCases.wire.length,7); assert.equal(requiredCases.recorder.length,15); assert.equal(requiredCases.driver.length,42);
+  assert.equal(requiredCases.wire.length,7); assert.equal(requiredCases.recorder.length,15); assert.equal(requiredCases.driver.length,50);
   for(const [suite,names] of Object.entries(requiredCases)) assert.equal(verifySuite(suite,output(suite,names)),names.length);
 });
 test('a self-consistent smaller suite cannot omit a mandatory case',()=>{
@@ -41,6 +41,40 @@ test('both event filters include the direct Rust scalar-decoder dependency',()=>
   const w=workflow();
   for(const event of ['pull_request','push']) assert.ok(w.on[event].paths.includes('crates/cache-capture-core/**'));
 });
+test('D01 runs only the named offline checks, with evidence of nonempty execution',()=>{
+  const w=workflow();
+  for(const event of ['pull_request','push']) {
+    assert.ok(w.on[event].paths.includes('experiments/d01-ntfs-veto/**'));
+  }
+  const step = (job,name) => {
+    const found=w.jobs[job].steps.filter(s=>s.name===name);
+    assert.equal(found.length,1);
+    assert.deepEqual(Object.keys(found[0]).sort(),['name','run']);
+    return found[0].run;
+  };
+  const linux=step('host-linux','D01 offline receipt tests');
+  assert.match(linux,/^set -euo pipefail\n/);
+  assert.ok(linux.includes('for suite in d01-ntfs-veto/test_pending d01-ntfs-veto/test_hold_evidence '+
+    'd01-ntfs-veto/test_bypass_query stack-trace/probe/tools/test_disk_model_scope; do'));
+  assert.match(linux,/python3 -I -B "experiments\/\$suite\.py"/);
+  assert.ok(linux.includes('Ran [1-9][0-9]* tests?'));
+  assert.doesNotMatch(linux,/--query|--flush|--two|\|\|/);
+  const windows=step('wdk-source-proof','D01 synthetic stack order');
+  assert.ok(windows.includes('test-lab-stack.ps1'));
+  const receipt=step('wdk-source-proof','P04 synthetic BEGIN receipt');
+  assert.ok(receipt.includes('test-begin-receipt.ps1'));
+  assert.ok(receipt.includes('P04_BEGIN_RECEIPT_PASS'));
+  assert.ok(windows.includes('P04_STACK_ORDER_PASS cases=[1-9][0-9]*'));
+  assert.doesNotMatch(windows,/Invoke-Command|Start-Process|Get-PnpDevice/i);
+  assert.match(build(),/experiments\/d01-ntfs-veto\/test_flush_claim\.c/);
+  assert.match(build(),/D01_FLUSH_CLAIM_PASS/);
+  assert.doesNotMatch(build(),/\bpending\.c|check_pending\.py|--query-new-temp-file/);
+  const stub=read('experiments/d01-ntfs-veto/test_flush_claim.c');
+  assert.match(stub,/#define FlushFileBuffers stub_flush/);
+  assert.match(stub,/#include "flush_claim\.h"/);
+  assert.doesNotMatch(stub,/pending\.c|CreateFile|WriteFile|DeviceIoControl/);
+});
+
 test('only pinned checkout and text JSON evidence upload actions are used',()=>{
   const w=workflow(); let uploads=0;
   for(const j of Object.values(w.jobs)) for(const s of j.steps) if(s.uses) {
@@ -63,6 +97,10 @@ test('kernel build refuses a non-Actions or non-Windows host',()=>{
   assert.match(build(),/P04_CHECKOUT_SHA_MISMATCH/);
 });
 test('same actual driver and snapshot TUs feed host and WDK evidence',()=>{
+  const runs=workflow().jobs['host-linux'].steps.flatMap(s=>(s.run ?? '').split('\n'));
+  for (const suite of ['all','top']) {
+    assert.ok(runs.includes('node experiments/stack-trace/probe/tools/test-host.mjs --suite '+suite));
+  }
   const b=build(); for(const s of ['wdk/driver.c','common/wire.c','common/recorder.c','../wdk/upper_snapshot.c']) assert.ok(b.includes("'"+s+"'"));
   assert.match(b,/P04_HOST_WDK_SOURCE_MISMATCH/);
   assert.match(read('experiments/stack-trace/probe/host/driver_schedules.c'),/#include "\.\.\/wdk\/driver\.c"/);

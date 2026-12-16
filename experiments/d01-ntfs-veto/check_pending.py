@@ -28,8 +28,58 @@ def audit(log, mode):
         require((event, k) == (name, key) and err in codes, f"record {i}: {name}/{key}")
         require(n == count if count is not None else n > 0, "length " + name)
         i += 1
+        return n
 
-    if mode == "two":
+    if mode == "mapped-lock":
+        take("initial", 1, count=12288)
+        take("view_only", 1, count=12288)
+        take("share_conflict", 2, (32,))
+        take("locked", 2, count=4096)
+        take("blocked", 3, (33,))
+        take("mapped_change", 1, count=4096)
+        take("owner_read", 2, count=12288)
+        take("view_flush", 1, count=4096)
+        take("blocked", 3, (33,))
+        take("unmapped", 1)
+        take("share_open", 2)
+        take("unlocked", 2, count=4096)
+        take("verified", 3, count=12288)
+        take("closed")
+        require(i == len(rows), "unconsumed records")
+        return
+
+    if mode in ("flush-order", "flush-withdraw", "flush-race"):
+        take("writer", 1, (0, 997), 1 << 20)
+        take("hold", 2, count=4096)
+        take("flush_request", 3)
+        observed = i < len(rows) and rows[i][3] == 996
+        take("probe", 1, (996,) if observed else (0,))
+        withdraw = mode == "flush-withdraw"
+        if observed:
+            require(rows[1][3] == 997, "inline write claimed outstanding")
+            if withdraw:
+                take("withdraw", 2)
+        take("terminal", 1, count=1 << 20)
+        if observed:
+            if not withdraw:
+                take("apply", 2, count=4096)
+            if mode == "flush-race":
+                # Rows are emitted by role, not by completion time.
+                arrivals = (take("arrive", 1, count=None), take("arrive", 2, count=None))
+                require(arrivals in ((1, 3), (3, 2)), "arrival masks")
+                claims = (take("claim", 1, count=None), take("claim", 2, count=None))
+                require(claims in ((3, 7), (7, 3)), "claim masks")
+                take("flush", claims.index(3) + 1)
+            else:
+                take("flush", 3)
+            take("check_prior", 1, count=1 << 20)
+            take("check_guard", count=4096)
+            take("unchanged" if withdraw else "changed", 2, count=4096)
+        take("empty", 0, (258,))
+        take("closed")
+        require(i == len(rows), "extra operation")
+        return observed
+    if mode in ("two", "two-cancel", "two-expire"):
         sizes = {1: 4096, 3: 1 << 20}
         for key, size in sizes.items():
             take("read", key, (0, 997), size)
@@ -42,10 +92,26 @@ def audit(log, mode):
         take("probe", last, (996,) if observed else (0,))
         if observed:
             require(rows[1 if last == 1 else 2][3] == 997, "inline child")
+        accepted = False
+        if mode == "two-expire" and observed:
+            take("wait", last, (0, 258))
+            observed = rows[i - 1][3] == 258
+            if observed:
+                take("withdraw")
+        if mode == "two-cancel" and observed:
+            take("cancel_read", last, (0, 1168))
+            accepted = rows[i - 1][3] == 0
+            take("held", last)
         take("private", first, count=sizes[first])
-        take("terminal", last, count=sizes[last])
-        take("private", last, count=sizes[last])
-        if observed:
+        if accepted and i < len(rows) and rows[i][3] == 995:
+            take("terminal", last, (995,))
+            take("aborted", last, (995,))
+        else:
+            take("terminal", last, count=sizes[last])
+            take("private", last, count=sizes[last])
+        if mode == "two-expire":
+            take("unchanged", count=1 << 20)
+        elif observed:
             take("write", count=4096)
             take("fallback", count=4096)
         take("empty", 0, (258,))
@@ -141,12 +207,15 @@ def run(source, modes):
             observed = audit(log, mode)
             require(not any(case.iterdir()), "temporary objects remain")
             if observed is False:
-                print("READ complete at probe, no overwrite")
+                print("Required pending interval not observed, no follow-up write")
                 raise SystemExit(3)
             print(mode, "ok")
 
 
 if __name__ == "__main__":
-    require(sys.argv[1:] in ([], ["--inflight"], ["--revoke-first"], ["--two"]), "unknown mode")
+    require(sys.argv[1:] in ([], ["--inflight"], ["--revoke-first"], ["--two"], ["--two-cancel"],
+                             ["--two-expire"], ["--flush-order"], ["--flush-withdraw"],
+                             ["--flush-race"], ["--mapped-lock"]),
+            "unknown mode")
     cases = ("drop-first", "drain-first", "committed", "forward", "reverse", "cancel")
     run(Path(__file__).resolve().with_name("pending.c"), (sys.argv[1][2:],) if sys.argv[1:] else cases)

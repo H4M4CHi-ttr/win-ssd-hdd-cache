@@ -55,6 +55,12 @@ static HFile h_files[16];
 static DRIVER_OBJECT h_driver_value;
 static DRIVER_EXTENSION h_driver_extension;
 static DEVICE_OBJECT h_pdo_value, h_lower_value;
+#ifdef P04_LAB_FIXED_SELECTOR
+/* Serial fixed-selector tests only. The lower target remains the single fake
+ * stack. Both property lookup and attachment must use the offered PDO. */
+static PDEVICE_OBJECT h_offered;
+void h_offer_pdo(PDEVICE_OBJECT pdo) { h_offered = pdo; }
+#endif
 static FILE_OBJECT h_early_file;
 static UCHAR h_selector[1024], h_property[1024];
 static ULONG h_selector_bytes, h_property_bytes, h_selector_type, h_property_type;
@@ -172,9 +178,35 @@ void h_thread_label(unsigned value) { h_label = value; }
 void h_set_irql(KIRQL value) { h_no_locks(); h_irql = value; }
 KIRQL KeGetCurrentIrql(void) { return h_irql; }
 
+#ifdef P04_LAB_REQUIRE_TOP
+static DEVICE_OBJECT h_above;
+static int h_has_above;
+void h_set_above(int above) { h_has_above = above; }
+PDEVICE_OBJECT IoGetAttachedDeviceReference(PDEVICE_OBJECT device)
+{
+    h_no_locks();
+    h_expect(device == h_fdo() && !h_device_freed(device) && h_irql <= DISPATCH_LEVEL, "bad_top_sample");
+    PDEVICE_OBJECT result = h_has_above ? &h_above : device;
+    h_event(H_TOP_SAMPLE, result);
+    return result;
+}
+void ObDereferenceObjectDeferDelete(PVOID object)
+{
+    h_no_locks();
+    h_expect(object == &h_above || object == h_fdo(), "bad_top_object");
+    h_expect(h_count_operation(H_TOP_SAMPLE, object) > h_count_operation(H_TOP_RELEASE, object),
+             "top_over_release");
+    h_event(H_TOP_RELEASE, object);
+}
+#endif
 void h_destroy(void)
 {
     size_t i;
+#ifdef P04_LAB_REQUIRE_TOP
+    if (h_meta != NULL)
+        h_expect(h_count_operation(H_TOP_SAMPLE, NULL) == h_count_operation(H_TOP_RELEASE, NULL), "top_leak");
+    h_has_above = 0;
+#endif
     h_expect(!h_gate.armed, "unconsumed_gate");
     for (i = 0; i < h_region_count; ++i) p04_host_region_free(&h_regions[i]);
     for (i = 0; i < h_condition_count; ++i) p04_host_cond_free(h_conditions[i]);
@@ -183,6 +215,9 @@ void h_destroy(void)
 }
 void h_reset(void)
 {
+#ifdef P04_LAB_FIXED_SELECTOR
+    h_offered = NULL;
+#endif
     static const WCHAR instance[] = L"PCI\\P04\\FIXTURE";
     if (h_meta == NULL) { h_meta = p04_host_mutex_new(); h_changed = p04_host_cond_new(); }
     h_destroy();
@@ -204,7 +239,13 @@ void h_reset(void)
     { size_t region = h_new_region(4096); h_guard = h_regions[region].bytes; p04_host_region_protect(&h_regions[region]); }
 }
 PDRIVER_OBJECT h_driver(void) { return &h_driver_value; }
-PDEVICE_OBJECT h_pdo(void) { return &h_pdo_value; }
+PDEVICE_OBJECT h_pdo(void)
+{
+#ifdef P04_LAB_FIXED_SELECTOR
+    if (h_offered != NULL) return h_offered;
+#endif
+    return &h_pdo_value;
+}
 PDEVICE_OBJECT h_lower(void) { return &h_lower_value; }
 PDEVICE_OBJECT h_fdo(void)
 {

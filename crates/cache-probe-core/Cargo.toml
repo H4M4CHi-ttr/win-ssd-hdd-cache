@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[[example]]
+name = "d01_layout"
+test = true
+
 [dependencies]
 cache-types = { path = "../cache-types" }
 cache-capture-core = { path = "../cache-capture-core" }

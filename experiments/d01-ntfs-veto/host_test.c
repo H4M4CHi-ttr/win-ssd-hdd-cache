@@ -20,6 +20,8 @@ static void dispatch(ULONG code, UCHAR minor, int deny)
     params.MinorFunction = minor;
     params.MajorFunction = IRP_MJ_FILE_SYSTEM_CONTROL;
     params.Parameters.FileSystemControl.Common.FsControlCode = code;
+    if (code == FSCTL_EXTEND_VOLUME)
+        params.Parameters.FileSystemControl.Common.InputBufferLength = sizeof(LARGE_INTEGER);
     data.IoStatus.Status = STATUS_SUCCESS;
     data.IoStatus.Information = 53;
     FLT_CALLBACK_DATA saved = data;
@@ -69,6 +71,27 @@ static int replay_observed_controls(void)
         }
     }
     return seq == 25 && FakeDenied == 4;
+}
+
+// FSCTL_EXTEND_VOLUME is a volume operation. A physical disk device control
+// must not be injected into a filesystem callback to simulate coverage.
+static void check_resize_scope(void)
+{
+    _Static_assert(FSCTL_EXTEND_VOLUME == 0x900f0, "volume extension FSCTL");
+    assert(Registration.OperationRegistration == Operations);
+    assert(Operations[0].MajorFunction == IRP_MJ_FILE_SYSTEM_CONTROL);
+    assert(Operations[0].PreOperation == FakePre);
+    assert(Operations[1].MajorFunction == IRP_MJ_OPERATION_END);
+    assert(Operations[0].MajorFunction != IRP_MJ_DEVICE_CONTROL);
+    const UCHAR minors[] = {IRP_MN_USER_FS_REQUEST, IRP_MN_KERNEL_CALL};
+    for (size_t i = 0; i < RTL_NUMBER_OF(minors); ++i) {
+        const D01Event expected = {
+            3 + (LONG64)i, Pass, minors[i], FSCTL_EXTEND_VOLUME, 0, 0, 0
+        };
+        dispatch(FSCTL_EXTEND_VOLUME, minors[i], 0);
+        assert(!memcmp(FakeLast, &expected, sizeof(expected)));
+    }
+    assert(FakeEvents == 4 && !FakeDenied);
 }
 
 static void reset_image(void)
@@ -134,6 +157,15 @@ int main(void)
     assert(NT_SUCCESS(D01Unload(0)));
     assert(FakeEvents == 27 && FakeEndCount == 1 && !FakeEndLost);
     puts("89F5CD2D: 23 registered pre-operations, 19 passes and 4 denials matched");
+
+    reset_image();
+    assert(NT_SUCCESS(DriverEntry(&driver, &reg)));
+    assert(attach(2) == STATUS_SUCCESS);
+    check_resize_scope();
+    D01Teardown(&objects, 2);
+    assert(NT_SUCCESS(D01Unload(0)));
+    assert(FakeEvents == 6 && FakeEndCount == 1 && !FakeEndLost);
+    puts("D01 resize: two volume extension passes, no device control registration");
 
     reset_image();
     assert(NT_SUCCESS(DriverEntry(&driver, &reg)));

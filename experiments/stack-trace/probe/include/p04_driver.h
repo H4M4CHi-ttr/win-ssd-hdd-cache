@@ -34,6 +34,8 @@ struct P04FilterExtension {
     KSPIN_LOCK StateLock;
     ULONG PnpState, PreviousStop, PreviousRemove;
     ULONGLONG LastCallId;
+    /* StateLock. MAX is sticky uncertainty for the lifetime of this FDO. */
+    ULONGLONG BeforeBegin;
     WinCacheP04Recorder Recorder;
     P04CallbackContext Callbacks[WIN_CACHE_P04_CONTEXTS];
 };
@@ -63,6 +65,7 @@ DRIVER_DISPATCH P04DispatchPnp;
 DRIVER_DISPATCH P04DispatchPower;
 DRIVER_DISPATCH P04DispatchControl;
 IO_COMPLETION_ROUTINE P04ObservedCompletion;
+IO_COMPLETION_ROUTINE P04BeforeBeginCompletion;
 IO_COMPLETION_ROUTINE P04ReleaseCompletion;
 IO_COMPLETION_ROUTINE P04SyncCompletion;
 #endif

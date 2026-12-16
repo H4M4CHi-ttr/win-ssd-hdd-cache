@@ -265,6 +265,20 @@ NTSTATUS P04ReleaseCompletion(PDEVICE_OBJECT device, PIRP irp, PVOID context)
 }
 
 _Use_decl_annotations_
+NTSTATUS P04BeforeBeginCompletion(PDEVICE_OBJECT device, PIRP irp, PVOID context)
+{
+    P04FilterExtension *extension = (P04FilterExtension *)context;
+    KIRQL previous;
+    /* The IRP's remove hold covers the extension. Only a real lower completion
+     * retires this count. Neither cancellation nor a failed BEGIN does. */
+    KeAcquireSpinLock(&extension->StateLock, &previous);
+    if (extension->BeforeBegin == 0) extension->BeforeBegin = WIN_CACHE_P02_MAX_U64;
+    else if (extension->BeforeBegin != WIN_CACHE_P02_MAX_U64) --extension->BeforeBegin;
+    KeReleaseSpinLock(&extension->StateLock, previous);
+    return P04ReleaseCompletion(device, irp, context);
+}
+
+_Use_decl_annotations_
 NTSTATUS P04ObservedCompletion(PDEVICE_OBJECT device, PIRP irp, PVOID context)
 {
     const P04CallbackContext *callback = (const P04CallbackContext *)context;
@@ -297,7 +311,8 @@ NTSTATUS P04Dispatch(PDEVICE_OBJECT device, PIRP irp)
     PIO_STACK_LOCATION stack;
     WinCacheP02Submit snapshot;
     WinCacheP04Token token;
-    P04CallbackContext *callback = NULL;
+    PIO_COMPLETION_ROUTINE completion = P04ReleaseCompletion;
+    PVOID context = extension;
     KIRQL previous;
     NTSTATUS status;
     if (P04IsControl(device)) return P04DispatchControl(device, irp);
@@ -312,14 +327,24 @@ NTSTATUS P04Dispatch(PDEVICE_OBJECT device, PIRP irp)
     }
     if (win_cache_p02_snapshot_submit(stack, &snapshot) == WIN_CACHE_P02_OK
         && win_cache_p04_submit(&extension->Recorder, &snapshot, &token)) {
-        callback = &extension->Callbacks[token.slot];
+        P04CallbackContext *callback = &extension->Callbacks[token.slot];
         callback->Extension = extension;
         callback->Token = token;
+        completion = P04ObservedCompletion;
+        context = callback;
+    } else {
+        WinCacheP04Stats state;
+        win_cache_p04_stats(&extension->Recorder, &state);
+        if (state.observer_state == WIN_CACHE_P04_UNARMED) {
+            /* Serialize the untracked choice with BEGIN before the lower call.
+             * Never delay or fail this IRP, even on counter exhaustion. */
+            if (extension->BeforeBegin != WIN_CACHE_P02_MAX_U64) ++extension->BeforeBegin;
+            completion = P04BeforeBeginCompletion;
+        }
     }
     KeReleaseSpinLock(&extension->StateLock, previous);
-    if (callback == NULL) return P04ForwardRelease(extension, irp);
     IoCopyCurrentIrpStackLocationToNext(irp);
-    IoSetCompletionRoutine(irp, P04ObservedCompletion, callback, TRUE, TRUE, TRUE);
+    IoSetCompletionRoutine(irp, completion, context, TRUE, TRUE, TRUE);
     return IoCallDriver(extension->Lower, irp);
 }
 
@@ -513,6 +538,9 @@ static NTSTATUS P04ControlCommand(P04ControlExtension *control, PIRP irp, PIO_ST
     P04FilterExtension *extension = NULL;
     WinCacheP02U8 *output = (WinCacheP02U8 *)irp->AssociatedIrp.SystemBuffer;
     WinCacheP02U32 count = 0;
+#ifdef P04_LAB_REQUIRE_TOP
+    BOOLEAN matched = FALSE;
+#endif
     ULONG information = 0;
     NTSTATUS status;
     KIRQL previous;
@@ -543,6 +571,26 @@ static NTSTATUS P04ControlCommand(P04ControlExtension *control, PIRP irp, PIO_ST
         extension = NULL;
         goto unlock_publication;
     }
+#ifdef P04_LAB_REQUIRE_TOP
+    if (request.command == WIN_CACHE_P04_BEGIN) {
+        /* The remove hold pins this FDO across the unlocked sample. A top
+         * reference is not an ordering guarantee for subsequent requests. */
+        PDEVICE_OBJECT target = g_P04.Target;
+        KeReleaseSpinLock(&g_P04.PublicationLock, previous);
+        PDEVICE_OBJECT top = IoGetAttachedDeviceReference(target);
+        matched = (BOOLEAN)(top == target);
+        if (top != NULL) ObDereferenceObjectDeferDelete(top);
+        KeAcquireSpinLock(&g_P04.PublicationLock, &previous);
+        if (g_P04.Target != target) {
+            status = STATUS_DELETE_PENDING;
+            goto unlock_publication;
+        }
+        if (control->OpenFile != stack->FileObject) {
+            status = STATUS_ACCESS_DENIED;
+            goto unlock_publication;
+        }
+    }
+#endif
     KeAcquireSpinLockAtDpcLevel(&extension->StateLock);
     win_cache_p04_stats(&extension->Recorder, &stats);
     if (request.command == WIN_CACHE_P04_BEGIN) {
@@ -550,7 +598,13 @@ static NTSTATUS P04ControlCommand(P04ControlExtension *control, PIRP irp, PIO_ST
             status = STATUS_INVALID_DEVICE_STATE;
             goto unlock_recorder;
         }
-        if (extension->PnpState != P04_STARTED) {
+#ifdef P04_LAB_REQUIRE_TOP
+        if (!matched) {
+            status = STATUS_DEVICE_NOT_READY;
+            goto unlock_recorder;
+        }
+#endif
+        if (extension->PnpState != P04_STARTED || extension->BeforeBegin != 0) {
             status = STATUS_DEVICE_NOT_READY;
             goto unlock_recorder;
         }

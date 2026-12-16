@@ -2,11 +2,12 @@
 //! A complete ledger is still unqualified. No media, ETW or caller inference.
 #![forbid(unsafe_code)]
 
-use cache_probe_core::{MAX_ARCHIVE_BYTES, Record, audit_archive, decode_archive};
+use cache_capture_core::Operation;
+use cache_probe_core::{Command, MAX_ARCHIVE_BYTES, Record, audit_archive, decode_archive};
 use cache_types::range::{ByteRange, LineSize, checked_range, line_span};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
     process::ExitCode,
 };
@@ -174,12 +175,114 @@ fn partition_write(part: ByteRange, start: u64, stop: u64) -> Result<Value, &'st
     Ok(result)
 }
 
-fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> {
+fn checked_history(bytes: &[u8]) -> Result<(cache_probe_core::Archive, Value), &'static str> {
     let audit = audit_archive(bytes).map_err(|e| e.code())?;
     if !audit.terminal_received() || !audit.retained_records_reconciled() {
         return Err("D01_INCOMPLETE_HISTORY");
     }
     let archive = decode_archive(bytes).map_err(|e| e.code())?;
+    let native = serde_json::from_str(&audit.to_json()).map_err(|_| "D01_AUDIT_ENCODING")?;
+    Ok((archive, native))
+}
+
+// Only for a reconciled, loss-free capture from the P04 wrapper. After a
+// command, drained + queued counts the produced prefix, including records
+// delivered by a later DRAIN. It is not the population of the device stack.
+fn stop_boundary(bytes: &[u8]) -> Result<Value, &'static str> {
+    let (archive, native) = checked_history(bytes)?;
+    let bad = "D01_STOP_INCONSISTENT";
+    let mut records = archive.frames().iter().flat_map(|f| f.records());
+    let mut pending = BTreeSet::new();
+    let (mut drained, mut produced) = (0usize, 0usize);
+    let (mut peak_tracked, mut peak_queued) = (0usize, 0usize);
+    let mut next_id = 1u64;
+    let mut first_closed = None;
+    let mut stop = None;
+    for frame in archive.frames() {
+        // The wrapper holds StateLock across the entire pop loop and the
+        // header snapshot. No new record can arrive between two pops.
+        let returned = frame.records().len();
+        let before_pop = returned + frame.queued_records() as usize;
+        if before_pop > 256 || returned != before_pop.min(frame.maximum() as usize) {
+            return Err(bad);
+        }
+        peak_queued = peak_queued.max(before_pop);
+        let cut = drained + before_pop;
+        drained += returned;
+        if cut < produced || cut > archive.record_count() {
+            return Err(bad);
+        }
+        for _ in produced..cut {
+            let record = records.next().ok_or(bad)?;
+            let id = record.request_id();
+            if record.submission().is_some() {
+                if first_closed.is_some() || pending.len() >= 64 || id != next_id {
+                    return Err(bad);
+                }
+                // Starts at one in win_cache_p04_init. The archive record
+                // bound rules out exhaustion in a complete, loss-free run.
+                next_id += 1;
+                pending.insert(id);
+                peak_tracked = peak_tracked.max(pending.len());
+            } else if !pending.remove(&id) {
+                return Err(bad);
+            }
+        }
+        produced = cut;
+        if pending.len() != frame.active_contexts() as usize
+            || (frame.observer_state() == 2 && pending.is_empty())
+        {
+            return Err(bad);
+        }
+        if frame.observer_state() != 1 {
+            let sample = || {
+                json!({
+                    "call": frame.call_id().to_string(),
+                    "drained": drained,
+                    "produced": produced,
+                    "pending": pending.iter().map(u64::to_string).collect::<Vec<_>>(),
+                })
+            };
+            first_closed.get_or_insert_with(sample);
+            if frame.command() == Command::Stop {
+                stop.get_or_insert_with(sample);
+            }
+        }
+    }
+    if records.next().is_some() || !pending.is_empty() {
+        return Err(bad);
+    }
+    Ok(json!({
+        "native": native,
+        "peak_queued": peak_queued,
+        "peak_tracked": peak_tracked,
+        "first_closed": first_closed.ok_or(bad)?,
+        "stop": stop.ok_or(bad)?,
+    }))
+}
+
+// Compare the entire ordered observation stream before pairing or applying
+// marker windows. Frame boundaries and session envelopes are not records.
+fn compare(left: &[u8], right: &[u8]) -> Result<Value, &'static str> {
+    let (a, left_report) = checked_history(left)?;
+    let (b, right_report) = checked_history(right)?;
+    let prefix = a
+        .frames()
+        .iter()
+        .flat_map(|f| f.records())
+        .zip(b.frames().iter().flat_map(|f| f.records()))
+        .take_while(|(x, y)| x == y)
+        .count();
+    Ok(json!({
+        "left": left_report, "right": right_report,
+        "same_archive_bytes": left == right,
+        "common_prefix": prefix,
+        "equal_records": prefix == a.record_count() && prefix == b.record_count()
+    }))
+}
+
+fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> {
+    let (archive, native) = checked_history(bytes)?;
     let mut submissions = Vec::new();
     let mut completions = BTreeMap::new();
     for &record in archive.frames().iter().flat_map(|f| f.records()) {
@@ -206,8 +309,15 @@ fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> 
     }
     let mut rows = Vec::with_capacity(pairs.len());
     let mut overlapping = Vec::new();
+    let file_window = window.as_ref().is_some_and(|w| w.former.is_some());
+    let mut other = Vec::new();
     for (record, done) in pairs {
         let submit = record.submission().ok_or("D01_INCOMPLETE_HISTORY")?;
+        // A code alone cannot determine what changed. Include the entire
+        // history, even for failed requests or ones outside the markers.
+        if file_window && submit.operation() == Operation::Other {
+            other.push(record.request_id().to_string());
+        }
         let mut row = json!({
             "id":record.request_id().to_string(),
             "submit":record.seq(),"completion":done.seq(),
@@ -238,11 +348,13 @@ fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> 
         }
         rows.push(row);
     }
-    let native: Value = serde_json::from_str(&audit.to_json()).map_err(|_| "D01_AUDIT_ENCODING")?;
     let mut report = json!({"native":native,"marker_offsets":offsets,"pairs":rows});
     if let Some(w) = window {
         if let Some(former) = w.former {
-            report["file_window"] = json!({"offset":former.start,"length":former.end-former.start,"overlapping_write_ids":overlapping});
+            report["file_window"] = json!({
+                "offset":former.start, "length":former.end-former.start,
+                "overlapping_write_ids":overlapping, "other_request_ids":other
+            });
             if let Some(part) = w.partition {
                 report["file_window"]["partition_relative"] =
                     partition_relative(part, former.start, former.end)?;
@@ -258,15 +370,45 @@ fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> 
     Ok(report)
 }
 
-fn run() -> Result<(), &'static str> {
-    let window = parse_window(&std::env::args_os().skip(1).take(9).collect::<Vec<_>>())?;
-    let mut input = Vec::new();
-    io::stdin()
-        .lock()
+fn compare_input(mut reader: impl Read, size: &std::ffi::OsStr) -> Result<Value, &'static str> {
+    let bad = "D01_INVALID_ARCHIVE_SPLIT";
+    let n = size
+        .to_str()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (1..=MAX_ARCHIVE_BYTES).contains(n))
+        .ok_or(bad)?;
+    let mut a = vec![0; n];
+    reader.read_exact(&mut a).map_err(|_| bad)?;
+    let mut b = Vec::new();
+    reader
         .take(MAX_ARCHIVE_BYTES as u64 + 1)
-        .read_to_end(&mut input)
+        .read_to_end(&mut b)
         .map_err(|_| "D01_INPUT_IO")?;
-    let report = inspect(&input, window)?;
+    compare(&a, &b)
+}
+
+fn run() -> Result<(), &'static str> {
+    let args = std::env::args_os().skip(1).take(9).collect::<Vec<_>>();
+    let report = if let [flag, split] = args.as_slice()
+        && flag == "--compare-records"
+    {
+        compare_input(io::stdin().lock(), split)?
+    } else {
+        let boundary = matches!(args.as_slice(), [flag] if flag == "--stop-boundary");
+        let window = if boundary { None } else { parse_window(&args)? };
+        let mut input = Vec::new();
+        io::stdin()
+            .lock()
+            .take(MAX_ARCHIVE_BYTES as u64 + 1)
+            .read_to_end(&mut input)
+            .map_err(|_| "D01_INPUT_IO")?;
+        if boundary {
+            stop_boundary(&input)?
+        } else {
+            inspect(&input, window)?
+        }
+    };
     writeln!(io::stdout().lock(), "{report}").map_err(|_| "D01_OUTPUT_IO")
 }
 
@@ -342,6 +484,247 @@ mod tests {
         archive(&f, true)
     }
 
+    // Hand-built samples. The same READ pair can be delivered after STOP
+    // even when the producer completed it before STOP.
+    fn queued_at_stop(produced: u32, active: u32) -> Vec<Vec<u8>> {
+        let mut f = frames();
+        f.swap(1, 2);
+        set64(&mut f[1], 48, 2);
+        set32(&mut f[1], 56, if active == 0 { 3 } else { 2 });
+        set32(&mut f[1], 64, active);
+        set32(&mut f[1], 68, produced);
+        set64(&mut f[1], 80, u64::from(produced));
+        set64(&mut f[1], 96, 0);
+        set64(&mut f[2], 48, 3);
+        set32(&mut f[2], 56, 3);
+        f
+    }
+
+    #[test]
+    fn stop_boundary_uses_the_produced_prefix_not_drain_arrival() {
+        let complete = stop_boundary(&archive(&queued_at_stop(2, 0), true)).unwrap();
+        let pending = stop_boundary(&archive(&queued_at_stop(1, 1), true)).unwrap();
+        for report in [&complete, &pending] {
+            assert_eq!(report["stop"]["call"], "2");
+            assert_eq!(report["stop"]["drained"], 0);
+            assert_eq!(report["native"]["coverage_verified"], false);
+            assert_eq!(report["native"]["verdict"], "unqualified");
+        }
+        assert_eq!(complete["stop"]["produced"], 2);
+        assert_eq!(complete["stop"]["pending"], json!([]));
+        assert_eq!(pending["stop"]["produced"], 1);
+        assert_eq!(pending["stop"]["pending"], json!(["1"]));
+    }
+
+    #[test]
+    fn stop_boundary_separates_lifecycle_close_from_acknowledged_stop() {
+        let mut f = queued_at_stop(2, 0);
+        let mut status = queued_at_stop(1, 1)[1].clone();
+        set32(&mut status, 28, 2);
+        f.insert(1, status);
+        set64(&mut f[2], 48, 3);
+        set64(&mut f[3], 48, 4);
+        let report = stop_boundary(&archive(&f, true)).unwrap();
+        assert_eq!(report["first_closed"]["call"], "2");
+        assert_eq!(report["first_closed"]["pending"], json!(["1"]));
+        assert_eq!(report["stop"]["call"], "3");
+        assert_eq!(report["stop"]["pending"], json!([]));
+        assert!(stop_boundary(&archive(&f, false)).is_err());
+    }
+
+    #[test]
+    fn stop_boundary_rejects_impossible_coherent_counts() {
+        for (produced, active) in [(2, 1), (1, 0), (0, 0)] {
+            let bytes = archive(&queued_at_stop(produced, active), true);
+            // D01 checks the actual wrapper in addition to the v1 audit.
+            assert!(audit_archive(&bytes).unwrap().retained_records_reconciled());
+            assert_eq!(stop_boundary(&bytes), Err("D01_STOP_INCONSISTENT"));
+        }
+        let mut f = frames();
+        set32(&mut f[1], 64, 1); // impossible running snapshot, good terminal
+        assert_eq!(
+            stop_boundary(&archive(&f, true)),
+            Err("D01_STOP_INCONSISTENT")
+        );
+    }
+
+    #[test]
+    fn stop_boundary_checks_peak_between_snapshots() {
+        // The 65th submit is inside a DRAIN batch immediately followed by
+        // completions. No sampled active count exceeds the 64-slot limit.
+        for depth in [64usize, 65] {
+            let literal = frames();
+            let mut f = vec![literal[0].clone()];
+            let mut all = Vec::new();
+            for seq in 0..2 * depth {
+                let start = if seq < depth { 144 } else { 240 };
+                let mut r = literal[1][start..start + 96].to_vec();
+                set64(&mut r, 0, seq as u64);
+                set64(&mut r, 8, (seq % depth + 1) as u64);
+                all.push(r);
+            }
+            let mut popped = 0;
+            for batch in all.chunks(16) {
+                let mut drain = literal[1][..144].to_vec();
+                set32(&mut drain, 16, 144 + 96 * batch.len() as u32);
+                set32(&mut drain, 24, batch.len() as u32);
+                set64(&mut drain, 48, f.len() as u64 + 1);
+                popped += batch.len();
+                set32(&mut drain, 64, popped.min(2 * depth - popped) as u32);
+                set64(&mut drain, 80, popped as u64);
+                set64(&mut drain, 96, popped as u64);
+                set32(&mut drain, 112, 16);
+                drain.extend(batch.concat());
+                f.push(drain);
+            }
+            let mut stop = literal[2].clone();
+            set64(&mut stop, 48, f.len() as u64 + 1);
+            set64(&mut stop, 80, popped as u64);
+            set64(&mut stop, 96, popped as u64);
+            f.push(stop);
+            let bytes = archive(&f, true);
+            assert!(audit_archive(&bytes).unwrap().retained_records_reconciled());
+            assert_eq!(stop_boundary(&bytes).is_ok(), depth == 64);
+        }
+    }
+
+    #[test]
+    fn two_inputs_have_independent_bounds_and_audits() {
+        let a = fixture();
+        let mut joined = a.repeat(2);
+        let n = a.len().to_string();
+        let check = |bytes: &[u8], split: &str| compare_input(bytes, split.as_ref());
+        assert_eq!(check(&joined, &n).unwrap()["equal_records"], true);
+        for split in ["0", "", "-1", " 3", "1", "1048577", "18446744073709551616"] {
+            assert!(check(&joined, split).is_err());
+        }
+        assert!(check(&a, &n).is_err());
+        joined.push(0);
+        assert!(check(&joined, &n).is_err());
+        joined.resize(a.len() + MAX_ARCHIVE_BYTES + 1, 0);
+        assert!(check(&joined, &n).is_err());
+    }
+
+    #[test]
+    fn stop_boundary_checks_fifo_before_the_locked_drain() {
+        // Two hundred and fifty-eight records from serial I/O. In the valid
+        // schedule 256 are ready at the first pop. The last two arrive later.
+        // In the impossible schedule the 257th is already in the same queue.
+        for first in [257usize, 256] {
+            let literal = frames();
+            let mut f = vec![literal[0].clone()];
+            let mut popped = 0usize;
+            while popped < 258 {
+                let available = if popped == 0 { first } else { 258 };
+                let batch = (available - popped).min(16);
+                let mut drain = literal[1][..144].to_vec();
+                set32(&mut drain, 16, 144 + 96 * batch as u32);
+                set32(&mut drain, 24, batch as u32);
+                set64(&mut drain, 48, f.len() as u64 + 1);
+                set32(&mut drain, 64, (available % 2) as u32);
+                set32(&mut drain, 68, (available - popped - batch) as u32);
+                set64(&mut drain, 80, available as u64);
+                set64(&mut drain, 96, (popped + batch) as u64);
+                set32(&mut drain, 112, 16);
+                for seq in popped..popped + batch {
+                    let start = 144 + (seq % 2) * 96;
+                    let mut r = literal[1][start..start + 96].to_vec();
+                    set64(&mut r, 0, seq as u64);
+                    set64(&mut r, 8, (seq / 2 + 1) as u64);
+                    drain.extend(r);
+                }
+                popped += batch;
+                f.push(drain);
+            }
+            let mut stop = literal[2].clone();
+            set64(&mut stop, 48, f.len() as u64 + 1);
+            set64(&mut stop, 80, popped as u64);
+            set64(&mut stop, 96, popped as u64);
+            f.push(stop);
+            let bytes = archive(&f, true);
+            assert!(audit_archive(&bytes).unwrap().retained_records_reconciled());
+            let result = stop_boundary(&bytes);
+            if first == 257 {
+                assert_eq!(result.err(), Some("D01_STOP_INCONSISTENT"));
+            } else {
+                let report = result.unwrap();
+                assert_eq!(report["peak_queued"], 256);
+                assert_eq!(report["peak_tracked"], 1);
+            }
+        }
+    }
+
+    #[test]
+    fn stop_boundary_checks_the_requested_drain_limit() {
+        let mut f = frames();
+        let mut completion = f[1].clone();
+        completion.drain(144..240);
+        set32(&mut completion, 16, 240);
+        set32(&mut completion, 24, 1);
+        set64(&mut completion, 48, 3);
+        f[1].truncate(240);
+        set32(&mut f[1], 16, 240);
+        set32(&mut f[1], 24, 1);
+        set32(&mut f[1], 68, 1);
+        set64(&mut f[1], 96, 1);
+        set64(&mut f[2], 48, 4);
+        f.insert(2, completion);
+        // One slot requested, two records ready. The remainder is legitimate.
+        set32(&mut f[1], 112, 1);
+        assert!(stop_boundary(&archive(&f, true)).is_ok());
+        // With two slots the wrapper has to return both records.
+        set32(&mut f[1], 112, 2);
+        let bytes = archive(&f, true);
+        assert!(audit_archive(&bytes).unwrap().retained_records_reconciled());
+        assert_eq!(stop_boundary(&bytes), Err("D01_STOP_INCONSISTENT"));
+    }
+
+    #[test]
+    fn stop_boundary_checks_the_producer_request_id_sequence() {
+        let mut f = frames();
+        set64(&mut f[1], 144 + 8, 2);
+        set64(&mut f[1], 240 + 8, 2);
+        let bytes = archive(&f, true);
+        assert!(audit_archive(&bytes).unwrap().retained_records_reconciled());
+        assert_eq!(stop_boundary(&bytes), Err("D01_STOP_INCONSISTENT"));
+    }
+
+    #[test]
+    fn comparison_keeps_ids_flags_status_and_interleaved_order() {
+        let a = fixture();
+        // Same first request and completion, with a shorter valid terminal.
+        let mut short = frames();
+        set64(&mut short[1], 144 + 48, BEGIN);
+        set64(&mut short[1], 144 + 56, MARKER_BYTES);
+        set64(&mut short[1], 240 + 72, MARKER_BYTES);
+        let short = archive(&short, true);
+        for (x, y) in [(&short, &a), (&a, &short)] {
+            let r = compare(x, y).unwrap();
+            assert_eq!(r["common_prefix"], 2);
+            assert_eq!(r["equal_records"], false);
+        }
+        let same = compare(&a, &a).unwrap();
+        assert_eq!(same["equal_records"], true);
+        assert_eq!(same["same_archive_bytes"], true);
+        assert_eq!(same["common_prefix"], 8);
+        assert_eq!(same["left"]["verdict"], "unqualified");
+        for (idx, field, value) in [(2, 32, 18), (5, 44, 0x2d1400), (7, 64, 0xc0000001)] {
+            let mut b = a.clone();
+            set32(&mut b, common::SUBMIT + 96 * idx + field, value);
+            let report = compare(&a, &b).unwrap();
+            assert_eq!(report["common_prefix"], idx);
+            assert_eq!(report["equal_records"], false);
+        }
+        let mut b = a.clone();
+        for idx in [5, 7] {
+            set64(&mut b, common::SUBMIT + 96 * idx + 8, 44);
+        }
+        assert_eq!(compare(&a, &b).unwrap()["common_prefix"], 5);
+        assert!(compare(&a[..a.len() - 64], &b).is_err());
+        set64(&mut b, common::SUBMIT + 96 * 7 + 8, 99);
+        assert!(compare(&a, &b).is_err());
+    }
+
     #[test]
     fn native_pairs_keep_interleaving_and_unknown_control_status() {
         let data = fixture();
@@ -374,6 +757,34 @@ mod tests {
             (11, 12, "after"),
         ] {
             assert_eq!(phase(s, c, (2, 4), (8, 10)), expected);
+        }
+    }
+
+    #[test]
+    fn file_window_separates_other_requests_from_range_overlaps() {
+        // An opaque internal request can have the same pair fields for
+        // different underlying operations. The last control overlaps the
+        // closing marker and fails. Neither ID may be lost from the report.
+        let args = ["--file-window", "58720256", "62914560", "1048576", "4096"].map(Into::into);
+        for (major, minor, expected) in [
+            (15, 0, json!(["2", "4"])),
+            (9, 1, json!(["2", "4"])),
+            (9, 0, json!(["4"])),
+        ] {
+            let mut data = fixture();
+            let submit = common::SUBMIT + 2 * 96;
+            data[submit + 24..submit + 96].fill(0);
+            set32(&mut data, submit + 24, major);
+            set32(&mut data, submit + 28, minor);
+            data[submit + 96 + 68..submit + 2 * 96].fill(0);
+            let report = inspect(&data, parse_window(&args).unwrap()).unwrap();
+            let window = &report["file_window"];
+            assert_eq!(window["overlapping_write_ids"], json!([]));
+            assert_eq!(window["other_request_ids"], expected);
+            assert!(report["pairs"][1]["control"].is_null());
+            assert!(report["pairs"][1]["information"].is_null());
+            assert_eq!(report["pairs"][3]["status"], 0xc0000010u32);
+            assert_eq!(report["native"]["coverage_verified"], false);
         }
     }
 

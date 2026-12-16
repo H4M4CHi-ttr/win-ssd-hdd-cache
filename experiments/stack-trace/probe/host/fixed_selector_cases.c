@@ -28,7 +28,7 @@ NTSTATUS ZwOpenKey(PHANDLE key, ACCESS_MASK access, POBJECT_ATTRIBUTES attribute
     return STATUS_ACCESS_DENIED;
 }
 
-static void run_case(const WCHAR *pdo_id, ULONG bytes, unsigned want_attach, unsigned want_compare)
+static void start_driver(void)
 {
     static const WCHAR registry_trap[] = L"P04REVIEW\\MODEL_T2\\OTHER";
     UNICODE_STRING path;
@@ -38,6 +38,11 @@ static void run_case(const WCHAR *pdo_id, ULONG bytes, unsigned want_attach, uns
     RtlInitUnicodeString(&path, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\P04Fixture");
     h_expect(DriverEntry(h_driver(), &path) == STATUS_SUCCESS, "host_entry");
     h_expect(h_driver()->DriverExtension->AddDevice == P04AddDevice, "registered_callback");
+}
+
+static void run_case(const WCHAR *pdo_id, ULONG bytes, unsigned want_attach, unsigned want_compare)
+{
+    start_driver();
     h_set_property(pdo_id, bytes, DEVPROP_TYPE_STRING, STATUS_SUCCESS);
     h_expect(h_driver()->DriverExtension->AddDevice(h_driver(), h_pdo()) == STATUS_SUCCESS, "host_add_device");
     h_expect(comparisons == want_compare, "selector_gate");
@@ -50,6 +55,75 @@ static void run_case(const WCHAR *pdo_id, ULONG bytes, unsigned want_attach, uns
     }
     h_expect(h_live_devices() == 0 && h_open_handles() == 0 && h_pending_requests() == 0, "fixture_leak");
     h_driver()->DriverUnload(h_driver());
+}
+
+static unsigned offers, attachments;
+
+static void offer(PDEVICE_OBJECT pdo, const WCHAR *id, ULONG bytes, NTSTATUS property, unsigned attach)
+{
+    unsigned before = h_count_operation(H_ATTACH_OK, NULL);
+    unsigned filters = h_count_operation(H_CREATE_FDO, NULL);
+    unsigned controls = h_count_operation(H_CREATE_CDO, NULL);
+    unsigned checks = comparisons;
+    h_offer_pdo(pdo);
+    h_set_property(id, bytes, DEVPROP_TYPE_STRING, property);
+    h_expect(h_driver()->DriverExtension->AddDevice(h_driver(), pdo) == STATUS_SUCCESS, "offer_status");
+    h_expect(comparisons == checks + (NT_SUCCESS(property) ? 1u : 0u), "property_gate");
+    h_expect(h_count_operation(H_CREATE_FDO, NULL) == filters + attach, "no_unexpected_filter");
+    h_expect(h_count_operation(H_CREATE_CDO, NULL) == controls + attach, "no_unexpected_control");
+    h_expect(h_count_operation(H_ATTACH_OK, NULL) == before + attach, "offer_attach");
+    ++offers;
+    attachments += h_count_operation(H_ATTACH_OK, NULL) - before;
+}
+
+static void remove_target(void)
+{
+    PIRP remove = h_request(IRP_MJ_PNP, IRP_MN_REMOVE_DEVICE);
+    h_expect(h_dispatch(h_fdo(), remove) == STATUS_SUCCESS, "scope_remove");
+    h_expect(h_live_devices() == 0 && h_open_handles() == 0 && h_pending_requests() == 0, "scope_leak");
+    h_expect(h_count_operation(H_DETACH, NULL) == 1, "scope_detached_once");
+}
+
+static void run_scope(const WCHAR *id, const WCHAR *other, ULONG bytes)
+{
+    DEVICE_OBJECT sibling = {0}, original = {0}, replacement = {0};
+    start_driver();
+    offer(&sibling, other, bytes, STATUS_SUCCESS, 0);
+    offer(&original, id, bytes, STATUS_DEVICE_NOT_READY, 0);
+    h_expect(!h_live_devices(), "scope_initial");
+    offer(&original, id, bytes, STATUS_SUCCESS, 1);
+    PDEVICE_OBJECT filter = h_fdo(), control = h_cdo();
+    offer(&sibling, other, bytes, STATUS_SUCCESS, 0);
+    /* Deliberate ID collision, not a claim about Windows enumeration. */
+    offer(&replacement, id, bytes, STATUS_SUCCESS, 0);
+    h_expect(h_fdo() == filter && h_cdo() == control && h_live_devices() == 2 &&
+             !h_count_operation(H_DETACH, NULL), "scope_owner_unchanged");
+    remove_target();
+    offer(&replacement, id, bytes, STATUS_SUCCESS, 0);
+    h_expect(!h_live_devices(), "scope_no_rebind");
+    h_driver()->DriverUnload(h_driver());
+
+    /* New driver state, same selector bytes. No previous PDO identity survives. */
+    start_driver();
+    offer(&replacement, id, bytes, STATUS_SUCCESS, 1);
+    remove_target();
+    h_driver()->DriverUnload(h_driver());
+
+    /* Failed preparation rolls back to unbound, unlike removal after success. */
+    start_driver();
+    h_offer_pdo(&original);
+    h_set_property(id, bytes, DEVPROP_TYPE_STRING, STATUS_SUCCESS);
+    h_fail_next(H_ATTACH_FAIL);
+    h_expect(h_driver()->DriverExtension->AddDevice(h_driver(), &original) == STATUS_SUCCESS,
+             "rollback_add_status");
+    ++offers;
+    h_expect(comparisons == 1 && h_count_operation(H_ATTACH_FAIL, NULL) == 1 &&
+             !h_count_operation(H_ATTACH_OK, NULL) && !h_count_operation(H_DETACH, NULL) &&
+             !h_live_devices() && !h_open_handles(), "failed_preparation_rolled_back");
+    offer(&replacement, id, bytes, STATUS_SUCCESS, 1);
+    remove_target();
+    h_driver()->DriverUnload(h_driver());
+    h_offer_pdo(NULL);
 }
 
 int main(int argc, char **argv)
@@ -66,6 +140,11 @@ int main(int argc, char **argv)
     run_case(a, (ULONG)sizeof(a), strcmp(argv[3], "A") == 0, valid);
     run_case(b, (ULONG)sizeof(b), strcmp(argv[3], "B") == 0, valid);
     run_case(other, (ULONG)sizeof(other), 0, valid);
-    printf("P04_FIXED_HOST_OK mode=%s comparisons=%u cases=3\n", argv[3], valid * 3u);
+    if (valid) {
+        int first = strcmp(argv[3], "A") == 0;
+        run_scope(first ? a : b, first ? b : a, (ULONG)sizeof(a));
+    }
+    printf("P04_FIXED_HOST_OK mode=%s comparisons=%u cases=3 scope_offers=%u scope_attachments=%u\n",
+           argv[3], valid * 3u, offers, attachments);
     return 0;
 }

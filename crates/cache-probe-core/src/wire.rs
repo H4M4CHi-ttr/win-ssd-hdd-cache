@@ -186,6 +186,10 @@ impl Frame {
     pub const fn queued_records(&self) -> u32 {
         self.queued
     }
+    /// Record limit echoed from this request. Zero for non-DRAIN responses.
+    pub const fn maximum(&self) -> u32 {
+        self.maximum
+    }
 }
 
 pub fn decode_response(expected: Request, actual_bytes: &[u8]) -> Result<Frame, ProbeError> {

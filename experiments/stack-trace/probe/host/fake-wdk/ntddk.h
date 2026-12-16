@@ -214,13 +214,19 @@ NTSTATUS IoCallDriver(PDEVICE_OBJECT, PIRP);
 void IoCompleteRequest(PIRP, UCHAR);
 void IoMarkIrpPending(PIRP);
 
+#ifdef P04_LAB_REQUIRE_TOP
+PDEVICE_OBJECT IoGetAttachedDeviceReference(PDEVICE_OBJECT);
+void ObDereferenceObjectDeferDelete(PVOID);
+void h_set_above(int);
+#endif
 /* Host fixture API. None of these names are available to actual WDK source. */
 typedef enum {
     H_CREATE_FDO = 1, H_INITIALIZE_FDO, H_CREATE_CDO, H_CREATE_LINK,
     H_ATTACH_OK, H_ATTACH_FAIL, H_DELETE_LINK, H_DELETE_CDO, H_DELETE_FDO,
     H_DETACH, H_SPIN_RELEASE, H_REMOVE_RELEASE_BEFORE, H_REMOVE_RELEASE_AFTER,
     H_ANDWAIT_ENTER, H_ANDWAIT_END, H_CALL_RETURN_BEFORE, H_SPIN_ACQUIRE_BEFORE,
-    H_EVENT_WAIT, H_FORWARD, H_COMPLETE, H_MARK_PENDING
+    H_EVENT_WAIT, H_FORWARD, H_COMPLETE, H_MARK_PENDING,
+    H_TOP_SAMPLE, H_TOP_RELEASE
 } HOperation;
 typedef struct {
     int delayed;
@@ -238,6 +244,9 @@ void h_reset(void);
 void h_destroy(void);
 PDRIVER_OBJECT h_driver(void);
 PDEVICE_OBJECT h_pdo(void);
+#ifdef P04_LAB_FIXED_SELECTOR
+void h_offer_pdo(PDEVICE_OBJECT);
+#endif
 PDEVICE_OBJECT h_lower(void);
 PDEVICE_OBJECT h_fdo(void);
 PDEVICE_OBJECT h_cdo(void);

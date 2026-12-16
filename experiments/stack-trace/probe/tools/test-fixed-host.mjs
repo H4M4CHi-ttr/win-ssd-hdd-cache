@@ -59,7 +59,9 @@ try {
   inspect(original,'B',true);
   function drive(exe, expected, receipt) {
     const output = run(exe,[String(receipt.payloadRva),String(receipt.byteCount),expected]);
-    assert.equal(output,'P04_FIXED_HOST_OK mode='+expected+' comparisons='+(expected==='invalid'?0:3)+' cases=3');
+    const valid = expected !== 'invalid';
+    assert.equal(output,'P04_FIXED_HOST_OK mode='+expected+' comparisons='+(valid?3:0)+
+      ' cases=3 scope_offers='+(valid?9:0)+' scope_attachments='+(valid?3:0));
     return output;
   }
   console.log(drive(original,'A',baseline), JSON.stringify(baseline));

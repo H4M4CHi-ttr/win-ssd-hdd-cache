@@ -30,6 +30,8 @@
 | 拒否と診断 | [storage側のQUERY](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddstor/ne-ntddstor-bpio_operations)は有効化を伴わない。ENABLE／QUERYを拒否する場合も要求自体は成功で完了し得るため、[OpStatus、拒否元と理由](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddstor/ns-ntddstor-bpio_results)を区別する。DISABLEは失敗させず、未有効なら要求を無視する。minifilter用のAPIをdisk filterに転用しない |
 | 残る実証 | 適格な対象でファイル側の操作・返却情報、必要時にファイルシステムが発行するstorage制御、同一対象の非キャッシュREADと独立した下位記録を照合する。QUERYだけで有効化やフォールバックを判定しない。P04の制御コードと完了ステータスだけで操作種別・拒否元を特定できない |
 
+**ファイル照会の限界。** [通常権限のNTFS対照](../evidence/P04.md#dec-bypass-file-query)で、ストレージ照会を省く指定でも互換フラグ0x08が返った。呼出し成功、操作結果、互換フラグを各々記録する。これらから当該要求のstorage到達、実際の有効化、後続READの経路を推定しない。隔離ゲストでの拒否、実際の経路、製品処置は未確認。
+
 ## 不明経路の処置
 
 1. size/offset/action/identityの不明を「何もしないquery」と解釈しない。
@@ -63,6 +65,10 @@ API名はqueryの実行許可でも、全OSで利用できる保証でもない�
 | AC3　未知potential mutationをcache有効のまま通さない停止条件と、原本を変更しないattach経路を固定 | [装着単独865a0fc2](../evidence/P04.md#dec-ac3-865a0fc2)は限定成立。64 MiB RAM LUへの装着と通常PnP列挙1回。独立下位74要求と74終端応答、WRITE・UNMAP・未分類0、同期2。全域SHA-256と割当ブロック数が前後一致。復元と残留検査に合格。[通常ファイル版](../../experiments/file-block-cache/README.md)では停止要求時の補充禁止と遅延完了を別途検査した。[区画拡張の限定観測](../evidence/P04.md#dec-grow-41f18802)で、この装着位置では拡張コードを待つだけでは変更を検知できないと判明。[再フォーマット](../evidence/P04.md#dec-reformat-d7ef51b3)では区画先頭への最初のWRITE要求より前に19件のWRITEが完了。[転送前の保留位置とdrain条件](#d01-before-forward)を切り分けた。[NTFSの個別拒否](../evidence/P04.md#dec-veto-89f5cd2d)はLOCK・DISMOUNT各2件で成立。[NTFS照会1件の保留と継続](../evidence/P04.md#dec-hold-eb2e6753)と[キュー内の取消](../evidence/P04.md#dec-cancel-9cef6af8)も別々に限定成立。[ゼロ化の保留・継続](../evidence/P04.md#dec-held-zero-0d725a40)は1件成立。製品の転送前障壁は未実証。従来の[82要求の区間](../evidence/P04.md#dec-attach)と[装着前の停止](../evidence/P04.md#dec-ac3-7698124e)は別記録 | 未知の変更候補を有効なcacheに通さない事前停止・拒否と、捕捉位置を通らない構成の除外。今回の結果は指定LUの装着区間に限る | 当該区間の再測定は不要。対象実構成で変更の発行先と捕捉可否を特定し、転送前に停止・drainを完了できる根拠、拒否または構成除外の条件を対応づける | 未知操作を有効なcacheに通さない条件と無変更attachを固定し、構成別の停止・非対応処置を独立判定。製品実装のforward前失効・停止順序は後続検証 |
 | AC4　G1前の独立probeにcache hit/fill/raw cache write/準備操作を持たせず、資料・静的・compile・実Windows traceを区別し、実行/installは別の明示ラボ承認に限定 | **当該版についてAC4適合**。[今回のページング観測版](../evidence/P04.md#dec-paging-479095d0)を含む観測専用の4種の固定SYS、実行collector、対象限定の明示承認、ロードETW・PnP・nativeと各試行で取得した追加記録・復旧を版別に対応付けた。媒体準備と刺激の主体は外部治具／アプリ。製品hit・fill・raw cache write・準備操作はprobeに含まれない。[版と根拠](../evidence/P04.md#dec-versions) | 今回の固定版の判定は終了。新しい版・対象・権限の評価は本判定の外 | 当該版の追加ビルド・再実測は不要。将来は変更したsource・SYS・collector・対象／承認の差分だけ再確認 | 当該版の観測専用契約について成立。D01全体、Windows本番配備、D04/G1/W01等は未受入 |
 
+**AC2の再列挙条件（2026-12-16）。** [固定IDの寿命と実測8区間](../evidence/P04.md#dec-selector-lifetime)を照合した。ホスト模擬では、正常な取り外し後と初期装着の失敗後で、同じロード内の次回装着可否が異なった。実測では固定ID・容量・区画開始位置・対象位置が一致しても、試行ごとの内容が異なった。再ロードや失敗後の再入場で、以前のOS除外・一意性・内容の判断を引き継がない。全クラス登録の起動影響と実機の資格は保留する。
+
+対象機器の候補調査と、実際のModels行の照合を分ける。[固定IDの照合](../../experiments/stack-trace/probe/README.md#check-a-specific-lab-models-id)では、対象の別IDが一意でも、指定したIDがほかの機器の互換IDに一致すれば保留する。OSの役割確認とINFの読戻しは別途必要。過去の実測にこの新しい照合を適用済みとは扱わない。
+
 ### AC1の経路別判断
 
 全体の終了には、Issue #3指定の独立Astraレビューで捕捉位置と対象範囲を判定する必要がある。以下の個別記録を再利用する。 [通常WRITE 4条件](../evidence/P04.md#d01-write-through-20261210) · [共有マッピング](../evidence/P04.md#d01-mapped-raw-paths-20261210) · [単一READの基準記録](../evidence/P04.md#d01-limited-read-baseline)
@@ -70,17 +76,21 @@ API名はqueryの実行許可でも、全OSで利用できる保証でもない�
 | 経路 | 現在の限定証拠 | 残る判断と最小の次証拠 |
 |---|---|---|
 | 通常ファイルWRITE | 同期・バッファード／非バッファード×write-through有無の4ケースを固定。各ケースの計測対象は4 KiBの上書き1回と同じハンドルでの明示flush。[保存した全区間の照合](../evidence/P04.md#dec-late-writes)では、4ケースとも計測対象と重ならない範囲に別のWRITEが各4件 | 他範囲・遅延／部分完了は未確認。必要なケースだけで範囲・順序・下位結果を追加照合。製品のforward前失効は後続検証 |
-| mapped／paging | [旧ケース](../evidence/P04.md#dec-paging-observation)はview/fileの両flushで4 KiB WRITEを確認し、IRPのビットは不明。[別試行479095D0](../evidence/P04.md#dec-paging-479095d0)は共有ビュー4 KiB変更と範囲flushのみ。全4 WRITEを転送前イベントと一意に照合し、対象ID 6は `IRP_PAGING_IO=1`、4,096 B成功完了。ガード・読戻し一致 | 指定した上位位置でのビット識別は完了。同じ刺激は繰り返さない。自然な遅延書き戻し、範囲外3件の由来と一般のメタデータ変更、他構成での捕捉は未確認。ページファイル由来や製品の失効処理は立証していない |
+| mapped／paging | [旧ケース](../evidence/P04.md#dec-paging-observation)はview/fileの両flushで4 KiB WRITEを確認し、IRPのビットは不明。[別試行479095D0](../evidence/P04.md#dec-paging-479095d0)は共有ビュー4 KiB変更と範囲flushのみ。全4 WRITEを転送前イベントと一意に照合し、対象ID 6は `IRP_PAGING_IO=1`、4,096 B成功完了。ガード・読戻し一致 | [通常ファイルでの独立検査](../evidence/P04.md#dec-mapped-lock)では排他範囲ロック中も既存ビューが変更でき、明示flush前にロック所有者が新値を読めた。バイト範囲ロックを停止障壁に使わない。指定した上位位置でのビット識別は完了。同じ刺激は繰り返さない。[明示flushなしの保持](../evidence/P04.md#dec-dirty-window)は通常ファイルと模擬収集器まで。実測で対象WRITEが得られなければ[STOP境界の反例](../evidence/P04.md#dec-stop-cut)も踏まえて帰属を保留する。自然な遅延書き戻し、範囲外3件の由来と一般のメタデータ変更、他構成での捕捉は未確認。ページファイル由来や製品の失効処理は立証していない |
 | raw volume | ロック済み専用RAM LUNのボリューム相対5,865,472バイト。ディスク6,914,048バイトから4,096バイト、要求ID 2。開始マーカー完了 1 < WRITE要求 2 → 成功完了 3 < 終了マーカー要求 6。新値・両ガード一致。 | 単一区画内・ロック保持時に限定。他の対応対象状態を宣言するには、その状態での許可／拒否と下位到達の対照を得る |
 | raw PhysicalDrive | ロック済み専用RAM LUNのディスク相対6,914,048バイト。ディスク6,914,048バイトから4,096バイト、要求ID 2。開始マーカー完了 1 < WRITE要求 2 → 成功完了 3 < 終了マーカー要求 6。新値・両ガード一致。 | 区画内データ1件に限定。区画外または別区画を扱う構成には、その構成での経路・境界・停止／非対応の根拠が必要 |
 | DSM/TRIM・未知DSM | ヒント1117・DSM失敗・異常UNMAP応答の負例と修正版の論理iSCSI 4 KiB正例。v1は入力UNAVAILABLE、v2で転送前Trim/list 1件をnative成功完了と結合。[試行別証拠](../evidence/P04.md#dec-control) | 既知変更は転送前停止・drainとcold再入場、未対応の破壊的操作は拒否、迂回構成は除外（設計推奨）。全DSMの識別・製品障壁・実解放は未受入 |
 | zero / sparse | [通常ファイルの4 KiBゼロ化](../evidence/P04.md#dec-control)は該当範囲のWRITE 1件。[スパース64 KiB](../evidence/P04.md#dec-sparse-3329f122)は16クラスタの割当解除とゼロ読戻し。旧範囲と重なるWRITE・公開DSMは収集中ともに0件 | ファイルのゼロ読戻しから旧セクターのゼロを合成しない。範囲外の変更も個別に扱う。旧セクターの内容、後発のTRIM、一般のゼロ化経路は未確認 |
-| offload copy | [固定したTGT rdwrの能力判定](../evidence/P04.md#dec-odx-fixture)でトークン式ODXの成功試験には不適と確認。Windowsによる拒否やフォールバックは未観測 | 送信元の読出しと宛先の変更を分ける。成功を実証する場合はODX対応が確認された試験先と実際の要求・完了・下位処理の相関が必要。対応不明の変更は拒否し、迂回構成は除外する |
+| offload copy | [固定したTGT rdwr](../evidence/P04.md#dec-odx-fixture)ではトークン式ODXの成功試験はできない。[v2のホスト模擬](../evidence/P04.md#dec-odx-host)では転送前のActionで読出しと書込みを識別できた。宛先を容量外に変えても同一の診断となり、範囲検証は0件。Windowsの拒否やフォールバックは未観測 | Actionだけで宛先範囲の失効や通過を許可しない。未対応のOffloadWriteは転送前に拒否し、迂回構成は除外する案を維持。採否を変えるには対応先での入力検証、宛先全範囲と実際の転送量、下位処理、停止・拒否位置の証拠が必要 |
 | SCSI／ATA／NVMe・adapter-directed制御 | 正規LU宛てB2はP04要求ID 2と対象LUNのITT/CmdSN 84に対応。HBA列挙でDeviceClaimed=TRUE、別窓のP04要求・下流タスク0件。[2経路の結果](../evidence/P04.md#dec-control) | このHBAの内部完結、媒体変更の到達・拒否、物理HDD／SSDの経路は未確定。controller／firmware資料調査は②で終了、有効化可0組。対象実構成未確定で資格保留 |
 | resize／repartition／reformat、offline／再入場 | [MBR単一区画の拡張](../evidence/P04.md#dec-grow-41f18802)は32→33 MiB、拡張制御0件、LBA 0へのWRITE 1件。[同じ区画でのNTFS再作成](../evidence/P04.md#dec-reformat-d7ef51b3)はNTFS識別情報が変わり、WRITEは区画内82件、外1件。拡張は未分類制御、再作成は区画外WRITEで固定判定が保留。[拒否を加えた別試行](../evidence/P04.md#dec-veto-89f5cd2d)は呼び出し中に4件を拒否、P04のWRITEは0件。原本の無変更・API失敗の原因は未確定 | 拡張制御や境界WRITEだけでの停止は不十分。管理操作を通す前に停止とdrainを強制できなければ有効化不可。GPT、再区画、他のフォーマット条件、再検証後のcold再入場は未確認 |
-| BypassIO | [公開仕様と治具の照合](#d01-bypass-scope)で、現行治具は対応NVMeでの肯定例に使えないと判定。既存記録でstorage側の当該制御0件 | 対応構成のファイル要求、拒否理由、実際のREAD経路は未確認。非対応環境の結果で代替しない |
+| BypassIO | [現行治具](#d01-bypass-scope)は対応NVMeでの肯定例に使えず、既存記録のstorage側当該制御は0件。[別のホストのファイル限定QUERY](../evidence/P04.md#dec-bypass-file-query)ではストレージ照会省略時も互換フラグが立った | 対応構成でのファイル要求とstorage側処理の対応、拒否理由、実際のREAD経路は未確認。照会結果だけでは有効化も経路も判断しない |
 
 raw 2経路の根拠は、[試行別の全要求・完了と復旧結果](../evidence/P04.md#d01-mapped-raw-paths-20261210)に記録した。
+
+**発行元の識別限界（2026-12-16）。** [保存23区間の比較](../evidence/P04.md#dec-native-equivalence)では、共有ビュー変更とロック済みraw volume書込みで、開始から末尾までのP04全8レコードが一致した。実読した変更後の値は異なる。この記録から発行元を推定して失効を省く案は採らない。どちらも到達したWRITEの全交差範囲を転送前に保護する。操作固有の拒否・停止には識別可能な上位の根拠が要る。P04が記録していない入力を上位で取得できるかは別判定とする。
+
+**内側の終了マーカー後も続く変更。** [修正版TRIMの同一試行でdisk upperと論理iSCSIを照合](../evidence/P04.md#dec-unmap-tail)した。内側の終了READ後、対象4 KiBと別の範囲でWRITE 3件と同期1件が両層で順序・範囲の対応を示した。同期の前後で別々の4 KiBが同じ16 KiB行に入る。ヒント範囲だけで後続の変更を代表させず、各WRITEの転送前に交差を判定する。各WRITEの発行元やSRB上の観測可能性は未確定。
 
 <a id="d01-before-forward"></a>
 ## 管理要求を止められる位置（2026-12-13）
@@ -97,6 +107,18 @@ raw 2経路の根拠は、[試行別の全要求・完了と復旧結果](../evi
 | disk lower／SRB、adapter・別宛先 | lowerは通過するclass出力に限る。独立した変更経路にはその入口での拒否・事前停止が必要 | upperから下げても、既に消費された管理要求や別スタック宛ての要求は保証できない。実構成の資格保留・有効化可能0組を維持する |
 
 **ファイルの範囲だけを失効する案と、明示flush後に下位の監視を終える案は採らない。** [既存8区間](../evidence/P04.md#dec-late-writes)で観測した28件のWRITEのうち、20件は対象範囲と異なるキャッシュラインに届き、12件は終了マーカー完了後に始まった。発行元を特定できない場合も、対象区画への各WRITEは要求範囲全体について、原本への転送前に失効とwriter登録を行う。先行する管理要求の終了は、後から到着した別のWRITEに対する失効の代わりにならない。保留した操作自体の終端、停止中の旧I/Oの終了、再入場条件はそれぞれ別に確認する。
+
+2026-12-16の[取消・撤回と再入場の検証](../evidence/P04.md#dec-cancel-and-restart)では、通常ファイルのREADが取消受理後も全量成功した。待機期限で書込みを撤回した別例では、遅れたREADを回収しても書込みを再開しなかった。模擬した制御の終了と各READの終端は別に数える。モデルでは、最後のREADが終わっても旧補充元が残ると、新たに公開した行を旧補充元の書込みで失効させ得た。再入場には未完了件数に加え、旧補充元が新規発行できない根拠が必要。製品経路での強制は未確認。
+
+**変更と後続FLUSHに順序の依存がある場合。** [再生モデルの反例](../evidence/P04.md#dec-flush-order)では、停止中の変更をモデル外に置いたまま後続FLUSHを先に受け付けると、下位送信を遅らせても同期対象から変更が漏れた。依存するFLUSHの対象を確定する前に先行変更を登録するか、未発行で撤回されたことを確定する。発行後の取消要求や報告長0は未発行の根拠にならず、別の先行変更も待つ。無関係なハンドルの全要求に一律の順序を仮定しない。
+
+**後続FLUSHの呼出し側の対照。** [一時NTFSファイルの2試行](../evidence/P04.md#dec-flush-host)では、先行1 MiBのWRITE終端と、保留した4 KiB変更の実行または未発行での撤回を別々に確認してから、呼出し側が後続FLUSHを1回発行した。片方だけでは発行しなかった。これは呼出し側が順序を管理できる場合の結果で、別発行元の制御や永続性は未確認。
+
+同じ対照の2スレッド版では、先行WRITEの終端回収と後続4 KiBの適用がそろった後、2つの経路から発行権を競合させ、計測対象のFLUSHは1回だけ成功した。発行失敗時の再送防止は模擬のみ。異なる発行元を製品側で一つの順序に結び付ける実装は未検証。
+
+待機異常をそのスレッドの失敗として返すだけでは、遅れて合流した側が発行できてしまう。発行権の取得と停止を同じ状態で排他する。[修正前後の確認](../evidence/P04.md#dec-flush-host)では、実スレッドとイベントを使い、待ち切れ後の遅着による模擬FLUSHを両順序で防いだ。先に取得済みの発行権を取り戻したり、結果不明の再発行を許可したりしない。
+
+**観測開始の境界。** [実際のdispatchソースを使ったホスト模擬](../evidence/P04.md#dec-begin-gap)では、BEGIN前に追跡対象外と決まったWRITEが、両マーカーの間で下位へ転送・完了しても、全応答がWRITEなしと一致した。欠落0、追跡中0、STOP成功から下位の無変更やdrain完了を認定しない。下位の不出現を判断するには、対象と収録境界を独立に照合した記録が必要。既存の陽性記録は個別の成立範囲を維持する。[ローカル修正版](../evidence/P04.md#dec-admission-candidate)では通常dispatchの先行分が残る間、収録開始を拒否する。[開始応答の確認](../evidence/P04.md#dec-pipe-receipt)を加えても、対象外経路や収録の継続は別途確認する。
 
 ### 停止中に待つもの
 
@@ -127,7 +149,11 @@ raw 2経路の根拠は、[試行別の全要求・完了と復旧結果](../evi
 
 [照会を保留した実測](../evidence/P04.md#dec-hold-eb2e6753)では、対象に到着した同じ照会を、別の通知の取消完了後に一度だけ継続できた。転送を許したのは通知の完了コールバックで、アプリによる完了受領を待つ契約ではない。[照会を先に取り消した実測](../evidence/P04.md#dec-cancel-9cef6af8)では、保留した照会を下位へ渡さず一度だけ局所完了した。両試行のP04の要求・完了記録は同一で、区別には当該フィルターの判断とアプリの終端が必要だった。[第6試行](../evidence/P04.md#dec-held-zero-0d725a40)では通常ファイルの4 KiBゼロ化要求を保留し、先行通知の終端後に1回転送した。転送判断後の明示flush中に対象WRITEを1件確認したが、追加制御2件があり、単一帰属は保留した。[第7試行](../evidence/P04.md#dec-held-zero-324c5937)で追加制御を含む全記録を保全し、対象範囲のWRITE 1件への限定帰属を確認した。作業側が取得した後の取消や解除との競合は別に扱う。いずれも物理leaseの終了、変更を通す前の全発行元の停止や実機の適格性を保証しない。
 
+**観測終了の境界。** [保存23件の照合](../evidence/P04.md#dec-stop-history)では最初のSTOP応答で追跡中0件・キュー0件だった。未完了の有無は後から届いた記録の数だけでは決まらない。受付終了前の要求・完了を各応答のキュー残数を含めて復元し、追跡数と照合する。P04の記録対象外、別経路、製品の親要求・物理リースはこの数に含まれない。
+
 ### 区画拡張での捕捉位置の判断（2026-12-13）
+
+[実測範囲を使ったRust再生](../evidence/P04.md#dec-grow-disjoint)ではLBA 0への512 B WRITEだけを失効しても、別の行では旧READ結果と補充が採用された。事前に全体を停止すると両方を拒否できたが、先行I/Oが残っていても原本WRITEは受け付けた。従って、変更の転送保留、旧結果の不採用、親要求と子I/Oの終了、再検証後のcold再入場を別々に確認する。再生で保留したのは試験側で、実装位置は未採択。
 
 実測した並びは上から `partmgr → P04 → disk → iScsiPrt`。装着位置を変える場合は別判定とする。
 
@@ -135,11 +161,49 @@ raw 2経路の根拠は、[試行別の全要求・完了と復旧結果](../evi
 
 **現在の機器別登録でGROWの制御を必ず先取りできるという案は採らない。** この結論を変えるには、対象限定を保ったまま元の要求を消費する層より手前に位置できる登録根拠、その起動時点の実スタック、同一要求への処理順序の証拠が必要。対象外OSにも作用し得るクラス全体の登録には広げない。
 
+次にpartmgrより上を検査するときは、[先頭行を含めた順序照合](../evidence/P04.md#dec-stack-reader)で対象の一致を確認し、`partmgr-first` ならその位置での試験を始めない。`probe-first` でも元の制御要求と変換後の要求の関係は未確認。現行の保存26件はすべて前者で、後者の動作確認は合成出力に限る。
+
+**現行Extension INFのFilterLevel名だけを変える案は採らない。** [保存26件と同版の基本INF](../evidence/P04.md#dec-base-level)には、指定できる名前付きレベルの定義がなかった。未定義名ではフィルターが追加されない。ゲスト稼働中の基本INF本体のハッシュは未採取。判断を変える最小の証拠は、対象を限定したまま順序を指定できる基本パッケージの定義または別方式の根拠と、その構成で変換前の処理を捕捉できた記録である。
+
 | 候補 | 今回の判断 | 未確認の境界 |
 |---|---|---|
 | 機器別disk upperのP04位置 | アプリが発行した拡張制御は見えず、範囲を持つWRITEは見えた。区画の外にあるLBA 0を、キャッシュ対象データと交差しないという理由で無視できない | 先頭セクターを失効するだけでは、変更前のデータ範囲を使い続ける問題を解消できない。上位がいつ新しい区画情報を使い始めたかは未観測 |
 | disk lower／SRB | 今回の記録はdiskより上で取得した。下へ移すと拡張制御が見えるという根拠はない | 実際の下位要求・分割と管理経路を通らない変更を別に確認する。新しい観測器は採否を決める不足が残る場合に限る |
 | 独立した事前停止 | 変更が許可される前に新規hit・fillと旧結果の返却を止め、既存I/Oと物理leaseの終了を確認する。完了後は個体・区画・範囲を再検証してcoldで再入場する | 管理アプリを通らない操作を含め、変更前に停止を強制できる証拠が必要。変更後の通知は代替にならない |
+
+### 変換前の候補と採否の境界（2026-12-16）
+
+[同一起動の登録値と実効スタック](../evidence/P04.md#dec-class-vs-stack)では、クラス上位のpartmgrはOS・試験LUともに先頭にあり、登録された下位のEhStorClassは両方で表示されなかった。試験LUの短い要約では先頭行が欠けてP04から始まる。登録値の連結やその要約では、partmgrに対する位置を認定しない。
+
+**現行の基本パッケージを維持し、機器別登録のままpartmgrより前を保証できる方式は未確定。** [Microsoftの登録仕様](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-addfilter-directive)では、レベル指定のない基本パッケージでFilterPositionを指定しても順序は定まらない。機器別の従来方式も[機器のリスト](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/devpkey-device-upperfilters)を扱い、[クラス側のリスト](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/devpkey-deviceclass-upperfilters)への挿入位置を指定するものではない。機器別リストの末尾追加に替えるだけの試行は行わない。[InfVerifの対照](../evidence/P04.md#dec-inf-position-check)でも未定義のレベル名は検出されず、導入時の有効性は別途確認が要る。[PnPの装着と開始の順序](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/adding-a-pnp-device-to-a-running-system)を外れて起動後に付け直す案は、先行I/Oと取り外し時の安全性が不明なため採らない。
+
+配置候補を評価するときは対象・OS除外、同一起動の実効順序、[BEGIN時の最上位照合](../evidence/P04.md#dec-top-sample)を分ける。配置確認版の照合はその瞬間に別の装置が上にあれば収録を拒否する。直後の構成変更、直下がpartmgrか、実要求がこの位置を通るかは確定しない。対象を限定して順序を規定する根拠が揃うまで、同じINFでの変更刺激は追加しない。
+
+[転送順を入れ替えた模擬](../evidence/P04.md#dec-grow-order)では、GROWが下位に届く前に別発行のWRITEが完了しても、GROWを先に下位へ転送した場合と同じ収録結果になった。判定には前後マーカーに加え、同じ要求の保留中に転送されず、解除後に一度だけ転送されたこと、または拒否時に転送されなかったことを独立に確認する。記録の入れ子だけから変換元を割り当てない。
+
+**[GROWの原記録とホスト対照](../evidence/P04.md#dec-grow-route-replay)。** 発行側の同一時計で、開始READ完了後にGROWを発行した。開始前の追跡漏れだけではこのGROWの不出現を説明できない。公開制御を直接与えた模擬では下位転送前に番号を記録できたが、1 MiBと2 MiBの拡張量は区別できなかった。P04の記録を利用者側で読んでから元の要求を止められるとは扱わない。
+
+| 配置または契機 | 今回の判断 | 採択に不足する証拠 |
+| --- | --- | --- |
+| 同じ物理ディスク宛てで、変更を処理する層より上 | 元の要求を保留できる候補。現在の機器別登録では位置を保証できない。[上位に装着するAPI](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioattachdevicetodevicestacksafe)は呼出し時点の最上位に接続する。任意の時点での後付けや、以後の全経路を保証する仕組みとして採らない | 対象限定で成立するPnP登録根拠、実際の順序、元の要求を処理前に識別し保留した証拠。拒否・解除時の所有者と結果も必要 |
+| DiskDriveクラス全体の上位フィルター | [クラス内の順序設定](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/devcon-classfilter)は可能だが、[登録対象](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-a-filter-driver)は対象1台に限定されない。現在の機器限定方式として除外 | OS側の起動と障害時の影響は別のAC2評価。AddDeviceの選別だけでは登録の影響を消せない |
+| 変更通知・取り外し通知 | SDK 10.0.26100.0のioevent.hはGUID_IO_DISK_LAYOUT_CHANGEとGUID_IO_VOLUME_CHANGE_SIZEを変更後の通知として定義。[ロック・マウント解除の試行通知](https://learn.microsoft.com/en-us/windows/win32/devio/device-events)には先行ロックがない場合もある。[QUERY_REMOVE](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/handling-a-guid-target-device-query-remove-event)は取り外し用であり、任意のGROWを保留できる根拠にしない | 管理要求そのものへの転送前介入が必要。通知は再検証の契機に限る |
+| disk上位のデータ経路・disk lower／SRB | [下位宛ての別要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iobuildsynchronousfsdrequest)は上の制御位置を経由する保証がない。原要求を止められる位置でも、下位WRITEの保護を個別に確認する。lowerへの移動だけでは上で消費された元の制御を復元できない | 同一対象の制御・変換・下位要求の関係、別宛先の除外、停止中に必要な原本I/Oを塞がない根拠。実際のSRB形式と経路は未確認 |
+
+[拡張時の記録器の滞留量](../evidence/P04.md#dec-fifo-pressure)は最大110/256レコード、同時追跡は最大2/64件。呼出し109で返った16件にMBRへのWRITE要求と完了が含まれ、さらに94件が残っていた。記録器の容量不足を理由に、同じ位置でGROWを再試行する根拠はない。要求の処理主体は特定できていない。
+
+[既存の上位観測器を変えずにdisk lowerへ移す案](../evidence/P04.md#dec-srb-shapes)は、SRBの処理内容を判別する手段としては使えない。WDKの内部制御に対する模擬記録で異なる3入力が一致した。保存済みのLU照会で残したのは整列マスクで、実際のSRB形式は未確認。lower方式の比較は維持する。[通常WRITEと別に残す要求](../evidence/P04.md#dec-other-ids)があれば、各要求の影響を独立に判断する。両方の一覧が空でも論理的な無変更は証明できない。
+
+### 区画拡張とファイルシステム拡張の境界
+
+**NTFSのロック・マウント解除の拒否だけでは、拡張前の停止を強制できない。** [登録済みコールバックの模擬](../evidence/P04.md#dec-extend-scope)で拒否版・保留版ともファイルシステム拡張を通した。実測の変更はディスク宛ての区画拡張であり、両版の登録にデバイス制御は含まれない。
+
+| 変更 | 先に止める必要がある処理 | 配置の判断 |
+| --- | --- | --- |
+| [IOCTL_DISK_GROW_PARTITION](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-ioctl_disk_grow_partition) | 区画の変更。利用中でもロックなしで拡張できる | ディスク宛ての元要求を処理前に止める根拠が必要。NTFSの後続操作への介入では遅い |
+| [FSCTL_EXTEND_VOLUME](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_extend_volume) | ファイルシステムの拡張。既に区画内に余裕があれば先行するGROWもロックも必須ではない | NTFSに届く当該FSCTLのpre-operationはその操作に限った候補。現状は通過し、保留・停止・drainの実証はない |
+
+一方の経路だけを監視して他方を許可しない。両経路について事前に停止・拒否できるか、構成上その変更が起こらない根拠が揃うまで有効化しない。
 
 ### 区画が変わらない再フォーマットの反例（2026-12-13）
 

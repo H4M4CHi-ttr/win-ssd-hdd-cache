@@ -12,7 +12,8 @@ typedef struct {
     OVERLAPPED ov;
     DWORD notice[256];
     BOOL pending;
-    DWORD read_size;
+    DWORD expected_bytes;
+    BOOL cancel_accepted, aborted;
 } Request;
 
 /* All storage submitted to the kernel survives until a matched completion.
@@ -92,6 +93,11 @@ static DWORD terminal(DWORD expected, DWORD status)
     CHECK(r->pending && key == expected && ov == &r->ov);
     r->pending = FALSE;
     if (!defer_log) record("terminal", expected, err, bytes);
+    if (r->cancel_accepted && err == ERROR_OPERATION_ABORTED) {
+        CHECK(!ok && bytes == 0);
+        r->aborted = TRUE;
+        return expected;
+    }
     CHECK(err == status && (!!ok == !status));
     if (expected == 2) {
         const FILE_NOTIFY_INFORMATION *n = (const FILE_NOTIFY_INFORMATION *)r->notice;
@@ -102,7 +108,7 @@ static DWORD terminal(DWORD expected, DWORD status)
         CHECK(n->Action == FILE_ACTION_ADDED && n->FileNameLength == size);
         CHECK(!memcmp(n->FileName, name, size));
     } else {
-        CHECK(bytes == (status == ERROR_SUCCESS ? r->read_size : 0u));
+        CHECK(bytes == (status == ERROR_SUCCESS ? r->expected_bytes : 0u));
     }
     return expected;
 }
@@ -154,11 +160,11 @@ static void try_query(void)
  * owners. IOCP retirement is observed here, not a physical DMA boundary. */
 enum { Block = 4096 };
 static BYTE sample[Block], result[Block];
-static int stopped, resolved, written, committed;
+static int stopped, resolved, written, committed, withdrawn;
 
 static void try_write(void)
 {
-    if (!stopped || written || requests[1].pending || requests[3].pending || !resolved) return;
+    if (!stopped || written || withdrawn || requests[1].pending || requests[3].pending || !resolved) return;
     BYTE data[Block];
     memset(data, 0x42, sizeof(data));
     DWORD n;
@@ -171,7 +177,7 @@ static void try_write(void)
 static void resolve_read(BYTE *bytes, DWORD size)
 {
     CHECK(!resolved && !requests[1].pending);
-    CHECK(size == requests[1].read_size);
+    CHECK(size == requests[1].expected_bytes);
     for (DWORD i = 0; i < size; i++) CHECK(bytes[i] == 0x41);
     committed = !stopped;
     if (committed) memcpy(result, bytes, Block);
@@ -196,7 +202,7 @@ static void result_case(int early, int discard_first)
     record("waiting", 3, ERROR_IO_PENDING, 0);
 
     Request *r = &requests[1];
-    r->read_size = Block;
+    r->expected_bytes = Block;
     BOOL ok = ReadFile(r->file, sample, Block, NULL, &r->ov);
     DWORD err = ok ? 0 : GetLastError();
     CHECK(ok || err == ERROR_IO_PENDING);
@@ -253,7 +259,7 @@ static int inflight_case(int revoke_first)
     bind_request(1, ReOpenFile(blocker, GENERIC_READ, Share,
                                FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING));
     Request *r = &requests[1];
-    r->read_size = Size;
+    r->expected_bytes = Size;
     BOOL ok = ReadFile(r->file, data, Size, NULL, &r->ov);
     DWORD submit = ok ? 0 : GetLastError();
     CHECK(ok || submit == ERROR_IO_PENDING);
@@ -303,7 +309,7 @@ static int inflight_case(int revoke_first)
 
 /* Two overlapping reads share the write gate but never the destination.
  * Accept either IOCP order. Only inspect storage after its own terminal. */
-static int two_reads(void)
+static int two_reads(int cancel_tail, int expire)
 {
     enum { Size = 1 << 20 };
     BYTE *storage = VirtualAlloc(NULL, Size + Block, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -317,11 +323,11 @@ static int two_reads(void)
     for (DWORD k = 1; k <= 3; k += 2) {
         bind_request(k, ReOpenFile(blocker, GENERIC_READ, Share,
                                    FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING));
-        requests[k].read_size = k == 1 ? Block : Size;
+        requests[k].expected_bytes = k == 1 ? Block : Size;
     }
     for (DWORD k = 1; k <= 3; k += 2) {
         Request *r = &requests[k];
-        BOOL ok = ReadFile(r->file, k == 1 ? storage : storage + Block, r->read_size, NULL, &r->ov);
+        BOOL ok = ReadFile(r->file, k == 1 ? storage : storage + Block, r->expected_bytes, NULL, &r->ov);
         submit[k] = ok ? 0 : GetLastError();
         CHECK(ok || submit[k] == ERROR_IO_PENDING);
         r->pending = TRUE;
@@ -336,24 +342,64 @@ static int two_reads(void)
     Request *tail = &requests[last];
     BOOL done = GetOverlappedResult(tail->file, &tail->ov, &n, FALSE);
     DWORD probe = done ? 0 : GetLastError();
-    CHECK(done ? n == tail->read_size : (probe == ERROR_IO_INCOMPLETE && submit[last] == ERROR_IO_PENDING));
-    /* Emit only after the probe so stdout cannot delay sampling. */
-    for (DWORD k = 1; k <= 3; k += 2) record("read", k, submit[k], requests[k].read_size);
+    CHECK(done ? n == tail->expected_bytes : (probe == ERROR_IO_INCOMPLETE && submit[last] == ERROR_IO_PENDING));
+    DWORD cancel_error = 0;
+    DWORD wait = WAIT_OBJECT_0;
+    if (expire && !done) {
+        wait = WaitForSingleObject(tail->ov.hEvent, 0);
+        CHECK(wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT);
+        if (wait == WAIT_TIMEOUT) {
+            withdrawn = 1;
+            try_write();
+            CHECK(tail->pending && !written);
+        }
+    }
+    if (cancel_tail && !done) {
+        tail->cancel_accepted = CancelIoEx(tail->file, &tail->ov);
+        cancel_error = tail->cancel_accepted ? 0 : GetLastError();
+        try_write();
+        CHECK(!written && tail->pending);
+    }
+    /* Emit after the probe and optional cancellation to avoid stdout delays. */
+    for (DWORD k = 1; k <= 3; k += 2) record("read", k, submit[k], requests[k].expected_bytes);
     record("stop", 0, 0, 0);
-    record("terminal", first, 0, requests[first].read_size);
+    record("terminal", first, 0, requests[first].expected_bytes);
     record("probe", last, probe, 0);
+    if (expire && !done) {
+        record("wait", last, wait, 0);
+        if (withdrawn) record("withdraw", 0, 0, 0);
+    }
+    if (cancel_tail && !done) {
+        record("cancel_read", last, cancel_error, 0);
+        CHECK(tail->cancel_accepted || cancel_error == ERROR_NOT_FOUND);
+        record("held", last, 0, 0);
+    }
     for (DWORD i = 0; i < 2; ++i) {
         DWORD k = i ? last : first;
         if (i) terminal(last, ERROR_SUCCESS);
         Request *r = &requests[k];
         BYTE *bytes = k == 1 ? storage : storage + Block;
-        for (DWORD j = 0; j < r->read_size; ++j) CHECK(bytes[j] == 0x41);
         for (DWORD j = 0; j < Block; ++j) CHECK(result[j] == 0xcc);
-        record("private", k, 0, r->read_size);
+        if (r->aborted) {
+            /* A cancelled READ supplies no usable bytes. */
+            record("aborted", k, ERROR_OPERATION_ABORTED, 0);
+        } else {
+            for (DWORD j = 0; j < r->expected_bytes; ++j) CHECK(bytes[j] == 0x41);
+            record("private", k, 0, r->expected_bytes);
+        }
         CHECK(CloseHandle(r->file) && CloseHandle(r->ov.hEvent));
     }
+    if (expire) {
+        /* Even after the final dequeue a withdrawn write must stay withdrawn. */
+        if (withdrawn) try_write();
+        CHECK(!written && SetFilePointer(blocker, 0, NULL, FILE_BEGIN) == 0);
+        memset(storage, 0, Size);
+        CHECK(ReadFile(blocker, storage, Size, &n, NULL) && n == Size);
+        for (DWORD j = 0; j < Size; ++j) CHECK(storage[j] == 0x41);
+        record("unchanged", 0, 0, n);
+    }
     CHECK(VirtualFree(storage, 0, MEM_RELEASE));
-    if (!done) {
+    if (!expire && !done) {
         try_write();
         CHECK(written && SetFilePointer(blocker, 0, NULL, FILE_BEGIN) == 0);
         CHECK(ReadFile(blocker, result, Block, &n, NULL) && n == Block);
@@ -362,6 +408,207 @@ static int two_reads(void)
     }
     expect_empty();
     CHECK(CloseHandle(blocker) && CloseHandle(port));
+    record("closed", 0, 0, 0);
+    return 0;
+}
+
+/* The dependent flush is requested by the harness, not submitted to NTFS
+ * until both prior operations are resolved. All state belongs to one thread. */
+enum Change { HeldChange, AppliedChange, WithdrawnChange };
+typedef struct {
+    enum Change change;
+    BOOL flushed;
+} OrderedFlush;
+
+static void try_flush(OrderedFlush *order)
+{
+    if (order->flushed || order->change == HeldChange || requests[1].pending) return;
+    CHECK(FlushFileBuffers(blocker));
+    order->flushed = TRUE;
+    record("flush", 3, 0, 0);
+}
+
+#include "flush_claim.h"
+
+static DWORD WINAPI apply_change(void *context)
+{
+    FlushRace *race = context;
+    DWORD n;
+    if (!WriteFile(race->file, race->change, Block, &n, NULL) || n != Block) return stop_flush(race, 5);
+    return publish_and_claim(race, &race->writer, 2);
+}
+
+static void race_flush(DWORD offset)
+{
+    /* Keep state alive even on the process-exit path. The helper never
+     * inspects the OVERLAPPED or the bulk buffer owned by the caller. */
+    static FlushRace race;
+    DWORD code;
+    race.file = blocker;
+    CHECK(SetFilePointer(blocker, (LONG)offset, NULL, FILE_BEGIN) == offset);
+    memset(race.change, 0x43, Block);
+    race.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(race.ready);
+    HANDLE worker = CreateThread(NULL, 0, apply_change, &race, 0, NULL);
+    CHECK(worker);
+    terminal(1, ERROR_SUCCESS);
+    DWORD rc = publish_and_claim(&race, &race.prior, 1);
+    CHECK(WaitForSingleObject(worker, LimitMs) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeThread(worker, &code) && !code && !rc);
+    CHECK(CloseHandle(worker) && CloseHandle(race.ready));
+    CHECK(race.bits == 7 && race.prior.issued != race.writer.issued);
+    /* Emit by role after joining. The atomic return values carry the order. */
+    record("apply", 2, 0, Block);
+    record("arrive", 1, 0, (DWORD)race.prior.after_publish);
+    record("arrive", 2, 0, (DWORD)race.writer.after_publish);
+    record("claim", 1, 0, (DWORD)race.prior.before_claim);
+    record("claim", 2, 0, (DWORD)race.writer.before_claim);
+    record("flush", race.prior.issued ? 1 : 2, 0, 0);
+}
+
+static int ordered_flush(int withdraw, int race)
+{
+    enum { Bulk = 1 << 20, Total = Bulk + 2 * Block };
+    BYTE *data = VirtualAlloc(NULL, Total, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(data && ((ULONG_PTR)data % Block) == 0);
+    DWORD n;
+    memset(data, 0x41, Total);
+    CHECK(WriteFile(blocker, data, Total, &n, NULL) && n == Total);
+    CHECK(FlushFileBuffers(blocker));
+    bind_request(1, ReOpenFile(blocker, GENERIC_WRITE, Share,
+                               FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING));
+    Request *prior = &requests[1];
+    prior->expected_bytes = Bulk;
+    memset(data, 0x42, Bulk);
+    BOOL ok = WriteFile(prior->file, data, Bulk, NULL, &prior->ov);
+    DWORD submit = ok ? 0 : GetLastError();
+    CHECK(ok || submit == ERROR_IO_PENDING);
+    prior->pending = TRUE;
+    OrderedFlush order = {HeldChange, FALSE};
+    try_flush(&order);
+    CHECK(!order.flushed);
+    BOOL done = GetOverlappedResult(prior->file, &prior->ov, &n, FALSE);
+    DWORD probe = done ? 0 : GetLastError();
+    CHECK(done ? n == Bulk : (probe == ERROR_IO_INCOMPLETE && submit == ERROR_IO_PENDING));
+    /* No logging between submission and the nonwaiting sample. */
+    record("writer", 1, submit, Bulk);
+    record("hold", 2, 0, Block);
+    record("flush_request", 3, 0, 0);
+    record("probe", 1, probe, 0);
+    if (!done && withdraw) {
+        order.change = WithdrawnChange;
+        record("withdraw", 2, 0, 0);
+        try_flush(&order);
+        CHECK(!order.flushed);
+    }
+    if (race && !done) race_flush(Bulk);
+    else terminal(1, ERROR_SUCCESS);
+    if (!done && !race) {
+        try_flush(&order);
+        if (!withdraw) {
+            CHECK(!order.flushed && order.change == HeldChange);
+            CHECK(SetFilePointer(blocker, Bulk, NULL, FILE_BEGIN) == Bulk);
+            memset(data, 0x43, Block);
+            CHECK(WriteFile(blocker, data, Block, &n, NULL) && n == Block);
+            order.change = AppliedChange;
+            record("apply", 2, 0, n);
+        }
+        try_flush(&order);
+        try_flush(&order);
+        CHECK(order.flushed);
+    }
+    if (!done) {
+        HANDLE verify = ReOpenFile(blocker, GENERIC_READ, Share, FILE_FLAG_NO_BUFFERING);
+        CHECK(verify != INVALID_HANDLE_VALUE);
+        memset(data, 0, Total);
+        CHECK(ReadFile(verify, data, Total, &n, NULL) && n == Total);
+        CHECK(CloseHandle(verify));
+        for (DWORD i = 0; i < Bulk; ++i) CHECK(data[i] == 0x42);
+        record("check_prior", 1, 0, Bulk);
+        for (DWORD i = Bulk + Block; i < Total; ++i) CHECK(data[i] == 0x41);
+        record("check_guard", 0, 0, Block);
+        for (DWORD i = Bulk; i < Bulk + Block; ++i) CHECK(data[i] == (withdraw ? 0x41 : 0x43));
+        record(withdraw ? "unchanged" : "changed", 2, 0, Block);
+    }
+    expect_empty();
+    CHECK(VirtualFree(data, 0, MEM_RELEASE));
+    CHECK(CloseHandle(prior->file) && CloseHandle(prior->ov.hEvent));
+    CHECK(CloseHandle(blocker) && CloseHandle(port));
+    record("closed", 0, 0, 0);
+    return 0;
+}
+
+/* Compare the same bytes through a surviving shared view and an independent
+ * file opening. No volume lock, device I/O or durable-write claim. */
+static void expect_blocked_read(HANDLE reader)
+{
+    LARGE_INTEGER middle = {0};
+    middle.QuadPart = Block;
+    CHECK(SetFilePointerEx(reader, middle, NULL, FILE_BEGIN));
+    DWORD n = 0;
+    BOOL ok = ReadFile(reader, sample, Block, &n, NULL);
+    DWORD error = ok ? 0 : GetLastError();
+    record("blocked", 3, error, n);
+    CHECK(!ok && error == ERROR_LOCK_VIOLATION && !n);
+}
+
+static int mapped_lock(void)
+{
+    enum { Size = 3 * Block };
+    static BYTE expected[Size], actual[Size];
+    memset(expected, 0x51, Block);
+    memset(expected + Block, 0x41, Block);
+    memset(expected + 2 * Block, 0x61, Block);
+    HANDLE writer = ReOpenFile(blocker, GENERIC_READ | GENERIC_WRITE, Share, 0);
+    CHECK(writer != INVALID_HANDLE_VALUE);
+    DWORD n;
+    CHECK(WriteFile(writer, expected, Size, &n, NULL) && n == Size && FlushFileBuffers(writer));
+    record("initial", 1, 0, n);
+    HANDLE mapping = CreateFileMappingW(writer, NULL, PAGE_READWRITE, 0, 0, NULL);
+    CHECK(mapping);
+    BYTE *view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, Size);
+    CHECK(view && !memcmp(view, expected, Size));
+    CHECK(CloseHandle(mapping) && CloseHandle(writer));
+    record("view_only", 1, 0, Size);
+    HANDLE reader = ReOpenFile(blocker, GENERIC_READ, Share, 0);
+    CHECK(reader != INVALID_HANDLE_VALUE);
+    DWORD restrictive = FILE_SHARE_READ | FILE_SHARE_DELETE;
+    HANDLE denied = ReOpenFile(blocker, GENERIC_READ, restrictive, 0);
+    DWORD error = denied == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    record("share_conflict", 2, error, 0);
+    CHECK(denied == INVALID_HANDLE_VALUE && error == ERROR_SHARING_VIOLATION);
+    held.Offset = Block;
+    CHECK(LockFileEx(blocker, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                     0, Block, 0, &held));
+    record("locked", 2, 0, Block);
+    expect_blocked_read(reader);
+    memset(view + Block, 0x42, Block);
+    record("mapped_change", 1, 0, Block);
+    /* Read through the lock owner's separate opening while the view
+     * is live, before even requesting writeback of the dirty page. */
+    LARGE_INTEGER zero = {0}, length;
+    CHECK(SetFilePointerEx(blocker, zero, NULL, FILE_BEGIN));
+    CHECK(ReadFile(blocker, actual, Size, &n, NULL) && n == Size);
+    memset(expected + Block, 0x42, Block);
+    CHECK(!memcmp(actual, expected, Size));
+    record("owner_read", 2, 0, n);
+    CHECK(FlushViewOfFile(view + Block, Block));
+    record("view_flush", 1, 0, Block);
+    expect_blocked_read(reader);
+    CHECK(UnmapViewOfFile(view));
+    record("unmapped", 1, 0, 0);
+    HANDLE after = ReOpenFile(blocker, GENERIC_READ, restrictive, 0);
+    CHECK(after != INVALID_HANDLE_VALUE);
+    record("share_open", 2, 0, 0);
+    CHECK(UnlockFileEx(blocker, 0, Block, 0, &held));
+    record("unlocked", 2, 0, Block);
+    CHECK(GetFileSizeEx(reader, &length) && length.QuadPart == Size);
+    CHECK(SetFilePointerEx(reader, zero, NULL, FILE_BEGIN));
+    memset(actual, 0, Size);
+    CHECK(ReadFile(reader, actual, Size, &n, NULL) && n == Size);
+    CHECK(!memcmp(actual, expected, Size));
+    record("verified", 3, 0, n);
+    CHECK(CloseHandle(after) && CloseHandle(reader) && CloseHandle(blocker) && CloseHandle(port));
     record("closed", 0, 0, 0);
     return 0;
 }
@@ -376,8 +623,14 @@ int main(int argc, char **argv)
     int drain = early || discard_first || !strcmp(argv[1], "drain-first");
     int revoke_first = !strcmp(argv[1], "revoke-first");
     int inflight = revoke_first || !strcmp(argv[1], "inflight");
-    int two = !strcmp(argv[1], "two");
-    CHECK(two || inflight || drain || reverse || cancelled || !strcmp(argv[1], "forward"));
+    int cancel_tail = !strcmp(argv[1], "two-cancel");
+    int expire = !strcmp(argv[1], "two-expire");
+    int two = cancel_tail || expire || !strcmp(argv[1], "two");
+    int withdraw = !strcmp(argv[1], "flush-withdraw");
+    int race = !strcmp(argv[1], "flush-race");
+    int ordered = withdraw || race || !strcmp(argv[1], "flush-order");
+    int mapped = !strcmp(argv[1], "mapped-lock");
+    CHECK(mapped || ordered || two || inflight || drain || reverse || cancelled || !strcmp(argv[1], "forward"));
     LARGE_INTEGER freq;
     CHECK(QueryPerformanceFrequency(&freq) && freq.QuadPart > 0 && freq.QuadPart <= MAXDWORD);
     record("clock", 0, 0, (DWORD)freq.QuadPart);
@@ -388,10 +641,14 @@ int main(int argc, char **argv)
     CHECK(GetVolumeInformationW(root, NULL, 0, NULL, NULL, NULL, fs, 32) && !_wcsicmp(fs, L"NTFS"));
     port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
     CHECK(port);
-    blocker = CreateFileW(L"hold.tmp", GENERIC_READ | GENERIC_WRITE | DELETE, Share, NULL,
+    DWORD access = GENERIC_READ | DELETE;
+    if (!mapped) access |= GENERIC_WRITE;
+    blocker = CreateFileW(L"hold.tmp", access, Share, NULL,
         CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
     CHECK(blocker != INVALID_HANDLE_VALUE);
-    if (two) return two_reads();
+    if (mapped) return mapped_lock();
+    if (ordered) return ordered_flush(withdraw, race);
+    if (two) return two_reads(cancel_tail, expire);
     if (inflight) return inflight_case(revoke_first);
     bind_request(3, ReOpenFile(blocker, GENERIC_READ | GENERIC_WRITE, Share, FILE_FLAG_OVERLAPPED));
     if (drain) {

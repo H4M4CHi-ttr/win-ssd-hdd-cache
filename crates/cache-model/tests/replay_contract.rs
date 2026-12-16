@@ -723,6 +723,133 @@ fn old_completed_write_cannot_publish_over_new_content_owner() {
     assert_eq!(r.decision(17), Some(Decision::Accepted));
 }
 
+// Synthetic trace-v1 projection of the first 512 bytes of D01 GROW.
+// The changed CHS bytes and sector counts come from the paired reads.
+// Other bytes are synthetic. Line 1 represents a disjoint data line, not
+// a real partition start. This model does not interpret partition tables.
+#[test]
+fn d01_mbr_invalidation_does_not_close_a_disjoint_cache_line() {
+    let sector = |chs: &str, count: &str| {
+        let mut bytes = "00".repeat(512);
+        bytes.replace_range(451 * 2..453 * 2, chs);
+        bytes.replace_range(458 * 2..462 * 2, count);
+        bytes
+    };
+    let before = sector("3430", "00000100");
+    let after = sector("5511", "00080100");
+    let initial = before + &"00".repeat(4096 - 512) + &"41".repeat(4096);
+    for line in [0, 1] {
+        let at = line * 4096;
+        let data = if line == 0 { "00080100" } else { "41414141" };
+        for hit in [false, true] {
+            for (stop_first, hold) in [(false, false), (true, false), (true, true)] {
+                let mut events = warm(line, 4096);
+                if hit {
+                    events.extend([
+                        read(2, at + 458, 4),
+                        cache_io(3, 2, None),
+                        transfer(3, 0, 4),
+                    ]);
+                } else {
+                    events.truncate(7); // cache write in flight, not published
+                }
+                let mutation = [
+                    write(8, 0, &after, false),
+                    io(8, 8, "origin_write"),
+                    transfer(8, 0, 512),
+                    complete(8, "ok", 512),
+                    mutation_commit(8, 8),
+                ];
+                if stop_first {
+                    events.push(invalidate());
+                }
+                if !hold {
+                    // Even a disabled cache still admits ordinary origin writes.
+                    let start = events.len();
+                    events.extend_from_slice(&mutation);
+                    let overlap = run_trace(&trace(&initial, &events[..start + 2]));
+                    assert_eq!(overlap.decision(start + 1), Some(Decision::Accepted));
+                    assert_eq!(overlap.evidence().pending_ios, 2);
+                }
+                if hit {
+                    events.extend([complete(3, "ok", 4), commit(2, 3)]);
+                } else {
+                    events.extend([complete(2, "ok", 4096), publish(2)]);
+                }
+                let old = events.len() - 1;
+                let accepted = line != 0 && !stop_first;
+                events.push(cache_visible(accepted));
+                if hold {
+                    // Only the external caller has withheld the mutation.
+                    events.push(control("retire_request", 1));
+                    let retired_fill = events.len() - 1;
+                    if hit {
+                        let prior = if line == 0 { "00000100" } else { data };
+                        events.extend([
+                            control("retire_request", 2),
+                            io(4, 2, "origin_read"),
+                            transfer(4, 0, 4),
+                            complete(4, "ok", 4),
+                            commit(2, 4),
+                            assert_read(2, prior, "1111"),
+                            control("retire_request", 2),
+                        ]);
+                    }
+                    let cut = run_trace(&trace(&initial, &events));
+                    assert_eq!(cut.evidence().pending_ios, 0);
+                    assert_eq!(cut.decision(old), Some(Decision::Rejected));
+                    assert_eq!(cut.decision(retired_fill), Some(Decision::Accepted));
+                    if hit {
+                        assert_eq!(cut.decision(retired_fill + 1), Some(Decision::Pending));
+                        assert_eq!(cut.decision(events.len() - 1), Some(Decision::Accepted));
+                    }
+                    events.extend_from_slice(&mutation);
+                }
+                if !stop_first {
+                    events.push(invalidate());
+                }
+                let restart = events.len();
+                events.extend([resume(), cache_visible(false)]);
+                if hit && !hold && !accepted {
+                    events.extend([
+                        io(4, 2, "origin_read"),
+                        transfer(4, 0, 4),
+                        complete(4, "ok", 4),
+                        commit(2, 4),
+                    ]);
+                }
+                if hit && !hold {
+                    events.push(assert_read(2, data, "1111"));
+                }
+                events.extend([
+                    read(9, at + 458, 4),
+                    io(9, 9, "origin_read"),
+                    transfer(9, 0, 4),
+                    complete(9, "ok", 4),
+                    commit(9, 9),
+                    assert_read(9, data, "1111"),
+                ]);
+                let result = run_trace(&trace(&initial, &events));
+                let evidence = result.evidence();
+                assert_eq!(
+                    evidence.outcome,
+                    Outcome::Passed,
+                    "{line} {hit} {stop_first} {hold}: {evidence:?}"
+                );
+                assert_eq!(evidence.terminal, Terminal::Drained);
+                let expected = if accepted {
+                    Decision::Accepted
+                } else {
+                    Decision::Rejected
+                };
+                assert_eq!(result.decision(old), Some(expected));
+                assert_eq!(result.decision(restart), Some(Decision::Accepted));
+                assert_eq!(result.caller_result(8).unwrap().reported(), 512);
+            }
+        }
+    }
+}
+
 #[test]
 fn reformat_write_invalidates_the_ninth_line_before_forwarding() {
     // D01 request 217. Rebase partition line 375 to zero. Only the offset
@@ -1148,6 +1275,247 @@ fn d01_cold_resume_cannot_certify_that_old_fill_sources_are_retired() {
     let violation = retired.evidence().violation.as_ref().unwrap();
     assert_eq!(violation.event_index, 8);
     assert_eq!(violation.code, ViolationCode::InvalidPhase);
+}
+
+#[test]
+fn d01_deferred_mutation_must_precede_admission_of_a_dependent_flush() {
+    use cache_types::trace::IoStatus;
+    // The external caller ordered this mutation before the flush. In the
+    // counterexample only lower dispatch waits. The reference cannot recover
+    // ordering that the caller omitted from the parent admission sequence.
+    for (request, target, result, reported, visible, known) in [
+        (
+            write(1, 0, "4243", false),
+            "origin_write",
+            "io_error",
+            0,
+            "4241",
+            "11",
+        ),
+        (discard(1, 0, 1), "origin_discard", "ok", 1, "0041", "01"),
+    ] {
+        for early in [true, false] {
+            let mut events = vec![invalidate()];
+            let flush = control("flush_submit", 2);
+            if early {
+                events.extend([flush, request.clone()]);
+            } else {
+                events.extend([request.clone(), flush]);
+            }
+            events.extend([
+                io(1, 1, target),
+                transfer(1, 0, 1),
+                complete(1, result, reported),
+                mutation_commit(1, 1),
+                origin(visible, known),
+                io(2, 2, "origin_flush"),
+            ]);
+            let at = events.len();
+            let mut no_persist = events.clone();
+            no_persist.extend([
+                complete(2, "ok", 0),
+                mutation_commit(2, 2),
+                power_loss(),
+                origin("4141", "11"),
+            ]);
+            let r = run_trace(&trace("4141", &no_persist));
+            assert_eq!(r.decision(at - 1), Some(Decision::Accepted));
+            let mutation = r.caller_result(1).unwrap();
+            assert_eq!(mutation.reported(), reported);
+            let expected_status = if result == "ok" {
+                IoStatus::Ok
+            } else {
+                IoStatus::IoError
+            };
+            assert_eq!(mutation.status(), expected_status);
+            if early {
+                assert_eq!(r.evidence().outcome, Outcome::Passed, "{:?}", r.evidence());
+                assert_eq!(r.evidence().terminal, Terminal::PowerLoss);
+                assert_eq!(r.caller_result(2).unwrap().status(), IoStatus::Ok);
+                continue;
+            }
+            let failure = r.evidence().violation.as_ref().unwrap();
+            assert_eq!(failure.event_index, at as u64);
+            assert_eq!(failure.code, ViolationCode::FlushNotDurable);
+            events.extend([
+                persist(1, 0, 1),
+                complete(2, "ok", 0),
+                mutation_commit(2, 2),
+                power_loss(),
+                origin(visible, known),
+            ]);
+            let good = run_trace(&trace("4141", &events));
+            assert_eq!(
+                good.evidence().outcome,
+                Outcome::Passed,
+                "{:?}",
+                good.evidence()
+            );
+            assert_eq!(good.evidence().terminal, Terminal::PowerLoss);
+        }
+    }
+}
+
+#[test]
+fn d01_withdrawing_one_change_cannot_release_another_changes_flush() {
+    // A is already admitted. B is held outside the model. The caller has
+    // ordered the flush after both. Only a pre-admission withdrawal removes B.
+    for withdraw in [true, false] {
+        let mut events = vec![
+            write(1, 0, "42", false),
+            io(1, 1, "origin_write"),
+            transfer(1, 0, 1),
+            invalidate(),
+        ];
+        if !withdraw {
+            events.extend([
+                discard(2, 1, 1),
+                io(2, 2, "origin_discard"),
+                transfer(2, 0, 1),
+                r#"{"event":"cancel_io","io":"2"}"#.into(),
+            ]);
+        }
+        let start = events.len();
+        events.extend([
+            control("flush_submit", 3),
+            io(3, 3, "origin_flush"),
+            complete(1, "ok", 1),
+            mutation_commit(1, 1),
+            persist(1, 0, 1),
+            io(4, 3, "origin_flush"),
+        ]);
+        let gate = run_trace(&trace("4141", &events));
+        assert_eq!(gate.evidence().violation, None);
+        assert_eq!(gate.decision(start + 1), Some(Decision::Pending));
+        let flush_io = if withdraw {
+            assert_eq!(gate.decision(start + 5), Some(Decision::Accepted));
+            4
+        } else {
+            assert_eq!(gate.decision(start + 5), Some(Decision::Pending));
+            events.extend([
+                complete(2, "cancelled", 0),
+                mutation_commit(2, 2),
+                io(5, 3, "origin_flush"),
+            ]);
+            // A cancelled completion reporting zero cannot undo a transfer.
+            let mut missing = events.clone();
+            missing.push(complete(5, "ok", 0));
+            let bad = run_trace(&trace("4141", &missing));
+            let violation = bad.evidence().violation.as_ref().unwrap();
+            assert_eq!(violation.code, ViolationCode::FlushNotDurable);
+            assert_eq!(violation.event_index, missing.len() as u64 - 1);
+            events.push(persist(2, 0, 1));
+            5
+        };
+        events.extend([
+            complete(flush_io, "ok", 0),
+            mutation_commit(3, flush_io),
+            power_loss(),
+            if withdraw {
+                origin("4241", "11")
+            } else {
+                origin("4200", "10")
+            },
+        ]);
+        let r = run_trace(&trace("4141", &events));
+        assert_eq!(r.evidence().outcome, Outcome::Passed, "{:?}", r.evidence());
+        assert_eq!(r.evidence().terminal, Terminal::PowerLoss);
+        assert_eq!(r.caller_result(2).is_none(), withdraw);
+        if let Some(cancelled) = r.caller_result(2) {
+            assert_eq!(cancelled.status(), cache_types::trace::IoStatus::Cancelled);
+            assert_eq!(cancelled.reported(), 0);
+        }
+    }
+}
+
+#[test]
+fn d01_old_producer_can_displace_a_fresh_fill_after_the_last_hit_drains() {
+    // Cancel the old producer after its source has sampled A. No child remains
+    // in flight when B becomes authoritative and the session resumes cold.
+    let mut stopped = warm(0, 1)[..5].to_vec();
+    stopped.extend([
+        control("cancel_request", 1),
+        invalidate(),
+        write(2, 0, "42", false),
+        io(2, 2, "origin_write"),
+        transfer(2, 0, 1),
+        complete(2, "ok", 1),
+        mutation_commit(2, 2),
+        control("retire_request", 2),
+    ]);
+    for retire_source in [false, true] {
+        let mut events = stopped.clone();
+        if retire_source {
+            events.push(control("retire_request", 1));
+        }
+        let restart = events.len();
+        events.extend([
+            resume(),
+            bind(0),
+            fill(3, 0),
+            io(3, 3, "origin_read"),
+            transfer(3, 0, 1),
+            complete(3, "ok", 1),
+            cache_io(4, 3, Some(3)),
+            transfer(4, 0, 1),
+            complete(4, "ok", 1),
+            publish(4),
+            control("retire_request", 3),
+            cache_visible(true),
+            read(4, 0, 1),
+            cache_io(5, 4, None),
+            transfer(5, 0, 1),
+        ]);
+        if !retire_source {
+            events.push(cache_io(6, 1, Some(1)));
+            let busy = run_trace(&trace("41", &events));
+            assert_eq!(busy.decision(events.len() - 1), Some(Decision::Pending));
+        }
+        events.extend([
+            complete(5, "ok", 1),
+            commit(4, 5),
+            assert_read(4, "42", "1"),
+            control("retire_request", 4),
+            cache_visible(true),
+        ]);
+        let fresh = run_trace(&trace("41", &events));
+        assert_eq!(fresh.evidence().violation, None);
+        assert_eq!(fresh.decision(restart), Some(Decision::Accepted));
+        assert_eq!(fresh.evidence().pending_ios, 0);
+        if retire_source {
+            assert_eq!(fresh.evidence().terminal, Terminal::Drained);
+            assert_eq!(fresh.decision(restart - 1), Some(Decision::Accepted));
+        }
+        let late = events.len();
+        events.push(cache_io(7, 1, Some(1)));
+        if retire_source {
+            let blocked = run_trace(&trace("41", &events));
+            let v = blocked.evidence().violation.as_ref().unwrap();
+            assert_eq!(v.code, ViolationCode::InvalidPhase);
+            assert_eq!(v.event_index, late as u64);
+            continue;
+        }
+        events.extend([
+            cache_visible(false),
+            transfer(7, 0, 1),
+            complete(7, "ok", 1),
+            publish(7),
+            cache_visible(false),
+            control("retire_request", 1),
+            assert_read(4, "42", "1"),
+        ]);
+        let input = trace("41", &events);
+        let r = run_trace(&input);
+        assert_eq!(r.decision(late), Some(Decision::Accepted));
+        assert_eq!(r.decision(late + 4), Some(Decision::Rejected));
+        assert_eq!(r.origin()[0].value(), b'B');
+        assert_eq!(r.evidence().outcome, Outcome::Passed);
+        assert_eq!(r.evidence().terminal, Terminal::Drained);
+        let bad = run_trace_with_fault(&input, Fault::StaleFill);
+        let v = bad.evidence().violation.as_ref().unwrap();
+        assert_eq!(v.code, ViolationCode::StalePublication);
+        assert_eq!(v.event_index, (late + 4) as u64);
+    }
 }
 
 #[test]

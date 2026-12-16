@@ -503,6 +503,29 @@ impl CaptureBuilder {
                 .is_some_and(|f| f.state == 3 && f.active == 0 && f.queued == 0)
     }
 
+    /// Exact archive prefix and clean first response, before any later call.
+    /// This is a transport receipt only. It says nothing about device idleness.
+    pub fn begin_prefix(&self) -> Option<[u8; PREFIX_BYTES + HEADER_BYTES]> {
+        let [frame] = self.frames.as_slice() else {
+            return None;
+        };
+        let [raw] = self.raw_frames.as_slice() else {
+            return None;
+        };
+        if !self.normal_draining_allowed()
+            || self.faults != 0
+            || self.outstanding.is_some()
+            || !first_baseline(frame)
+            || raw.len() != HEADER_BYTES
+        {
+            return None;
+        }
+        let mut bytes = [0; PREFIX_BYTES + HEADER_BYTES];
+        bytes[..PREFIX_BYTES].copy_from_slice(&prefix(self.session.get()));
+        bytes[PREFIX_BYTES..].copy_from_slice(raw);
+        Some(bytes)
+    }
+
     pub fn finish(self) -> Result<Vec<u8>, ProbeError> {
         if !self.begun || self.outstanding.is_some() {
             return Err(ProbeError::InvalidArchive);

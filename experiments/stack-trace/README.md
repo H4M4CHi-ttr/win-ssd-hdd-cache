@@ -97,6 +97,43 @@ target\release\examples\d01_layout.exe < collector.stdout.bin
 
 この例の対象は64 MiBの治具と、56 MiB・60 MiBの位置にある4 KiBのREADマーカー。終了コード4は未認定のJSONを出力したことを示す。終了コード2では出力を使わない。欠落・不完全な履歴や曖昧なマーカーは拒否する。制御コード、失敗完了、区間をまたぐ要求も残す。アプリの入力、区画情報、別イベント、装着、保全、復旧の検査はこの例の外で行う。
 
+<a id="d01-record-comparison"></a>
+### 保存した2試行のレコード列を比較する
+
+このexampleはCargoのテスト対象に明示登録した。通常の `cargo test --locked` でも、実機にアクセスせず合成記録でマーカー、区画境界、比較処理を検査する。
+
+`d01_layout --compare-records N` は、2つの原アーカイブを順に連結したバイト列を標準入力で受け取る。Nは先頭アーカイブのバイト数（10進）。各アーカイブに独立した上限と終端・欠落・対の監査を適用する。例はPython 3で、既に読み取った2つのbytesを使う。
+
+```python
+import json
+import subprocess
+
+p = subprocess.run([exe, "--compare-records", str(len(left))],
+                   input=left + right, capture_output=True, timeout=15)
+if p.returncode != 4 or p.stderr:
+    raise ValueError("comparison unavailable")
+result = json.loads(p.stdout)
+```
+
+`common_prefix` は先頭から一致したレコード数。要求ID、順序、観測した全フィールドを比較する。`equal_records` は末尾まで同数かつ全件一致、`same_archive_bytes` はフレームを含む入力全体の一致を示す。マーカーを抽出する前の比較であり、区間の適格性・試行の独立性・発行元を証明しない。使用時は[実例](../../docs/evidence/P04.md#dec-native-equivalence)のように、試行別の原本目録・アプリ記録・割当・マーカーを別途照合する。
+
+<a id="d01-stop-boundary"></a>
+### 収録停止時の追跡対象を調べる
+
+保存済みの単一アーカイブを使う。マーカーや区画位置は不要。次はリポジトリ直下からコマンドプロンプトで実行する例。
+
+```bat
+cargo build --release --locked -p cache-probe-core --example d01_layout
+target\release\examples\d01_layout.exe --stop-boundary < collector.stdout.bin
+```
+
+通常の監査で終端と全記録の対応が確認できた入力に限り、各応答で回収済み件数 `drained` とキュー残数を足す。その時点までに生成された先頭からの件数が `produced` になる。後のDRAINで届いた記録も含め、その位置まで順に再生したときの未完了要求IDが `pending` である。
+
+- `first_closed` は最初にStoppingまたはSealedを観測した応答。`stop` は最初のSTOP応答。先に別の契機で受付が閉じていた場合は異なる。
+- `peak_tracked` は要求の記録から完了の記録までの同時追跡件数の最大値。各応答の間も含める。`peak_queued` は回収前の最大滞留レコード数。DRAINは同じロック内で取り出して残数を記録するため、返却件数と残数の和から求められる。
+- この実装に固有の追跡64枠・記録256枠、1からの要求ID連番、各DRAINの返却件数が要求上限と回収前件数の小さい方と一致すること、受付終了後に新規の要求記録がないことを検査する。矛盾時は `D01_STOP_INCONSISTENT`。元のv1監査・通常の一覧形式は変えない。
+- 一覧を取得できたときは終了コード4、検査できなかったときは2。空の一覧であっても[記録対象外の要求](../../docs/evidence/P04.md#dec-stop-history)やデバイス全体の停止は判断できない。
+
 <a id="d01-partition-window"></a>
 ### 再フォーマット中の区画内外を照合する
 
@@ -120,6 +157,8 @@ target\release\examples\d01_layout.exe --file-window 7905280 7921664 6914048 655
 ```
 
 64 MiB内の連続した旧データ範囲一つと、別ファイルに置いた4 KiBマーカー二つを使う。各値は4 KiB境界に合わせる。`file_window.overlapping_write_ids` には失敗完了やマーカー外も含め、旧範囲と一部でも重なる全WRITEのIDを残す。空の一覧から割当解除や媒体の無変更を判定しない。区画試験の引数なしの動作は維持している。
+
+`file_window.other_request_ids` は、収録全体でP02が通常のREAD・WRITE・FLUSHのいずれにも分類しなかった要求のIDを、要求順にすべて残す。公開制御、内部制御、失敗した操作も含む。これだけでは変更の有無や位置を判定できない。[保存済みのTRIMとスパースの比較](../../docs/evidence/P04.md#dec-other-ids)のように、通常WRITEの重なりと分けて `pairs` の各行と照合する。
 
 <a id="d01-file-lines"></a>
 ### 同じ試行のファイル割当と区画から失効範囲を照合する

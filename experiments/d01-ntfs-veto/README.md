@@ -14,6 +14,16 @@
 
 The candidate is limited to one prepared guest, one approved RAM LU and one measured application call. The guest must be recoverable even if the API ignores a denial or the filter detaches. No test of the async queue, hardware or cache is authorized by this document.
 
+<a id="file-only-query"></a>
+## File-only BypassIO query
+
+The [SDK control](bypass_query.c) creates one new empty NTFS file in an isolated working directory with delete-on-close. It can request only QUERY with storage-stack queries suppressed. It accepts no path or operation arguments. Use the wrapper to keep the binary receipt, potentially including diagnostic text, out of the console. This is independent of the lab filter and never requests activation.
+
+* Offline tests from this directory use `python -I -B test_bypass_query.py`. To recheck an existing 388-byte private receipt, pipe the original bytes into `python -I -B check_bypass_query.py --audit-stdin`.
+* Only when a new host check is intended, use `python -I -B check_bypass_query.py --query-new-temp-file` in the x64 developer shell. The wrapper builds the SDK helper, runs it once, checks the file is gone and reports only numeric results, scope and a digest. Exit 4 denotes an unqualified report even on a failed API call. Exit 2 gives no usable report.
+
+The fixed receipt contains the 24-byte input, three little-endian DWORDs (API success, Win32 error, byte count) and the 352-byte SDK output buffer. Only successful calls with the complete expected layout can supply operation results in this experiment. An NTFS file query cannot independently establish a disk route. See the [measured control](../../docs/evidence/P04.md#dec-bypass-file-query).
+
 ## Build and rehearsal
 
 The Windows build uses the SDK and WDK in [the existing pins](../rust-wdk/tools/pins.json), MSVC x64 and kit headers 10.0.26100.0. Use an empty private output directory. Use the compiler's normal user-mode headers and libraries for `host_test.c` with WDK `km` and `shared` first. For the native object, use the kit's `km`, `km\crt`, `shared` and the SDK's `shared`. Do not include the host shim in the driver build. The WDK header's intentional structure padding is scoped to the header. Warnings in the lab source remain errors.
@@ -58,7 +68,39 @@ The same runner also checks a separate stop during a 4 KiB read on a fresh delet
 
 On Windows, all three READ submissions returned 997 and all three lock cancellations completed with 995. The two fallback reads returned the new pattern and the committed snapshot retained the old pattern. The test deliberately delays result disposition in user mode. It does not establish an outstanding physical READ at the stop, an SSD lease, or a product driver barrier.
 
+<a id="ordered-flush"></a>
+### Shared mapping during a byte-range lock
+
+Use `check_pending.py --mapped-lock` with the same compiler and temporary
+directory conditions. This opt-in case creates a new 12 KiB delete-on-close
+NTFS file. It closes the writer and mapping handles but retains a writable
+view. The middle 4 KiB are locked through a different opening. Compare two
+ordinary READ conflicts, a change via the view, the lock owner's full read
+before view flush, and the independent read after unlock. Both full reads
+check the middle block and both guards. The restrictive reopen omits write
+sharing but permits delete sharing. No volume lock or physical I/O is tested.
+See the [Windows result](../../docs/evidence/P04.md#dec-mapped-lock).
+
+### Dependent flush with an earlier asynchronous writer
+
+From this directory use `python -I -B check_pending.py --flush-order` or `--flush-withdraw` in the x64 developer shell. Both modes use a new delete-on-close NTFS file of 1 MiB plus two blocks. Setup writes the initial pattern and flushes it. The measured operation starts with a nonbuffered overlapped 1 MiB WRITE on a reopened handle. A second 4096-byte change to the next block is held by the caller. The final 4096-byte block is a guard.
+
+The caller asks its gate for a dependent flush before checking the first WRITE with a nonwaiting probe. A fast completion is inconclusive (exit 3 after receipt and cleanup, no second WRITE or measured flush). On a pending probe, one mode applies the held change after the first terminal. The other withdraws it before collecting the terminal. In both cases the measured [FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers) call uses the original synchronous handle and is allowed once. The caller checks all bytes via a separate nonbuffered handle. Initial records are printed after the probe. `flush_request` is a caller decision, not an OS submission. See the [limits of the observation](../../docs/evidence/P04.md#dec-flush-host).
+
+For the two-thread claim case use `--flush-race`. After the incomplete probe, a worker applies the second block on the synchronous handle while the original thread collects the first packet. Each publishes its own completion bit via InterlockedOr. A manual-reset event lets both contend for one transition from 3 (both ready) to 7 (claimed). The winner calls FlushFileBuffers on the synchronous handle. A failed call keeps the claim spent. The final report emits each role's captured values after join. The order of these rows and their print times do not determine arrival order. This case demonstrates competing issuance rights in a single test process, with no proof of simultaneous physical WRITEs or kernel synchronization.
+
+After a wait, signal or worker write failure, stop bit 8 prevents a later arrival from acquiring a new claim. A stop after 3 → 7 cannot cancel or refund an existing claim. To check either order without issuing file operations, compile `test_flush_claim.c` using `cl /nologo /TC /std:c17 /O2 /W4 /WX /D_WIN32_WINNT=0x0A00 test_flush_claim.c` in a separate output directory with the source path adjusted. Require exit 0 and `D01_FLUSH_CLAIM_PASS`. This stub shares the [host gate](flush_claim.h) with the ordinary-file caller. The Windows build-only CI step runs just this stub for the flush claim.
+
 ### Stop with an outstanding ordinary-file READ
+
+#### Cancellation and withdrawal on temporary NTFS files (2026-12-16)
+
+Run `python -I -B experiments/d01-ntfs-veto/check_pending.py --two-cancel` or `--two-expire` separately in the x64 developer shell. Both are opt-in. After the first matching IOCP packet, require a nonblocking probe of the remaining READ to report incomplete. A faster completion skips the overwrite and exits 3. The timestamps are log emission times, including deferred logging through the probe and cancellation or wait.
+
+* `--two-cancel` requests [CancelIoEx](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex) for the remaining READ. In the observed run, the 4 KiB packet arrived first, the 1 MiB probe returned 996 and cancellation was accepted. The second [IOCP packet](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-getqueuedcompletionstatus) reported **success with all 1048576 bytes**. The caller kept both destinations private and checked the output sentinel twice. Only then did it overwrite and read back the first block. A cancelled packet with zero bytes is a separate offline control. Cancellation of a READ does not withdraw the proposed write.
+* `--two-expire` polls the remaining READ's event with a zero wait budget. After the 4 KiB terminal and 1 MiB incomplete probe, the poll returned WAIT_TIMEOUT. The caller withdrew the proposed write, drained the successful 1 MiB packet and tried the write gate again. No overwrite occurred. All 1 MiB read back as the initial value. A signaled poll is inconclusive and exits 3 after cleanup. This is a poll boundary, not elapsed production timer evidence.
+
+The first run preceded addition of the expiry option. Its saved receipt was checked with the combined parser. Neither run measured a filter callback, SSD or DMA. The output sentinel is sampled, not continuously monitored.
 
 Host observations (December 2026). In the two-read run, the 4 KiB completion arrived first. The 1 MiB probe still returned 996. Both private checks passed before the overwrite and fallback. Reverse completion order was tested only by transcript replay.
 
