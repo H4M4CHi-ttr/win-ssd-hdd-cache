@@ -1,0 +1,74 @@
+{
+  "boot": {
+    "setup": 42,
+    "target": 42,
+    "application": 42
+  },
+  "app": {
+    "clock": 1,
+    "frequency": 10000000,
+    "markers": [
+      7905280,
+      7921664
+    ],
+    "data_offset": 6914048,
+    "read_bytes": 4096,
+    "collector_start": 1000001,
+    "collector_end": 1199999,
+    "change_end": {
+      "qpc": 3000,
+      "utc": 1002000
+    },
+    "read_start": {
+      "qpc": 50000,
+      "utc": 1018388
+    },
+    "read_end": {
+      "qpc": 55677,
+      "utc": 1018388
+    },
+    "marker_start": {
+      "qpc": 111135,
+      "utc": 1018388
+    }
+  },
+  "trace_count": 2,
+  "traces": [
+    {
+      "sequence": 1,
+      "clock": 1,
+      "frequency": 10000000,
+      "first_qpc": 1000,
+      "start": 1000000,
+      "end": 1190000,
+      "events_lost": 0,
+      "buffers_lost": 0,
+      "records": 1,
+      "events": [
+        {
+          "id": 2,
+          "version": 1,
+          "size": 24,
+          "request": 3,
+          "session": 7,
+          "stack_flags": 0,
+          "paging": 1,
+          "qpc": 50212,
+          "filetime": 1049212
+        }
+      ]
+    },
+    {
+      "sequence": 2,
+      "clock": 1,
+      "frequency": 10000000,
+      "first_qpc": 1000,
+      "start": 1000000,
+      "end": 1200000,
+      "events_lost": 0,
+      "buffers_lost": 0,
+      "records": 0,
+      "events": []
+    }
+  ]
+}

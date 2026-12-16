@@ -182,6 +182,34 @@ target\release\examples\d01_layout.exe --file-window 7905280 7921664 6914048 655
 
 ほかの場合は `null` とし、個々の要求・完了と一覧を残す。マーカー不明や不完全な記録は従来どおり解析を中止する。[ビュー解除と読戻しの実測](../../docs/evidence/P04.md#dec-tail1)では `{"write":"7","read":"8"}`。これは上位観測器の順序に限る。アプリ操作との結合、読んだ内容、書戻しの原因、永続性は判定しない。元のUTCによる保留を変更しない。
 
+<a id="d01-readback-clock"></a>
+### WRITEの転送前イベントとアプリの読戻し時刻を照合する（#118）
+
+`--readback-clock N` を `--file-window` の前に付ける。対象は、共有ビューの変更後に両隣のガードと対象の4 KiBを読んだ試行。標準入力は元のネイティブ記録Nバイトと、それに続くUTF-8のJSON一つ。各入力の上限は1 MiB。区間指定と元の記録だけで確定する[要求順序](#d01-write-read)は、時計の判定が保留でも残す。新規の収録やETLの公開は不要。
+
+```text
+cargo test --offline --locked -p cache-probe-core --example d01_layout clock::tests
+cargo build --release --offline --locked -p cache-probe-core --example d01_layout
+```
+
+[合成入力](../../crates/cache-probe-core/examples/d01_layout/synthetic.json)の相手はテストの `readback_fixture()`。実記録のIDと混用しない。保存済みのネイティブ記録を `native`、同じ試行から検証・抽出したJSONを `metadata` として、両方ともバイト列で渡す例を示す。
+
+```python
+result = subprocess.run(
+    [exe, "--readback-clock", str(len(native)),
+     "--file-window", "7905280", "7921664", "6914048", "4096",
+     "--partition-window", "1048576", "65011712"],
+    input=native + metadata, capture_output=True, check=False,
+)
+```
+
+- 抽出側で試行・対象・ブート、割当とファイルID、前後の内容、各操作の成功、収録の所有、全ファイルの順序・サイズ・ハッシュを確認する。実際の割当からマーカーと対象位置を求める。例の数値は[当該試行](../../docs/evidence/P04.md#dec-tail1)だけに適用する。
+- `boot` は準備・対象照合・アプリで照合した同じゲスト起動の値。`app` にはQPCの種別1と周波数、両マーカー、対象の位置と読取り長、収録器の開始・終了UTC、変更終了・対象READ開始／終了・終了マーカー開始の各QPCとUTCを入れる。UTCはFILETIMEと同じ100 ns単位に統一する。
+- `trace_count` は目録の件数。`traces` は空の末尾ファイルも含めて連番で渡す。各ETLの時刻範囲、最初のコールバックの生QPC、時計種別と周波数、欠落数、対象イベント数を記録する。従来の抽出処理で通常デコードと生時刻デコードの全WRITEをセッション・要求IDで一意に対応付け、他のフィールドが一致する行だけを組にする。不一致や抜けがあれば入力を確定しない。
+- 照合側は全WRITEの一致、前後ガードの順序と各イベントの時刻変換も検査する。変換が100 ns単位で正確に一致しない場合は丸めず保留。外部で取得した値の真正性はこのツールだけでは確定しない。
+
+`readback_clock.relation` は `inside_read`、`before_read`、`after_read`、`indeterminate` のいずれか。比較した境界の前後1 tick以内、対象不明、時計の欠落や不一致では重なりを認定しない。`utc_lifecycle` は変更終了と終了マーカー開始の間にイベントが入るかを別に示す。元の固定判定は変更しない。`causation` は常に `not_established`。終了コード4は未認定の解析結果、2は引数・入力サイズ・ネイティブ記録などの解析エラーである。
+
 <a id="d01-file-lines"></a>
 ### 同じ試行のファイル割当と区画から失効範囲を照合する
 

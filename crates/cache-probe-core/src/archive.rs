@@ -59,6 +59,11 @@ pub struct Archive {
 }
 
 impl Archive {
+    /// Session encoded in the archive. Equality does not authenticate its source.
+    pub const fn session_id(&self) -> u64 {
+        self.session
+    }
+
     pub fn frames(&self) -> &[Frame] {
         &self.frames
     }

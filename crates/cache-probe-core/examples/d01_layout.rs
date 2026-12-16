@@ -2,6 +2,9 @@
 //! A complete ledger is still unqualified. No media, ETW or caller inference.
 #![forbid(unsafe_code)]
 
+#[path = "d01_layout/clock.rs"]
+mod clock;
+
 use cache_capture_core::{Operation, Submission};
 use cache_probe_core::{Command, MAX_ARCHIVE_BYTES, Record, audit_archive, decode_archive};
 use cache_types::range::{ByteRange, LineSize, checked_range, line_span};
@@ -351,6 +354,14 @@ fn other_requests(bytes: &[u8]) -> Result<Value, &'static str> {
 }
 
 fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> {
+    inspect_with_clock(bytes, window, None)
+}
+
+fn inspect_with_clock(
+    bytes: &[u8],
+    window: Option<Window>,
+    clock_data: Option<&[u8]>,
+) -> Result<Value, &'static str> {
     let (archive, native) = checked_history(bytes)?;
     let pairs = paired_requests(&archive)?;
     let offsets = window.as_ref().map_or([BEGIN, END], |w| w.markers);
@@ -418,10 +429,16 @@ fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> 
                         && read.1.seq() < end.0
                         && recording_boundaries(&archive).is_ok() =>
                 {
-                    json!({"write":write.0.request_id().to_string(),"read":read.0.request_id().to_string()})
+                    Some((*write, *read))
                 }
-                _ => Value::Null,
+                _ => None,
             };
+            if let Some(data) = clock_data {
+                report["readback_clock"] = clock::compare(data, &archive, &pairs, &w, ordered);
+            }
+            let ordered = ordered.map(|(write,read)| {
+                json!({"write":write.0.request_id().to_string(),"read":read.0.request_id().to_string()})
+            });
             let ids = |group: &[&Pair]| {
                 group
                     .iter()
@@ -448,7 +465,10 @@ fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> 
     Ok(report)
 }
 
-fn compare_input(mut reader: impl Read, size: &std::ffi::OsStr) -> Result<Value, &'static str> {
+fn split_input(
+    mut reader: impl Read,
+    size: &std::ffi::OsStr,
+) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
     let bad = "D01_INVALID_ARCHIVE_SPLIT";
     let n = size
         .to_str()
@@ -463,15 +483,35 @@ fn compare_input(mut reader: impl Read, size: &std::ffi::OsStr) -> Result<Value,
         .take(MAX_ARCHIVE_BYTES as u64 + 1)
         .read_to_end(&mut b)
         .map_err(|_| "D01_INPUT_IO")?;
+    Ok((a, b))
+}
+
+fn compare_input(reader: impl Read, size: &std::ffi::OsStr) -> Result<Value, &'static str> {
+    let (a, b) = split_input(reader, size)?;
     compare(&a, &b)
 }
 
 fn run() -> Result<(), &'static str> {
-    let args = std::env::args_os().skip(1).take(9).collect::<Vec<_>>();
+    let args = std::env::args_os().skip(1).take(11).collect::<Vec<_>>();
     let report = if let [flag, split] = args.as_slice()
         && flag == "--compare-records"
     {
         compare_input(io::stdin().lock(), split)?
+    } else if let [flag, split, rest @ ..] = args.as_slice()
+        && flag == "--readback-clock"
+    {
+        let window = parse_window(rest)?.ok_or("D01_INVALID_FILE_WINDOW")?;
+        if !window
+            .former
+            .is_some_and(|f| f.end - f.start == MARKER_BYTES)
+        {
+            return Err("D01_INVALID_FILE_WINDOW");
+        }
+        let (input, metadata) = split_input(io::stdin().lock(), split)?;
+        if metadata.len() > MAX_ARCHIVE_BYTES {
+            return Err("D01_CLOCK_INPUT_TOO_LARGE");
+        }
+        inspect_with_clock(&input, Some(window), Some(&metadata))?
     } else {
         let boundary = matches!(args.as_slice(), [flag] if flag == "--stop-boundary");
         let other = matches!(args.as_slice(), [flag] if flag == "--other-requests");
@@ -904,13 +944,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn readback_pair_requires_full_ordered_and_unambiguous_operations() {
+    pub(super) fn readback_fixture() -> Vec<u8> {
         const AT: u64 = 6_914_048;
         const START: u64 = 7_905_280;
         const FINISH: u64 = 7_921_664;
-        let args = ["--file-window", "7905280", "7921664", "6914048", "4096"].map(Into::into);
-        let analyze = |b: &[u8]| inspect(b, parse_window(&args).unwrap()).unwrap();
         // The four I/Os at the target and its guards in paging-tail1,
         // between two markers. Synthetic IDs omit unrelated I/O.
         let mut f = frames();
@@ -945,7 +982,16 @@ mod tests {
             set64(frame, 80, 12);
             set64(frame, 96, 12);
         }
-        let good = archive(&f, true);
+        archive(&f, true)
+    }
+
+    #[test]
+    fn readback_pair_requires_full_ordered_and_unambiguous_operations() {
+        const AT: u64 = 6_914_048;
+        const FINISH: u64 = 7_921_664;
+        let args = ["--file-window", "7905280", "7921664", "6914048", "4096"].map(Into::into);
+        let analyze = |b: &[u8]| inspect(b, parse_window(&args).unwrap()).unwrap();
+        let good = readback_fixture();
         let report = analyze(&good);
         let w = &report["file_window"];
         assert_eq!(w["overlapping_write_ids"], json!(["3"]));
