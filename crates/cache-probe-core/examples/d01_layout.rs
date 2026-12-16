@@ -190,6 +190,12 @@ fn checked_history(bytes: &[u8]) -> Result<(cache_probe_core::Archive, Value), &
 // delivered by a later DRAIN. It is not the population of the device stack.
 fn stop_boundary(bytes: &[u8]) -> Result<Value, &'static str> {
     let (archive, native) = checked_history(bytes)?;
+    let mut report = recording_boundaries(&archive)?;
+    report["native"] = native;
+    Ok(report)
+}
+
+fn recording_boundaries(archive: &cache_probe_core::Archive) -> Result<Value, &'static str> {
     let bad = "D01_STOP_INCONSISTENT";
     let mut records = archive.frames().iter().flat_map(|f| f.records());
     let mut pending = BTreeSet::new();
@@ -253,7 +259,6 @@ fn stop_boundary(bytes: &[u8]) -> Result<Value, &'static str> {
         return Err(bad);
     }
     Ok(json!({
-        "native": native,
         "peak_queued": peak_queued,
         "peak_tracked": peak_tracked,
         "first_closed": first_closed.ok_or(bad)?,
@@ -279,6 +284,19 @@ fn compare(left: &[u8], right: &[u8]) -> Result<Value, &'static str> {
         "common_prefix": prefix,
         "equal_records": prefix == a.record_count() && prefix == b.record_count()
     }))
+}
+
+// Native order only. This cannot identify the issuing thread, bind an app
+// timestamp, tell which bytes were returned or prove a causal relationship.
+fn full_transfer(pair: &Pair, range: ByteRange) -> bool {
+    let (record, done) = pair;
+    let length = range.end - range.start;
+    record
+        .submission()
+        .and_then(|s| s.range())
+        .is_some_and(|r| (r.offset(), r.length()) == (range.start, length))
+        && done.status() == Some(0)
+        && done.information() == Some(length)
 }
 
 fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> {
@@ -308,10 +326,12 @@ fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> 
         return Err("D01_MARKER_ORDER");
     }
     let mut rows = Vec::with_capacity(pairs.len());
-    let mut overlapping = Vec::new();
+    let mut writes = Vec::new();
+    let mut reads = Vec::new();
     let file_window = window.as_ref().is_some_and(|w| w.former.is_some());
     let mut other = Vec::new();
-    for (record, done) in pairs {
+    for pair in &pairs {
+        let (record, done) = *pair;
         let submit = record.submission().ok_or("D01_INCOMPLETE_HISTORY")?;
         // A code alone cannot determine what changed. Include the entire
         // history, even for failed requests or ones outside the markers.
@@ -331,18 +351,24 @@ fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> 
         // marker() already checked all READ/WRITE ranges. Include failed
         // attempts and requests outside or straddling either time boundary.
         if let Some(w) = &window
-            && submit.major() == 4
+            && matches!(submit.operation(), Operation::Read | Operation::Write)
         {
-            let range = submit.range().ok_or("D01_UNKNOWN_WRITE_RANGE")?;
+            let range = submit.range().ok_or("D01_UNKNOWN_IO_RANGE")?;
             let start = range.offset();
             let stop = start + range.length();
             if let Some(former) = w.former
                 && start < former.end
                 && stop > former.start
             {
-                overlapping.push(record.request_id().to_string());
+                if submit.operation() == Operation::Read {
+                    reads.push(pair);
+                } else {
+                    writes.push(pair);
+                }
             }
-            if let Some(part) = w.partition {
+            if let Some(part) = w.partition
+                && submit.operation() == Operation::Write
+            {
                 row["partition"] = partition_write(part, start, stop)?;
             }
         }
@@ -351,9 +377,32 @@ fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> 
     let mut report = json!({"native":native,"marker_offsets":offsets,"pairs":rows});
     if let Some(w) = window {
         if let Some(former) = w.former {
+            // Test uniqueness across the entire recording, including failed
+            // and late I/O. Keep the full lists even when the pair is held.
+            let ordered = match (writes.as_slice(), reads.as_slice()) {
+                ([write], [read])
+                    if other.is_empty()
+                        && full_transfer(write, former)
+                        && full_transfer(read, former)
+                        && begin.1 < write.0.seq()
+                        && write.1.seq() < read.0.seq()
+                        && read.1.seq() < end.0
+                        && recording_boundaries(&archive).is_ok() =>
+                {
+                    json!({"write":write.0.request_id().to_string(),"read":read.0.request_id().to_string()})
+                }
+                _ => Value::Null,
+            };
+            let ids = |group: &[&Pair]| {
+                group
+                    .iter()
+                    .map(|p| p.0.request_id().to_string())
+                    .collect::<Vec<_>>()
+            };
             report["file_window"] = json!({
                 "offset":former.start, "length":former.end-former.start,
-                "overlapping_write_ids":overlapping, "other_request_ids":other
+                "overlapping_write_ids":ids(&writes), "overlapping_read_ids":ids(&reads),
+                "other_request_ids":other, "ordered_write_read":ordered
             });
             if let Some(part) = w.partition {
                 report["file_window"]["partition_relative"] =
@@ -758,6 +807,107 @@ mod tests {
         ] {
             assert_eq!(phase(s, c, (2, 4), (8, 10)), expected);
         }
+    }
+
+    #[test]
+    fn readback_pair_requires_full_ordered_and_unambiguous_operations() {
+        const AT: u64 = 6_914_048;
+        const START: u64 = 7_905_280;
+        const FINISH: u64 = 7_921_664;
+        let args = ["--file-window", "7905280", "7921664", "6914048", "4096"].map(Into::into);
+        let analyze = |b: &[u8]| inspect(b, parse_window(&args).unwrap()).unwrap();
+        // The four I/Os at the target and its guards in paging-tail1,
+        // between two markers. Synthetic IDs omit unrelated I/O.
+        let mut f = frames();
+        let mut drain = f[1][..144].to_vec();
+        for (i, (major, offset)) in [
+            (3, START),
+            (3, AT - 4096),
+            (4, AT),
+            (3, AT),
+            (3, AT + 4096),
+            (3, FINISH),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut pair = f[1][144..].to_vec();
+            set64(&mut pair, 0, 2 * i as u64);
+            set64(&mut pair, 8, i as u64 + 1);
+            set32(&mut pair, 24, major);
+            set64(&mut pair, 48, offset);
+            set64(&mut pair, 56, 4096);
+            set64(&mut pair, 96, 2 * i as u64 + 1);
+            set64(&mut pair, 104, i as u64 + 1);
+            set64(&mut pair, 96 + 72, 4096);
+            drain.extend(pair);
+        }
+        set32(&mut drain, 16, 144 + 96 * 12);
+        set32(&mut drain, 24, 12);
+        set32(&mut drain, 112, 16);
+        f[1] = drain;
+        for frame in &mut f[1..] {
+            set64(frame, 80, 12);
+            set64(frame, 96, 12);
+        }
+        let good = archive(&f, true);
+        let report = analyze(&good);
+        let w = &report["file_window"];
+        assert_eq!(w["overlapping_write_ids"], json!(["3"]));
+        assert_eq!(w["overlapping_read_ids"], json!(["4"]));
+        assert_eq!(w["ordered_write_read"], json!({"write":"3","read":"4"}));
+        assert_eq!(report["native"]["coverage_verified"], false);
+
+        let at = |seq: usize| common::SUBMIT + seq * 96;
+        for (seq, field, value) in [
+            (4, 56, 2048), // split WRITE
+            (6, 56, 8192), // merged READ
+            (5, 72, 4095), // short completion
+            (7, 72, 4095),
+            (2, 48, AT),        // duplicate READ
+            (8, 48, AT + 2048), // partial overlap
+            (6, 48, AT + 4096), // absent READ
+        ] {
+            let mut bad = good.clone();
+            set64(&mut bad, at(seq) + field, value);
+            assert!(analyze(&bad)["file_window"]["ordered_write_read"].is_null());
+        }
+        // The READ enters before the WRITE completes. Keep the requests
+        // and the statuses, but do not claim that the WRITE preceded it.
+        let mut racing = good.clone();
+        racing[at(5)..at(7)].rotate_left(96);
+        set64(&mut racing, at(5), 5);
+        set64(&mut racing, at(6), 6);
+        assert!(analyze(&racing)["file_window"]["ordered_write_read"].is_null());
+
+        let mut late = good.clone();
+        set64(&mut late, at(6) + 48, FINISH);
+        set64(&mut late, at(10) + 48, AT);
+        let late_report = analyze(&late);
+        assert_eq!(
+            late_report["file_window"]["overlapping_read_ids"],
+            json!(["6"])
+        );
+        assert!(late_report["file_window"]["ordered_write_read"].is_null());
+
+        let mut failed = good.clone();
+        set32(&mut failed, at(5) + 64, 0xc0000010);
+        failed[at(5) + 68..at(6)].fill(0);
+        assert!(analyze(&failed)["file_window"]["ordered_write_read"].is_null());
+
+        let mut unknown = good.clone();
+        unknown[at(8) + 24..at(9)].fill(0);
+        set32(&mut unknown, at(8) + 24, 15);
+        unknown[at(9) + 68..at(10)].fill(0);
+        let held = analyze(&unknown);
+        assert_eq!(held["file_window"]["other_request_ids"], json!(["5"]));
+        assert!(held["file_window"]["ordered_write_read"].is_null());
+
+        let mut contradictory = good;
+        set32(&mut contradictory, common::DRAIN + 64, 1);
+        let held = analyze(&contradictory);
+        assert_eq!(held["native"]["retained_records_reconciled"], true);
+        assert!(held["file_window"]["ordered_write_read"].is_null());
     }
 
     #[test]

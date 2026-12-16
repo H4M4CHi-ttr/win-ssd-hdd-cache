@@ -160,6 +160,17 @@ target\release\examples\d01_layout.exe --file-window 7905280 7921664 6914048 655
 
 `file_window.other_request_ids` は、収録全体でP02が通常のREAD・WRITE・FLUSHのいずれにも分類しなかった要求のIDを、要求順にすべて残す。公開制御、内部制御、失敗した操作も含む。これだけでは変更の有無や位置を判定できない。[保存済みのTRIMとスパースの比較](../../docs/evidence/P04.md#dec-other-ids)のように、通常WRITEの重なりと分けて `pairs` の各行と照合する。
 
+<a id="d01-write-read"></a>
+### 同じ範囲へのWRITE完了と後続READを区別する
+
+`--file-window` は全区間で指定範囲に重なるREADも `file_window.overlapping_read_ids` に残す。回収されたデータの[停止境界](#d01-stop-boundary)に矛盾がなく、次の条件を全て満たす場合だけ `file_window.ordered_write_read` に両要求のIDを出す。
+
+- 範囲と完全一致するWRITEとREADが各1件あり、ほかに重なるREAD・WRITEがない。全記録で `other_request_ids` は空。
+- 両要求は同じIDの完了と対応し、ステータス0で要求長の全量が完了した。
+- 開始マーカーの完了 → WRITEの要求・完了 → READの要求・完了 → 終了マーカーの要求、の順で記録された。
+
+ほかの場合は `null` とし、個々の要求・完了と一覧を残す。マーカー不明や不完全な記録は従来どおり解析を中止する。[ビュー解除と読戻しの実測](../../docs/evidence/P04.md#dec-tail1)では `{"write":"7","read":"8"}`。これは上位観測器の順序に限る。アプリ操作との結合、読んだ内容、書戻しの原因、永続性は判定しない。元のUTCによる保留を変更しない。
+
 <a id="d01-file-lines"></a>
 ### 同じ試行のファイル割当と区画から失効範囲を照合する
 

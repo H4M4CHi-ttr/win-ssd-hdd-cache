@@ -851,6 +851,94 @@ fn d01_mbr_invalidation_does_not_close_a_disjoint_cache_line() {
 }
 
 #[test]
+fn d01_paging_write_rejects_a_delayed_fill_of_either_shared_guard_line() {
+    // D01 paging-tail1, requests 6..9. Only ranges, transfer sizes, order and
+    // successful completions are from the guest. Rebase on a partition-relative
+    // 64 KiB boundary so every supported line keeps its original alignment.
+    // The payloads, fill, delayed SSD completion and hit attempt are synthetic.
+    const BLOCK: u64 = 4096;
+    const WINDOW: usize = 65536;
+    const DATA: u64 = (6_914_048 - 1_048_576) % WINDOW as u64;
+    let left = "4c".repeat(BLOCK as usize);
+    let right = "52".repeat(BLOCK as usize);
+    let changed = "42".repeat(BLOCK as usize);
+    let known = "1".repeat(BLOCK as usize);
+    let mut initial = "41".repeat(WINDOW);
+    let hex = |offset: u64| 2 * offset as usize;
+    initial.replace_range(hex(DATA - BLOCK)..hex(DATA), &left);
+    initial.replace_range(hex(DATA + BLOCK)..hex(DATA + 2 * BLOCK), &right);
+
+    for size in [4096, 8192, 16384, 32768, 65536] {
+        // The left guard ends at a 32 KiB boundary. The right guard starts
+        // one page into that region. Check both disjoint and shared lines.
+        for (seed, shared) in [
+            (DATA - BLOCK, size == 65536),
+            (DATA, true),
+            (DATA + BLOCK, size >= 8192),
+        ] {
+            let mut events = vec![
+                read(6, DATA - BLOCK, BLOCK),
+                io(6, 6, "origin_read"),
+                transfer(6, 0, BLOCK),
+                complete(6, "ok", BLOCK),
+                commit(6, 6),
+                assert_read(6, &left, &known),
+            ];
+            let fill = warm(seed / size, size);
+            events.extend_from_slice(&fill[..7]); // transferred, not yet complete
+            events.extend([
+                write(7, DATA, &changed, false),
+                io(7, 7, "origin_write"),
+                transfer(7, 0, BLOCK),
+                complete(7, "ok", BLOCK),
+                mutation_commit(7, 7),
+            ]);
+            events.extend_from_slice(&fill[7..]);
+            let publication = events.len() - 1;
+            events.extend([cache_visible(!shared), read(8, DATA, BLOCK)]);
+            let hit = events.len();
+            events.extend([
+                cache_io(18, 8, None),
+                io(8, 8, "origin_read"),
+                transfer(8, 0, BLOCK),
+                complete(8, "ok", BLOCK),
+                commit(8, 8),
+                assert_read(8, &changed, &known),
+                read(9, DATA + BLOCK, BLOCK),
+                io(9, 9, "origin_read"),
+                transfer(9, 0, BLOCK),
+                complete(9, "ok", BLOCK),
+                commit(9, 9),
+                assert_read(9, &right, &known),
+            ]);
+
+            let input = trace_options(&initial, &events, u64::MAX, size as usize);
+            let result = run_trace(&input);
+            let report = result.evidence();
+            assert_eq!(report.outcome, Outcome::Passed, "{size} {seed}: {report:?}");
+            assert_eq!(report.terminal, Terminal::Drained);
+            let expected = if shared {
+                Decision::Rejected
+            } else {
+                Decision::Accepted
+            };
+            assert_eq!(result.decision(publication), Some(expected));
+            assert_eq!(result.decision(hit), Some(Decision::Rejected));
+
+            let faulty = run_trace_with_fault(&input, Fault::StaleFill);
+            if shared {
+                let failure = faulty.evidence().violation.as_ref().unwrap();
+                assert_eq!(failure.code, ViolationCode::StalePublication);
+                assert_eq!(failure.event_index, publication as u64);
+            } else {
+                assert_eq!(faulty.evidence().outcome, Outcome::Passed);
+                assert_eq!(faulty.decision(publication), Some(Decision::Accepted));
+            }
+        }
+    }
+}
+
+#[test]
 fn reformat_write_invalidates_the_ninth_line_before_forwarding() {
     // D01 request 217. Rebase partition line 375 to zero. Only the offset
     // within the line and the length come from the trace. Data and the
