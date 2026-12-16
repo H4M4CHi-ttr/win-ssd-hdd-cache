@@ -223,6 +223,27 @@ target\release\examples\d01_layout.exe --file-window 7905280 7921664 6914048 409
 
 `file_window.partition_relative.line_spans` は指定データ、各WRITEの `partition.intersection.line_spans` は要求範囲に対応する。バイト範囲が隣接していても同じラインを共有し得る。`overlapping_write_ids` はバイト単位の重なりだけを示す。別範囲のWRITE、マーカーをまたぐ要求、終了後の要求、未分類の制御も `pairs` で確認する。履歴の終端と有効範囲を区別し、失効や処理の因果関係をこの出力だけで認定しない。
 
+<a id="d01-trim-sdk"></a>
+## Windows SDKのDSM入力検査を再現する（#116）
+
+[ホスト用の合成入力](host/dsm_trim_sdk.c)で、SDKの `DeviceDsmValidateInput` が確認する範囲を調べる。x64用のVisual Studio開発者環境とWindows SDK 10.0.26100.0を使う。以下はリポジトリのルートにいるPowerShellから、空の一時フォルダーでビルドする例。管理者権限、実デバイス、ドライバーは不要。
+
+```powershell
+$source = (Resolve-Path -LiteralPath 'experiments/stack-trace/host/dsm_trim_sdk.c').Path
+$out = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString('N')))
+Push-Location -LiteralPath $out.FullName
+try {
+    cl.exe /nologo /std:c17 /W4 /WX /MT /GS /O2 /showIncludes /Fe:trim-sdk.exe $source
+    if ($LASTEXITCODE) { throw 'SDK compile failed' }
+    .\trim-sdk.exe
+    if ($LASTEXITCODE) { throw 'Unexpected DSM validation result' }
+} finally {
+    Pop-Location
+}
+```
+
+使用した `ntddstor.h` のパスと版を確認する。13行のうち `whole-list`、`no-range`、`short-table` の3行は `sdk=0`、ほかは `sdk=1`。結果は[構造検査の比較](../../docs/evidence/P04.md#dec-dsm-shape)に限定する。別版で違いが出たら差分と対象版を記録する。このテストはP04の非公開ヘッダーを必要とせず、同版の40バイトの診断値を再生成するものではない。
+
 ## 証拠matrixの埋め方
 
 [coverage](../../docs/contracts/io-coverage.md)の各行ごとに、workload API/handle type、期待される候補経路、実測filter/stack、range translation、forward/completion、欠落counter、rollback結果を記録する。buffered/paging/raw、DSM、zero/offload、ATA/SCSI/protocol、layout/format、BypassIO、lifecycle、no-target/OS diskを省略しない。

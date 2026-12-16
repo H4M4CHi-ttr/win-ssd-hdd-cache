@@ -36,10 +36,12 @@ Run `python -I -B experiments/d01-ntfs-veto/test_hold_evidence.py` at repository
 Compile [host_test.c](host_test.c) in a separate output directory using the [parent host command](../README.md#build-and-rehearsal) with the pinned WDK headers. In PowerShell run each schedule in a new process.
 
 ```powershell
-foreach ($case in 0..29) {
+foreach ($case in 0..32) {
     $result = & .\host_test.exe $case
     if ($LASTEXITCODE -ne 0 -or $result -cne "ok $case") { throw "Failed case $case" }
 }
 ```
 
 The [host shim](host_ddi.h) supplies the WDK services. Cases 28 and 29 replay the observed forward and in-queue cancellation sequences. Cases 8 and 9 distinguish a queue cancellation from timer expiry. Case 16 cancels after the notification post but before the worker takes the query. Cases 19 and 20 test cancellation and timeout after worker ownership. These are ordered simulations. They do not establish a racing Windows cancellation, safe transfer of a mutation, completion of a physical SSD child or acceptance of D01.
+
+Cases 30–32 exercise [the interval around instance teardown](../../../docs/evidence/P04.md#dec-teardown-window). In 30 the worker is posted but the query is still in the queue. In 31 the worker has returned the request for continued processing and the post receives a draining copy. In 32 only the simulated write of the Forward event fails. Each case also tests a new volume offer after teardown start. The counters count returns to the Filter Manager substitute, not observed lower I/O.

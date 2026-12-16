@@ -39,6 +39,8 @@ Compile the sources by their actual paths. The host substitutions exercise the c
 
 Build with assertions enabled. [The host replay](host_test.c) dispatches the 23 control codes in observed order through the pre-operation function actually supplied to the registration stub. It checks each disposition, caller data and event fields, including the extended DASD control between two LOCK/DISMOUNT pairs. Substituting an NTFS query code for that control in a disposable logging-only mutant preserved the total counts. The replay rejected its first mismatched event at sequence 12. No guest code or recorded input is changed by this test.
 
+The same host test calls the registered teardown-start callback with the volume-dismount flag after a clean bind, with no intervening controls. A fresh simulated volume using the same names does not acquire an automatic or a second manual instance in that load. This tests the one-shot binding, without actually mounting or dismounting a volume. See [the two variants and limits](../../docs/evidence/P04.md#dec-teardown-window).
+
 ## What the records mean
 
 The independent provider emits ID 3, version 1 with 32 bytes. The fields in order are a 64-bit sequence and six 32-bit scalars for kind, minor, control or teardown flags, decision status, loss and reserved zero. Start, bind, pass, deny, teardown and end are kinds 1 through 6. A pass is a forwarding decision only. The first 1,024 events are bounded, followed by an end record. Lost events or an absent end block a complete-window inference. The kernel does not export names, handles or pointers.

@@ -94,6 +94,26 @@ static void check_resize_scope(void)
     assert(FakeEvents == 4 && !FakeDenied);
 }
 
+// Teardown is a separate notification. Simulate a later volume offer with
+// the same names, without inventing a LOCK or a DISMOUNT request.
+static void check_dismount_gap(void)
+{
+    FLT_RELATED_OBJECTS next = {.Volume = (PFLT_VOLUME)2, .Instance = (PFLT_INSTANCE)3};
+    const ULONG dismount = FLTFL_INSTANCE_TEARDOWN_VOLUME_DISMOUNT;
+    const ULONG automatic = FLTFL_INSTANCE_SETUP_AUTOMATIC_ATTACHMENT |
+                            FLTFL_INSTANCE_SETUP_NEWLY_MOUNTED_VOLUME;
+    assert(FakeEvents == 2 && !FakeDenied);
+    assert(Registration.InstanceQueryTeardownCallback == NULL);
+    Registration.InstanceTeardownStartCallback(&objects, dismount);
+    assert(FakeEvents == 3 && FakeLast[2] == TearDown && FakeLast[4] == dismount);
+    int before = FakeLookups;
+    assert(Registration.InstanceSetupCallback(&next, automatic,
+        FILE_DEVICE_DISK_FILE_SYSTEM, FLT_FSTYPE_NTFS) == STATUS_FLT_DO_NOT_ATTACH);
+    assert(Registration.InstanceSetupCallback(&next, FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT,
+        FILE_DEVICE_DISK_FILE_SYSTEM, FLT_FSTYPE_NTFS) == STATUS_FLT_DO_NOT_ATTACH);
+    assert(FakeLookups == before && FakeEvents == 3 && !FakeDenied);
+}
+
 static void reset_image(void)
 {
     assert(!FakeProvider && !FakeRegistered && !FakePre);
@@ -166,6 +186,14 @@ int main(void)
     assert(NT_SUCCESS(D01Unload(0)));
     assert(FakeEvents == 6 && FakeEndCount == 1 && !FakeEndLost);
     puts("D01 resize: two volume extension passes, no device control registration");
+
+    reset_image();
+    assert(NT_SUCCESS(DriverEntry(&driver, &reg)));
+    assert(attach(FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT) == STATUS_SUCCESS);
+    check_dismount_gap();
+    assert(NT_SUCCESS(D01Unload(0)));
+    assert(FakeEvents == 4 && FakeEndCount == 1 && !FakeEndLost);
+    puts("D01 teardown: no prior control, neither new offer attached in this load");
 
     reset_image();
     assert(NT_SUCCESS(DriverEntry(&driver, &reg)));

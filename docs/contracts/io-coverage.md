@@ -7,7 +7,7 @@
 | ordinary cached/noncached write | application completionとstorage arrivalは別 | physical rangeを確定、全交差lineをforward前に失効。buffered/noncached/write-through各経路のsubmit/completionを相関。**行全体は未受入。** [同期・バッファード4 KiB上書きと明示フラッシュを伴う限定1ケースの観測成立](../evidence/P04.md#d01-buffered-write-20261210)、[同期・非バッファード・write-through無効の4 KiB上書きと同一ハンドルの明示フラッシュ](../evidence/P04.md#d01-nonbuffered-write-20261210)。[write-through有効の2試行と判定](../evidence/P04.md#d01-write-through-20261210) |
 | paging / mapped write | pagefileを除外してもmapped fileのpaging I/Oは残る | mapped dirty pageとmetadataのlower writeを捕捉。通常writeだけの試験で代用しない。[限定試行の実測と適用範囲](../evidence/P04.md#d01-mapped-raw-paths-20261210)。行全体は未受入 |
 | raw volume / physical disk | volume handleとPhysicalDrive handleは同じ経路とは限らない | volume内外range・partition offset・locked/offline対象の経路を別々に確認。volumeだけで網羅としない。[限定試行の実測と適用範囲](../evidence/P04.md#d01-mapped-raw-paths-20261210)。行全体は未受入 |
-| DSM/TRIM | DEVICE_DSM_INPUT / range / whole-dataset、通常writeではない | size/offset/count/actionを検証。該当範囲または全sessionを失効。discard後のzeroを仮定しない |
+| DSM/TRIM | DEVICE_DSM_INPUT / range / whole-dataset、通常writeではない | [入力と処置](#d01-dsm-disposition)を照合。既知Trimを処理・転送できる場合は転送前に全体停止。discard後のzeroを仮定しない |
 | unknown DSM | NonDestructive bitだけで一般IOCTLまで安全と分類してはいけない | Microsoft DSM手順に従い未知のdestructive actionを安易にforwardしない。初期方針は拒否と診断 |
 | zero/sparse operation | FSCTL_SET_ZERO_DATAをdisk filterがそのまま見るとは限らない | [NTFSの論理ゼロとディスクの変更](../evidence/P04.md#dec-sparse-3329f122)を区別する。実際のwrite/discard/controlとmetadataを追う。internal-useのDSM WriteZeroesを独自public probeで発行しない |
 | offload copy | offload write destinationは通常payloadなしでも変更される | source offload-readとdestination-writeを区別。不明なdestructive offloadは拒否。未対応hardwareで失敗しただけならcoverage未確認 |
@@ -18,6 +18,23 @@
 | BypassIO | storage側IOCTLとfilesystem側FSCTLは別 | 初期非互換時はdocumented veto/診断を設計。minifilter用FltVetoBypassIoをdisk filterのAPIと誤用しない |
 | offline/online/restore/reset/firmware | identityが同じでも内容は変わる | 全再入場をcold。未対応restore/vendor-management stackをallowlistに入れない |
 | unconfigured / OS disk | class-wide登録だけでOS diskへ影響し得る | no-target boot、対象外I/O、失敗時回復を実証。対象判定前にcache controlを走らせない |
+
+<a id="d01-dsm-disposition"></a>
+## #116　DSMの入力検証と転送判断
+
+**初版候補では、既知のTrimを扱える場合もセッション全体の停止が必要。** [SDKと観測版の比較](../evidence/P04.md#dec-dsm-shape)で、同じ診断値から複数の異なる位置を区別できなかった。観測結果だけを使う範囲失効案は採らない。停止後に転送する案は、下記の転送条件を満たすまで保留する。P04は観測専用で、拒否・保留を実行しない。
+
+| 転送前に確認する入力 | 初版の処置案 |
+| --- | --- |
+| [公開DSMの入力](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddstor/ni-ntddstor-ioctl_storage_manage_data_set_attributes) | 正しい要求種別・制御番号、参照可能なSystemBuffer、InputBufferLength、対応版のSizeを先に確認する。宣言された入力長を出力長で補わない。Action全体に対応する定義で構造を検査し、保留前に検証した内容と宛先が転送時にも同じであることを保証する。参照不能や再確認不能は未分類として扱う。拒否時もこのIRPの完了には `IRQL < DISPATCH_LEVEL` が必要。適切な実行レベルと完了責任を確保できなければ、この位置での拒否を前提にしない |
+| Trim（Action 1）の列挙形式 | 固定SDKのヘッダーは28 B。パラメーターの位置・長さはともに0。表はヘッダー後の8 B整列位置で、長さは正の16 B倍。位置を入力長以下と確認してから残りの長さと比較する。**全要素**で開始位置が非負、長さが正、両方が対象の論理セクター単位で、開始位置が容量以下かつ長さが容量から開始位置を引いた値以下であることを検査する。宛先の座標系で区画との関係・発行先・所有範囲を照合し、一件の不明・範囲外でもリスト全体を保留解除しない。観測器の512 B、64 MiB、16件、入力4096 Bは製品の上限ではない |
+| TrimのFlagsと全域指定 | Flags 0のリストだけに実測例がある。SDKの `NOT_FS_ALLOCATED` と `BYPASS_RZAT` はTrim固有の指定。割当や読戻しの意味を検証できない組合せを許可しない。[全域指定](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddstor/ns-ntddstor-_device_manage_data_set_attributes)では表の位置・長さがともに0。空操作とみなさず、対象全域の意味と影響先を確定できない場合は非対応。未知ビットや矛盾する表は拒否または構成除外 |
+| [OffloadRead と OffloadWrite](https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/device-dsm-action-descriptions) | 前者の非破壊指定は後者に引き継がない。初版はOffloadWriteに非対応。未対応の書込みは転送前に明示拒否し、強制不能な構成を除外する。通常コピーへの切替が起きたら各WRITEを個別に扱う。[宛先全域、トークンと実際の転送量、下位処理](../evidence/P04.md#dec-odx-host)の実証は対応を提案する場合に限る |
+| 未知の破壊的操作、不正・不明な入力 | 安全に拒否できる位置で転送0回と明示エラーを保証する。保証できなければ有効化しない。Actionの最上位ビットとFlagsの同じ位置を混同せず、一般の制御要求にも外挿しない |
+
+**停止と転送の可否は別に審査する。** Microsoftの[DSM概要](https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/data-set-management-overview)は、処理の有無によらず非破壊ビットがない場合にエラーを返すよう記載している。一方、[入力構造体の説明](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddstor/ns-ntddstor-_device_manage_data_set_attributes)には、処理するドライバーが範囲を処理してから転送する場合の記述があり、[ClassPnPのサンプル](../evidence/P04.md#dec-dsm-shape)にもTrimの転送例がある。サンプルから別の上位フィルターの転送可否は決まらない。**当該位置が既知の破壊的操作を処理し、転送できる根拠**を得るまで、自動転送を認めない。根拠がない経路は拒否し、拒否が安全性・互換性と両立しなければ構成を除外する。
+
+転送できる場合は元の変更を保留し、[#113の停止条件](#d01-choice-20261216)を満たしてから、その位置で1回だけ渡す。下位での変換・分割や完了を別に照合し、結果不明時は再送しない。エラーでも無変更と推定せず、原本とSSDの再検証後に限り空の状態から再開する。Trim後の読戻し値や領域解放を仮定しない。
 
 <a id="d01-bypass-scope"></a>
 ## BypassIOの限定
@@ -64,7 +81,7 @@ API名はqueryの実行許可でも、全OSで利用できる保証でもない�
 | 候補と判定 | 変更の処理前に介入できるか。別名・既存ハンドル・別宛先を含む範囲 | OSと対象外ディスクへの影響、利用開始前の除外 | 旧READ・子I/O・補充・SSD領域 | 既存NTFSへの影響と判断を覆す根拠 |
 | --- | --- | --- | --- | --- |
 | A　機器別disk-class upper **単独では不採用** | [通常のWRITE](../evidence/P04.md#d01-buffered-write-20261210)と既知Trimには到達例がある。[区画拡張](../evidence/P04.md#dec-grow-41f18802)ではpartmgrより下に元のGROWは現れなかった。別宛先の経路は保証できない | [機器別登録](../evidence/P04.md#dec-ac2-scope)でOSへの非装着を確認した区間はある。モデルIDだけでは将来の同型機を除外できない | 観測器は要求を転送する。記録の停止は旧結果の返却や子I/Oを止めない | 既存NTFSを維持できる候補。別の対象限定配置で、元の要求を最初の処理より前に止められた証拠が必要 |
-| B　disk lower／SRB **証拠不足** | classから下位へ渡る要求が比較対象。上で消費された管理要求を復元したり、別のアダプター宛て要求まで捕捉できる保証はない | 下げるだけでは登録範囲を狭められない。対象スタックと実際のSRB形式が未確定 | 分割後の要求と完了を元の処理に結び、未完了分を追う必要がある。[上位用の記録](../evidence/P04.md#dec-srb-shapes)だけでは区別できない | 既存NTFSを維持できる可能性はある。legacy SRBとSRBEXの扱い、変換・分割・別宛先の証拠が必要。単純な移設案は採らない |
+| B　disk lower／SRB **証拠不足** | classから下位へ渡る要求が比較対象。上で消費された管理要求を復元したり、別のアダプター宛て要求まで捕捉できる保証はない | 下げるだけでは登録範囲を狭められない。対象スタックと実際のSRB形式が未確定。[Microsoftのサンプル](../evidence/P04.md#dec-class-control)では、diskまで届いたGROWは通常経路で元のデバイス制御のまま下位へ転送されるため、SRBだけを対象にできない | 分割後の要求と完了を元の処理に結び、未完了分を追う必要がある。[上位用の記録](../evidence/P04.md#dec-srb-shapes)だけでは区別できない | 既存NTFSを維持できる可能性はある。legacy SRBとSRBEXの扱い、変換・分割・別宛先の証拠が必要。単純な移設案は採らない |
 | C　Aと独立した事前停止・拒否の組合せ **条件付き** | [NTFSでの限定保留](../evidence/P04.md#dec-retire-35044a67)は成立。対象のどの名前や既存ハンドルからでも、また別宛先からでも、変更の許可前に止められる根拠が要る | 対象の実体と処理先を照合し、OS・対象外へ波及する方式は除外する。クラス一括登録は前提にしない | 下記の転送条件を全て強制する。管理サービスが終了しても通常I/Oを待たせ続けない | 既存データを移さずに使える。未対応の管理操作は拒否され得る。停止後は再検証と再補充が必要 |
 | D　初期対応構成の限定 **条件付き** | アクセス経路ごとに、変更能力が存在しないか処理前に捕捉・拒否できると示した構成だけを許す。利用者の運用約束では除外しない | 実機の同一起動で下記の識別条件を照合する。確認不能なら有効化しない | 絞り込み自体に停止能力はない。許可済み構成の稼働中もCと同じ順序が必要 | 固定レイアウトの単一データボリュームに絞れば既存NTFSを保てる。該当機種の認定はまだない |
 | E　専用の仮想ディスクから既存の原本を提示 **証拠不足** | 仮想ディスクに届く要求を管理できても、背後のHDD・SSDへの直アクセスと管理経路を排除できる証拠が要る | 原本を二重にマウントさせず、OSと独立に所有・撤去できる構成は未確認 | 仮想側の終了は背後のI/Oの終端を保証しない。障害・撤去時も同じ解放条件が必要 | [既存の通常ファイル実験](../../experiments/file-block-cache/client-readback/README.md)は別の媒体を提示する対照。コピーや再フォーマットを求める方式は現行MVPでは不採用。提示方式を変える場合は復旧手順と製品範囲をADRで再審査する |
@@ -82,6 +99,12 @@ API名はqueryの実行許可でも、全OSで利用できる保証でもない�
 
 **保留を解除できる条件。** 同一対象・同一セッションで新しいヒットと補充を閉じる。未確定の旧READ結果を返せなくし、旧補充元から新しいI/Oが出ない状態にする。先行writer、親要求の返却判断、全子I/Oの実際の終端、SSD領域の使用権の回収を別々に追う。保留中の要求自身は待つ対象から外し、先行writerの処理を妨げず、依存する後続FLUSHを先に通さない。共有解除、取消の受付、タイムアウト、epoch変更、P04の追跡件数0はそれぞれ単独では不足する。[別ファイルのREAD](../evidence/P04.md#dec-read-at-release)は読書き用に開けた後も未完了だった。
 
+**#113で除外する判定方法。** [ホスト再生の反例](../evidence/P04.md#dec-drain-cut)では、同じ `Drained` と同じ判定列でも、終了させた補充元のIDが違うと、停止中に旧補充元が最初の原本READを発行できた。したがって、件数が一度0になった時点での転送は認めない。
+
+1. 変更を保留した時点で、停止前から発行できる処理を対象・セッション・要求ごとに特定する。新しい発行を閉じる処理と、既に発行を引き受けた子I/Oを待つ処理の間に、どちらにも含まれない要求を残さない。実際の発行が先なら終端を待ち、発行権の回収が先なら後発の子を認めない。
+2. 保留中の変更と、それを待つ後続FLUSHを先行処理に含めない。先行処理の完了に必要な原本I/Oを進める。転送前に管理サービスが停止し、安全な継続を確認できなければ、拒否できる位置で未転送の変更を一度だけ拒否する。通常の原本経路は維持する。独立してこれを強制できなければ構成を除外する。
+3. 転送が確定した後は下位送信前でも、取消通知やサービス終了で未発行扱いに戻さない。下位結果の回収、呼出し元の結果確定、資源の再利用を区別する。モデルでの `resume_cache` 成功も、SSD上の同じ位置が再び有効になったことも、旧READ結果の返却許可には使えない。
+
 **稼働中の再判定。** 機器の交換、ドライバーの版やスタック順序の変更、接続先の変更が整合性に影響する場合、旧資格で変更を通さない。変更前の停止・拒否を強制できなければその構成を除外する。変更後通知は再検証の契機に限る。キャッシュ障害を検出した場合は旧結果を捨て、原本の個体と読取り経路が確認できる範囲で原本から読み直す。原本が未確認のまま別の機器へ転送しない。
 
 複数の停止理由があれば一件の解除では再開しない。状態が不明なら旧結果を返さず、使用中のSSD領域を再利用しない。既に確定した応答は変えない。全理由の解消と、両媒体の個体・範囲・接続・所有権とドライバーの版・実効順序の再確認後に限り、空のキャッシュで再入場する。これは[既存の安全条件](../superpowers/specs/2026-11-02-win-ssd-hdd-cache-design.md)を満たす位置を判断する基準であり、製品実装の受入ではない。
@@ -92,10 +115,10 @@ API名はqueryの実行許可でも、全OSで利用できる保証でもない�
 | --- | --- | --- |
 | [#112](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/112) AC1・3 | [既存の登録指定](../evidence/P04.md#dec-base-level)ではpartmgrより上の順序を保証できない。単一名の保持も不足 | 実構成で元の制御を消費する層と、それより手前の対象限定の強制点を一つ対応付ける。登録根拠が得られた場合だけ、別名・既存ハンドルを含む処理前の保留／拒否と転送回数を独立に確認する。経路が残る構成は除外 |
 | [#113](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/113) AC3 | [第8試行](../evidence/P04.md#dec-retire-35044a67)では先行READ 1件の成功返却を抑止。[再生モデル](../evidence/P04.md#dec-flush-order)では、先行の変更を受理する前に後続FLUSHを受け付けると、その同期対象から変更が漏れた | 上記の全条件を同時に強制できる位置と所有者を示す。先行処理、解除・取消、サービス停止が競合しても早過ぎる転送や二重完了がない証拠。実装詳細はD04・W03〜W05で別判定 |
-| [#114](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/114) AC1・3 | [LOCK・DISMOUNTの拒否](../evidence/P04.md#dec-veto-89f5cd2d)だけではNTFS拡張を覆わない | 区画内の拡張とディスクの区画変更を分ける。ロックを前提にせず、[FSCTL_EXTEND_VOLUME](../evidence/P04.md#dec-extend-scope)と再フォーマットごとに最初の変更前の処置または除外根拠を示す |
+| [#114](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/114) AC1・3 | [LOCK・DISMOUNTの拒否](../evidence/P04.md#dec-veto-89f5cd2d)だけではNTFS拡張を覆わない。[解除開始や再装着への依存](../evidence/P04.md#dec-teardown-window)も除外 | 区画内の拡張とディスクの区画変更を分ける。ロックを前提にせず、[FSCTL_EXTEND_VOLUME](../evidence/P04.md#dec-extend-scope)と再フォーマットごとに最初の変更前の処置または除外根拠を示す |
 | [#115](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/115) AC1・3 | [LU照会とHBA列挙](../evidence/P04.md#dec-control)は別経路。実構成未確定による資格保留は1件 | 同一起動で、原本・SSDと各区画、OSビルド、コントローラーとの親子関係、稼働中のport・miniport・filterの版と順序、実FW版とSFU構成の有無を1組に結び付ける。OS・特殊用途・同一媒体を除外し、実際の変更経路と事前停止の根拠を確認。構成変更時の失効・再確認条件を[D05](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/15)へ渡す。構成記録だけで認定しない |
-| [#116](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/116) AC1・3 | [既知Trimの分類](../evidence/P04.md#dec-control)は成立。[ODX](../evidence/P04.md#dec-odx-host)はActionだけで宛先を検証できない | 既知入力のFlags・長さ・範囲・容量・全域指定と処置を対応付ける。未対応なら事前拒否か構成除外。対応を提案する場合のみ宛先全域・実転送量・下位処理を照合する |
-| [#117](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/117) AC2 | [機器別登録の起動比較](../evidence/P04.md#dec-ac2-71c4b165)は観測時点に限定。[旧試行の13件](../evidence/P04.md#dec-ac2-retained-hold)は未回収 | 採用候補の登録範囲ごとに、未設定・対象なし・対象外OSへの影響を[既存の図](../evidence/P04.md#dec-ac2-scope)と照合。起動途中の空白で判断が変わる場合だけその区間を確認。クラス登録へ外挿しない |
+| [#116](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/116) AC1・3 | [既知Trimの分類](../evidence/P04.md#dec-control)は成立。[入力と対象境界の対照](../evidence/P04.md#dec-dsm-shape)で構造検査・診断値だけの許可を除外。ODX書込みは初版非対応案 | [入力別の処置](#d01-dsm-disposition)に沿い、破壊的な既知変更を候補位置で処理・転送できる根拠と停止を示す。未対応なら事前拒否か構成除外。ODXの下位実証は対応を提案する場合のみ |
+| [#117](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/117) AC2 | [配置・登録・ロード・装着の区別](../evidence/P04.md#dec-ac2-window)と起動時の未観測区間を整理。[旧試行の13件](../evidence/P04.md#dec-ac2-retained-hold)は未回収 | 未設定はホスト模擬、対象なし・対象外OSは機器別登録の実測時点に限定。クラス全体への登録はこの候補から除外。一時ロードの不在が採否を変えるときだけ、最初のロード機会より前から起動後の同一性確認までの証拠が必要 |
 | [#118](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/118) AC1の時刻照合 | [保存試行の順序と生QPC](../evidence/P04.md#dec-tail1)を別々に再現。従来のUTC判定は保留 | この記録の解析はここで終了。原因、監視外の不在、製品整合性を認定しない |
 
 上表は次の判断に必要な証拠を絞ったもの。以下のACと経路別の終了条件を置き換えない。AC4は既に照合した版だけに適用し、新しい観測器や追加実測を一律に要求しない。
@@ -107,7 +130,7 @@ API名はqueryの実行許可でも、全OSで利用できる保証でもない�
 | 既存の受入条件 | 確認済みの限定証拠 | 残る判断 | 次に必要な最小の証拠 | 終了条件 |
 |---|---|---|---|---|
 | AC1　通常・paging・mapped・raw physical WRITE、DSM/TRIM、zero/offload、pass-through、resize/reformat、BypassIOの到達経路を一次資料と使い捨てラボの実traceで確認 | 対象限定disk-class upper候補で通常ファイルの同期4 KiB上書き＋同一ハンドルflushの4モード比較が完了。最初のバッファード・write-through無効は作成指定が根拠で、実効モードの直接記録なし。共有ビュー4 KiB変更＋view/fileの明示flushに対する単一下位WRITEも1ケースで成立。別試行でviewのみのflush中に対象WRITEの `IRP_PAGING_IO=1` を上位で直接確認した。rawの2経路の個別結果は下表 | 各行の到達範囲と迂回条件。上位候補とlower/SRB候補を同じ基準で比較し、対象構成で捕捉・拒否・停止・非対応のどれを選べるか | 下表の経路ごとに、既知のアプリ操作または制御と独立した下位証拠を対にし、同一対象・記録損失・境界・結果を照合 | 元の全対象経路を一次資料と実traceで説明し、未捕捉の条件と非対応処置も明記して独立判定。今回の合成iSCSI 1台から実HDD全体へ外挿しない |
-| AC2　対象外OSディスク、未設定状態、boot時のglobal registrationの影響を図と試験で説明 | [登録範囲とスタック図](../evidence/P04.md#dec-ac2-scope)。865a0fc2は対象1台にのみ上位装着し、ゲスト内のOSスタック比較が成立。[配置だけを保持した起動](../evidence/P04.md#dec-ac2-f1b72a0e)と[別記録の復旧確認](../evidence/P04.md#dec-ac2-cc2d81f7)で配置0→1→1→0件、サービスは各0件。[サービス登録も保持した起動71c4b165](../evidence/P04.md#dec-ac2-71c4b165)では、対象切断後と次回起動後にサービス各1件・停止、対象0件。[同一ハンドルのSYS再読](../evidence/P04.md#dec-ac2-held-os)も、装着前と対象限定装着中にOSボリューム上の全33,792バイトのハッシュとファイル識別が一致。両ケースともOSスタックとクラスフィルターは比較時点で不変、起動後の既知ファイル4 KiBは基準と一致し、復元後は残留0件。71c4b165はOS間の時刻逆転を残し、要求・応答と保存記録で順序を照合。[旧試行8cdb5a30](../evidence/P04.md#dec-ac2-retained-hold)は8156a0f0で独立保全・復旧済みだが、指定ログ13件は未回収で旧試行は未受入。[対象外OSファイル対照c683088e](../evidence/P04.md#dec-ac2-os-c683088e)は、同じ起動の配置・登録前と対象限定装着中で非バッファード4 KiBを各1回実読し、ファイルID・内容・OSスタック・クラス値が一致。復元後も残留0件 | 機器別登録で観測した範囲を超える対象外I/Oと、クラス全体への登録が起動時に及ぼす影響。起動途中の一時的なロードは未確認 | 今回のファイル比較と既存の起動2ケースは再実施しない。採用候補の登録範囲ごとに、対象外ディスクへ装着し得る条件と起動時の影響を評価する。機器別登録の結果をクラス全体への登録の証拠に使わない | 3状態それぞれの影響を図と試験で説明でき、制約を含め独立判定を得る |
+| AC2　対象外OSディスク、未設定状態、boot時のglobal registrationの影響を図と試験で説明 | [登録範囲とスタック図](../evidence/P04.md#dec-ac2-scope)。865a0fc2は対象1台にのみ上位装着し、ゲスト内のOSスタック比較が成立。[配置だけを保持した起動](../evidence/P04.md#dec-ac2-f1b72a0e)と[別記録の復旧確認](../evidence/P04.md#dec-ac2-cc2d81f7)で配置0→1→1→0件、サービスは各0件。[サービス登録も保持した起動71c4b165](../evidence/P04.md#dec-ac2-71c4b165)では、対象切断後と次回起動後にサービス各1件・停止、対象0件。[同一ハンドルのSYS再読](../evidence/P04.md#dec-ac2-held-os)も、装着前と対象限定装着中にOSボリューム上の全33,792バイトのハッシュとファイル識別が一致。両ケースともOSスタックとクラスフィルターは比較時点で不変、起動後の既知ファイル4 KiBは基準と一致し、復元後は残留0件。71c4b165はOS間の時刻逆転を残し、要求・応答と保存記録で順序を照合。[旧試行8cdb5a30](../evidence/P04.md#dec-ac2-retained-hold)は8156a0f0で独立保全・復旧済みだが、指定ログ13件は未回収で旧試行は未受入。[対象外OSファイル対照c683088e](../evidence/P04.md#dec-ac2-os-c683088e)は、同じ起動の配置・登録前と対象限定装着中で非バッファード4 KiBを各1回実読し、ファイルID・内容・OSスタック・クラス値が一致。復元後も残留0件 | 機器別登録で観測した範囲を超える対象外I/Oと、クラス全体への登録が起動時に及ぼす影響。起動途中の一時的なロードは未確認 | 今回のファイル比較と既存の起動2ケースは再実施しない。[登録方式と未観測区間](../evidence/P04.md#dec-ac2-window)を採用候補に照合する。登録範囲が変わる場合は、対象外ディスクと起動への影響を別途評価する | 3状態それぞれの影響を図と試験で説明でき、制約を含め独立判定を得る |
 | AC3　未知potential mutationをcache有効のまま通さない停止条件と、原本を変更しないattach経路を固定 | [装着単独865a0fc2](../evidence/P04.md#dec-ac3-865a0fc2)は限定成立。64 MiB RAM LUへの装着と通常PnP列挙1回。独立下位74要求と74終端応答、WRITE・UNMAP・未分類0、同期2。全域SHA-256と割当ブロック数が前後一致。復元と残留検査に合格。[通常ファイル版](../../experiments/file-block-cache/README.md)では停止要求時の補充禁止と遅延完了を別途検査した。[区画拡張の限定観測](../evidence/P04.md#dec-grow-41f18802)で、この装着位置では拡張コードを待つだけでは変更を検知できないと判明。[再フォーマット](../evidence/P04.md#dec-reformat-d7ef51b3)では区画先頭への最初のWRITE要求より前に19件のWRITEが完了。[転送前の保留位置とdrain条件](#d01-before-forward)を切り分けた。[NTFSの個別拒否](../evidence/P04.md#dec-veto-89f5cd2d)はLOCK・DISMOUNT各2件で成立。[NTFS照会1件の保留と継続](../evidence/P04.md#dec-hold-eb2e6753)と[キュー内の取消](../evidence/P04.md#dec-cancel-9cef6af8)も別々に限定成立。[ゼロ化の保留・継続](../evidence/P04.md#dec-held-zero-0d725a40)は1件成立。製品の転送前障壁は未実証。従来の[82要求の区間](../evidence/P04.md#dec-attach)と[装着前の停止](../evidence/P04.md#dec-ac3-7698124e)は別記録 | 未知の変更候補を有効なcacheに通さない事前停止・拒否と、捕捉位置を通らない構成の除外。今回の結果は指定LUの装着区間に限る | 当該区間の再測定は不要。対象実構成で変更の発行先と捕捉可否を特定し、転送前に停止・drainを完了できる根拠、拒否または構成除外の条件を対応づける | 未知操作を有効なcacheに通さない条件と無変更attachを固定し、構成別の停止・非対応処置を独立判定。製品実装のforward前失効・停止順序は後続検証 |
 | AC4　G1前の独立probeにcache hit/fill/raw cache write/準備操作を持たせず、資料・静的・compile・実Windows traceを区別し、実行/installは別の明示ラボ承認に限定 | **当該版についてAC4適合**。[今回のページング観測版](../evidence/P04.md#dec-paging-479095d0)と[保持中の観測版](../evidence/P04.md#dec-hold1)を含む観測専用の5種の固定SYS、実行collector、対象限定の明示承認、ロードETW・PnP・nativeと各試行で取得した追加記録・復旧を版別に対応付けた。媒体準備と刺激の主体は外部治具／アプリ。製品hit・fill・raw cache write・準備操作はprobeに含まれない。[版と根拠](../evidence/P04.md#dec-versions) | 今回の固定版の判定は終了。新しい版・対象・権限の評価は本判定の外 | 当該版の追加ビルド・再実測は不要。将来は変更したsource・SYS・collector・対象／承認の差分だけ再確認 | 当該版の観測専用契約について成立。D01全体、Windows本番配備、D04/G1/W01等は未受入 |
 
@@ -188,6 +211,10 @@ raw 2経路の根拠は、[試行別の全要求・完了と復旧結果](../evi
 [同一プロセスでの結合試験](../evidence/P04.md#dec-read-join)では、実READの終端回収と旧結果の返却禁止を別条件にし、片方だけでは模擬キューから変更要求を転送しなかった。保留した変更要求自身は先行READに数えない。通知取消を返却禁止の代わりに使えるのは試験が意味を固定した場合に限る。[第8試行](../evidence/P04.md#dec-retire-35044a67)では実カーネルで同一NTFS READの下位完了と成功返却抑止を確認してから変更要求を転送した。呼出元バッファの不可視性、製品の全childの終端と物理lease解放は未確認。
 
 ### NTFSで保留を選べる条件
+
+**NTFSインスタンスの解除開始を、変更前に止める最後の機会としては使えない。** [解除前後のホスト模擬](../evidence/P04.md#dec-teardown-window)では、キューに残る要求は局所完了し、既に処理を継続した要求の後処理では、成功に見える解除用のコピーを完了証拠に使えなかった。記録に失敗した例では、作業側の状態が `HandedOff` に変わった後も局所完了があり得た。転送の確定点は最後の失敗可能な処理を含めて評価し、ログの名前やキューの空きだけで判定しない。
+
+ロック・マウント解除の事前拒否は、そのインスタンスに届いた操作に限る。解除開始時点で既にマウントが失われている可能性があり、同じ名前の再提示でも監視の継続は保証できない。変更前から保護が必要な期間に別の経路で強制できなければ、その構成を除外する。解除後に旧資格でhit・fillを再開しない。新たな装着先と範囲の再検証は、未完了I/Oの終端とは別に必要。
 
 [ファイルシステム制御](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/flt-parameters-for-irp-mj-file-system-control)はIRPベースで、到達した要求を[pre-operationで保留できる](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/pending-an-i-o-operation-in-a-preoperation-callback-routine)。第2試行での個別拒否、第3試行での照会継続、第4試行でのキュー内取消は別の観測である。照会の成功を変更要求の安全な転送に広げない。
 

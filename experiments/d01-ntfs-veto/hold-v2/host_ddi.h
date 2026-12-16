@@ -11,6 +11,7 @@ static PFLT_PRE_OPERATION_CALLBACK FakePre;
 static ULONG FakeLast[10];
 static ULONG FakeHistory[32][10];
 static int OfferInNotice;
+static ULONG FailEventKind;
 static void InjectOffer(void);
 static PCWSTR FakeOwner = L"00000031010203";
 static int FakeParametersOk, FakeStartFails, FakeRegistered, FakeProvider, FakeBoot;
@@ -80,7 +81,7 @@ static NTSTATUS Event(REGHANDLE handle,PCEVENT_DESCRIPTOR desc,const GUID *activ
     ULONG v[10];
     assert(data->Size==sizeof(v));
     memcpy(v,(const void*)(ULONG_PTR)data->Ptr,sizeof(v));
-    if(FakeLogFails)return STATUS_UNSUCCESSFUL;
+    if(FakeLogFails || (FailEventKind && v[2] == FailEventKind))return STATUS_UNSUCCESSFUL;
     if(v[2]==10 && OfferInNotice) { OfferInNotice=0; InjectOffer(); }
     assert((size_t)FakeEvents < RTL_NUMBER_OF(FakeHistory));
     memcpy(FakeHistory[FakeEvents], v, sizeof(v));

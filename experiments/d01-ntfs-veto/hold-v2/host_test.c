@@ -147,12 +147,72 @@ static void ObservedWindow(int cancel_query)
     }
 }
 
+/* Separate decisions: return to Filter Manager, terminal post, next attach.
+ * No kernel timer, real dismount or lower file-system request runs here. */
+static void TeardownWindow(int n)
+{
+    const ULONG dismount = FLTFL_INSTANCE_TEARDOWN_VOLUME_DISMOUNT;
+    OldStart();
+    assert(Submit() == FLT_PREOP_PENDING);
+    NotifyInRace();
+    assert(State == Eligible && Slot == &Query && WorkPosted == 1 && !Completes);
+    if (n == 31) {
+        RunWorker();
+        assert(Completes == 1 && Sends == 1 && PostContext == &ControlContext);
+        assert(State == HandedOff && FakeLast[2] == Forward);
+    } else if (n == 32) {
+        // Only the Forward event fails, after the worker selected HandedOff.
+        FailEventKind = Forward;
+        RunWorker();
+        assert(Lost && State == Stopped && !Sends && Completes == 1);
+        assert(FinalStatus == STATUS_UNSUCCESSFUL && FakeEvents == 8);
+        assert(FakeHistory[6][2] == Taken && FakeHistory[6][0] == 7);
+        assert(FakeLast[2] == Local && FakeLast[0] == 9 && FakeLast[6] == 1);
+    }
+
+    Registration.InstanceTeardownStartCallback(&Objects, dismount);
+    assert(Closing && Disabled && Rundown && !Timers && !Slot && !FakeDenied);
+    assert(FakeLast[2] == TearDown && FakeLast[4] == dismount);
+    RunWorker(); // case 30 still had a posted worker when teardown started
+    assert(Completes == 1 && !WorkOwned && !RemovesHeld);
+    if (n == 30) {
+        assert(!Sends && FinalStatus == STATUS_DEVICE_NOT_READY);
+        assert(FakeEvents == 8 && FakeHistory[6][2] == Local);
+    } else if (n == 31) {
+        // A draining copy that looks successful cannot prove a lower reply.
+        FLT_CALLBACK_DATA copy = Query;
+        copy.IoStatus.Status = STATUS_SUCCESS;
+        copy.IoStatus.Information = 128;
+        assert(Registration.OperationRegistration[0].PostOperation(
+            &copy, &Objects, PostContext, FLTFL_POST_OPERATION_DRAINING) ==
+            FLT_POSTOP_FINISHED_PROCESSING);
+        assert(Sends == 1 && Completes == 1 && FakeEvents == 10);
+        assert(FakeLast[2] == Invalid && FakeLast[5] == (ULONG)STATUS_DEVICE_NOT_READY);
+        assert(!FakeLast[8]);
+    }
+    for (int i = 0; i < FakeEvents; ++i) assert(FakeHistory[i][2] != Reply);
+
+    // The shim still offers the original names on a fresh volume object.
+    FLT_RELATED_OBJECTS next = {.Instance = (PFLT_INSTANCE)4, .Volume = (PFLT_VOLUME)5};
+    int before = FakeLookups;
+    const ULONG automatic = FLTFL_INSTANCE_SETUP_AUTOMATIC_ATTACHMENT |
+                            FLTFL_INSTANCE_SETUP_NEWLY_MOUNTED_VOLUME;
+    assert(Registration.InstanceSetupCallback(&next, automatic,
+        FILE_DEVICE_DISK_FILE_SYSTEM, FLT_FSTYPE_NTFS) == STATUS_FLT_DO_NOT_ATTACH);
+    assert(Registration.InstanceSetupCallback(&next, FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT,
+        FILE_DEVICE_DISK_FILE_SYSTEM, FLT_FSTYPE_NTFS) == STATUS_FLT_DO_NOT_ATTACH);
+    assert(FakeLookups == before && !Timers && Completes == 1);
+    FinishChecks();
+    assert(FakeEndLost == (n == 32));
+}
+
 static void Run(int n) {
     if(n==23){
         FakeParametersOk=1;FakeVolume=L"test";FakeDevice=L"abc";FakeOwner=L"00000030000000";
         assert(!NT_SUCCESS(DriverEntry(&Driver,&Registry)) && !FakeProvider);return;
     }
     Boot();
+    if (n >= 30) { TeardownWindow(n); return; }
     if(n==28 || n==29){ObservedWindow(n==29);return;}
     if(n==0){
         Cmd.Parameters.FileSystemControl.Common.FsControlCode=FSCTL_LOCK_VOLUME;
@@ -249,7 +309,7 @@ static void Run(int n) {
 int main(int argc,char **argv) {
     if(argc!=2 || !argv[1][0] || strspn(argv[1],"0123456789")!=strlen(argv[1])) return 2;
     long value = strtol(argv[1],NULL,10);
-    if(value<0 || value>29) return 2;
+    if(value<0 || value>32) return 2;
     int n=(int)value;
     Run(n);printf("ok %d\n",n);return 0;
 }

@@ -27,6 +27,10 @@ Microsoftの[storage filter概説](https://learn.microsoft.com/en-us/windows-har
 
 [coverage matrix](../contracts/io-coverage.md)と[lab handoff](../../experiments/stack-trace/README.md)に、事実・提案・未観測を分離した。今回、driverを作成・install/loadせず、実stack traceも取得していない。
 
+### 2026-12-17 追補　DSMのホスト検証
+
+[SDKの合成入力試験](../../experiments/stack-trace/host/dsm_trim_sdk.c)だけは、Windows SDKの構造体・マクロとインライン関数を同じ翻訳単位で呼ぶためにC17を使用する。評価対象の関数をRustへ移植して同じ結果を期待する循環を避ける。実デバイスへの発行、保留・転送、ドライバーへの組込み、製品ポリシーの実装は含めない。[構造検査と対象範囲の違い](../evidence/P04.md#dec-dsm-shape)をD01で判断するための対照であり、上記の採否とADR-007の境界は維持する。
+
 ## Consequences / Rejected alternatives
 
 - D04/D05/D08/D10/G1などD01受入を前提にする製品作業は引き続きblocked。
