@@ -186,12 +186,8 @@ static void resolve_read(BYTE *bytes, DWORD size)
     record(committed ? "commit" : "discard", 1, 0, size);
 }
 
-static void result_case(int early, int discard_first)
+static void start_read_and_lock(void)
 {
-    DWORD n;
-    BYTE data[Block];
-    memset(data, 0x41, Block);
-    CHECK(WriteFile(blocker, data, Block, &n, NULL) && n == Block);
     bind_request(1, ReOpenFile(blocker, GENERIC_READ, Share, FILE_FLAG_OVERLAPPED));
     held.Offset = Block;
     requests[3].ov.Offset = Block;
@@ -210,6 +206,15 @@ static void result_case(int early, int discard_first)
     record("read", 1, err, Block);
     CHECK(WaitForSingleObject(r->ov.hEvent, LimitMs) == WAIT_OBJECT_0);
     record("signaled", 1, 0, 0);
+}
+
+static void result_case(int early, int discard_first)
+{
+    DWORD n;
+    BYTE data[Block];
+    memset(data, 0x41, Block);
+    CHECK(WriteFile(blocker, data, Block, &n, NULL) && n == Block);
+    start_read_and_lock();
     if (early) {
         terminal(1, 0);
         resolve_read(sample, Block);
@@ -244,22 +249,152 @@ static void result_case(int early, int discard_first)
     record("closed", 0, 0, 0);
 }
 
-/* Probe the actual READ after closing the result gate. Do not log or wait
- * between submission and the probe. An already completed READ is inconclusive. */
-static int inflight_case(int revoke_first)
+static void check_waiting_lock(void)
+{
+    Request *r = &requests[3];
+    DWORD bytes;
+    CHECK(r->pending && !GetOverlappedResult(r->file, &r->ov, &bytes, FALSE));
+    DWORD err = GetLastError();
+    CHECK(err == ERROR_IO_INCOMPLETE);
+    record("probe", 3, err, 0);
+}
+
+static void check_rw_open(int allowed)
+{
+    HANDLE rw = ReOpenFile(blocker, GENERIC_READ | GENERIC_WRITE, Share, 0);
+    if (allowed) {
+        CHECK(rw != INVALID_HANDLE_VALUE);
+        record("rw_open", 2, 0, 0);
+        CHECK(CloseHandle(rw));
+    } else {
+        DWORD err = GetLastError();
+        CHECK(rw == INVALID_HANDLE_VALUE && err == ERROR_SHARING_VIOLATION);
+        record("conflict", 2, err, 0);
+    }
+}
+
+static void release_and_reopen(HANDLE guard)
+{
+    CHECK(CloseHandle(guard));
+    record("release", 2, 0, 0);
+    check_rw_open(1);
+}
+
+static HANDLE seed_and_guard(const BYTE *data, DWORD length)
+{
+    DWORD n;
+    HANDLE seed = ReOpenFile(blocker, GENERIC_WRITE, Share, 0);
+    CHECK(seed != INVALID_HANDLE_VALUE);
+    CHECK(WriteFile(seed, data, length, &n, NULL) && n == length);
+    CHECK(FlushFileBuffers(seed) && CloseHandle(seed));
+    record("initial", 0, 0, n);
+    HANDLE guard = ReOpenFile(blocker, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
+    CHECK(guard != INVALID_HANDLE_VALUE);
+    record("guard", 2, 0, 0);
+    return guard;
+}
+
+/* The guard belongs to a different opening. Its release need not wait for
+ * either the private READ result or the lock beyond EOF. Request RW access
+ * but never write through the admitted handle. */
+static int share_release(int early)
+{
+    DWORD n;
+    BYTE original[Block];
+    memset(original, 0x41, Block);
+    memset(result, 0xcc, Block);
+    HANDLE guard = seed_and_guard(original, Block);
+    bind_request(3, ReOpenFile(blocker, GENERIC_READ, Share, FILE_FLAG_OVERLAPPED));
+    start_read_and_lock();
+    stopped = 1;
+    record("stop", 0, 0, 0);
+    terminal(1, ERROR_SUCCESS);
+    CHECK(!resolved && !committed && !memcmp(sample, original, Block));
+    check_rw_open(0);
+    check_waiting_lock();
+    if (early) {
+        release_and_reopen(guard);
+        check_waiting_lock();
+    }
+    CHECK(CancelIoEx(requests[3].file, &requests[3].ov));
+    record("cancel", 3, 0, 0);
+    terminal(3, ERROR_OPERATION_ABORTED);
+    if (!early) check_rw_open(0);
+    resolve_read(sample, Block);
+    CHECK(resolved && !committed && !written);
+    for (DWORD i = 0; i < Block; ++i) CHECK(!sample[i] && result[i] == 0xcc);
+    record("withheld", 1, 0, Block);
+    CHECK(UnlockFileEx(blocker, 0, 1, 0, &held));
+    record("unlocked", 0, 0, 0);
+    if (!early) release_and_reopen(guard);
+    LARGE_INTEGER length;
+    CHECK(GetFileSizeEx(blocker, &length) && length.QuadPart == Block);
+    CHECK(SetFilePointer(blocker, 0, NULL, FILE_BEGIN) == 0);
+    CHECK(ReadFile(blocker, sample, Block, &n, NULL) && n == Block);
+    CHECK(!memcmp(sample, original, Block));
+    record("unchanged", 0, 0, n);
+    expect_empty();
+    for (int i = 1; i <= 3; i += 2)
+        CHECK(!requests[i].pending && CloseHandle(requests[i].file) && CloseHandle(requests[i].ov.hEvent));
+    CHECK(CloseHandle(blocker) && CloseHandle(port));
+    record("closed", 0, 0, 0);
+    return 0;
+}
+
+static DWORD probe_read(Request *r, BOOL was_pending)
+{
+    DWORD n;
+    BOOL done = GetOverlappedResult(r->file, &r->ov, &n, FALSE);
+    DWORD err = done ? 0 : GetLastError();
+    CHECK(done ? n == r->expected_bytes : (was_pending && err == ERROR_IO_INCOMPLETE));
+    return err;
+}
+
+/* Same volume in both cases. Only the second case reads a distinct file. */
+static void check_read_identity(HANDLE reader, int separate)
+{
+    FILE_ID_INFO a, b;
+    CHECK(GetFileInformationByHandleEx(blocker, FileIdInfo, &a, sizeof(a)));
+    CHECK(GetFileInformationByHandleEx(reader, FileIdInfo, &b, sizeof(b)));
+    CHECK(a.VolumeSerialNumber == b.VolumeSerialNumber);
+    CHECK((memcmp(&a.FileId, &b.FileId, sizeof(a.FileId)) != 0) == separate);
+}
+
+/* Probe the actual READ after closing the result gate. Do not log or
+ * explicitly wait between submission and the last nonblocking check.
+ * Open and close can themselves take time. */
+static int inflight_case(int revoke_first, int share_read, int separate)
 {
     enum { Size = 1 << 20 };
     BYTE *data = VirtualAlloc(NULL, Size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(data && ((ULONG_PTR)data % Block) == 0);
     DWORD n;
     memset(data, 0x41, Size);
-    CHECK(WriteFile(blocker, data, Size, &n, NULL) && n == Size);
-    CHECK(FlushFileBuffers(blocker));
+    HANDLE guard = NULL, rw = NULL, source = blocker;
+    if (share_read) {
+        guard = seed_and_guard(data, Size);
+        memset(result, 0xcc, Block);
+        check_rw_open(0);
+        if (separate) {
+            source = CreateFileW(L"source.tmp", GENERIC_READ | GENERIC_WRITE | DELETE, Share,
+                NULL, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+            CHECK(source != INVALID_HANDLE_VALUE);
+            CHECK(WriteFile(source, data, Size, &n, NULL) && n == Size);
+            CHECK(FlushFileBuffers(source));
+        }
+    } else {
+        CHECK(WriteFile(blocker, data, Size, &n, NULL) && n == Size);
+        CHECK(FlushFileBuffers(blocker));
+    }
     memset(data, 0, Size);
-    bind_request(1, ReOpenFile(blocker, GENERIC_READ, Share,
+    bind_request(1, ReOpenFile(source, GENERIC_READ, Share,
                                FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING));
     Request *r = &requests[1];
     r->expected_bytes = Size;
+    if (share_read) {
+        check_read_identity(r->file, separate);
+        record(separate ? "separate" : "same", 1, 0, Size);
+    }
     BOOL ok = ReadFile(r->file, data, Size, NULL, &r->ov);
     DWORD submit = ok ? 0 : GetLastError();
     CHECK(ok || submit == ERROR_IO_PENDING);
@@ -269,14 +404,27 @@ static int inflight_case(int revoke_first)
     if (revoke_first) resolved = 1;
     try_write();
     CHECK(!written);
-    DWORD done = 0;
-    BOOL complete = GetOverlappedResult(r->file, &r->ov, &done, FALSE);
-    DWORD probe = complete ? 0 : GetLastError();
-    CHECK(complete ? done == Size : (probe == ERROR_IO_INCOMPLETE && submit == ERROR_IO_PENDING));
+    DWORD before = 0, after = 0;
+    BOOL pending = submit == ERROR_IO_PENDING;
+    if (share_read) {
+        before = probe_read(r, pending);
+        CHECK(CloseHandle(guard));
+        after = probe_read(r, before == ERROR_IO_INCOMPLETE);
+        pending = after == ERROR_IO_INCOMPLETE;
+        rw = ReOpenFile(blocker, GENERIC_READ | GENERIC_WRITE, Share, 0);
+        CHECK(rw != INVALID_HANDLE_VALUE);
+    }
+    DWORD probe = probe_read(r, pending);
     /* Transcript timestamps here are emission times. The probe status is the proof. */
     record("read", 1, submit, Size);
     record("stop", 0, 0, 0);
     if (revoke_first) record("revoke", 1, 0, 0);
+    if (share_read) {
+        record("before_release", 1, before, 0);
+        record("release", 2, 0, 0);
+        record("after_release", 1, after, 0);
+        record("rw_open", 2, 0, 0);
+    }
     record("probe", 1, probe, 0);
     terminal(1, ERROR_SUCCESS);
     if (revoke_first) {
@@ -290,8 +438,15 @@ static int inflight_case(int revoke_first)
         resolve_read(data, Size);
     }
     CHECK(!committed && resolved);
+    if (share_read) {
+        CHECK(!written && CloseHandle(rw));
+        if (separate) CHECK(CloseHandle(source));
+        for (DWORD i = 0; i < Size; ++i) CHECK(!data[i]);
+        for (DWORD i = 0; i < Block; ++i) CHECK(result[i] == 0xcc);
+        record("withheld", 1, 0, Block);
+    }
     CHECK(VirtualFree(data, 0, MEM_RELEASE));
-    if (!complete) {
+    if (!share_read && probe == ERROR_IO_INCOMPLETE) {
         try_write();
         try_write();
         CHECK(written);
@@ -622,7 +777,9 @@ int main(int argc, char **argv)
     int discard_first = !strcmp(argv[1], "drop-first");
     int drain = early || discard_first || !strcmp(argv[1], "drain-first");
     int revoke_first = !strcmp(argv[1], "revoke-first");
-    int inflight = revoke_first || !strcmp(argv[1], "inflight");
+    int separate = !strcmp(argv[1], "share-separate");
+    int share_read = separate || !strcmp(argv[1], "share-read");
+    int inflight = share_read || revoke_first || !strcmp(argv[1], "inflight");
     int cancel_tail = !strcmp(argv[1], "two-cancel");
     int expire = !strcmp(argv[1], "two-expire");
     int two = cancel_tail || expire || !strcmp(argv[1], "two");
@@ -630,7 +787,9 @@ int main(int argc, char **argv)
     int race = !strcmp(argv[1], "flush-race");
     int ordered = withdraw || race || !strcmp(argv[1], "flush-order");
     int mapped = !strcmp(argv[1], "mapped-lock");
-    CHECK(mapped || ordered || two || inflight || drain || reverse || cancelled || !strcmp(argv[1], "forward"));
+    int drop_share = !strcmp(argv[1], "share-early");
+    int sharing = drop_share || !strcmp(argv[1], "share-drained");
+    CHECK(sharing || mapped || ordered || two || inflight || drain || reverse || cancelled || !strcmp(argv[1], "forward"));
     LARGE_INTEGER freq;
     CHECK(QueryPerformanceFrequency(&freq) && freq.QuadPart > 0 && freq.QuadPart <= MAXDWORD);
     record("clock", 0, 0, (DWORD)freq.QuadPart);
@@ -642,14 +801,15 @@ int main(int argc, char **argv)
     port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
     CHECK(port);
     DWORD access = GENERIC_READ | DELETE;
-    if (!mapped) access |= GENERIC_WRITE;
+    if (!mapped && !sharing && !share_read) access |= GENERIC_WRITE;
     blocker = CreateFileW(L"hold.tmp", access, Share, NULL,
         CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
     CHECK(blocker != INVALID_HANDLE_VALUE);
+    if (sharing) return share_release(drop_share);
     if (mapped) return mapped_lock();
     if (ordered) return ordered_flush(withdraw, race);
     if (two) return two_reads(cancel_tail, expire);
-    if (inflight) return inflight_case(revoke_first);
+    if (inflight) return inflight_case(revoke_first, share_read, separate);
     bind_request(3, ReOpenFile(blocker, GENERIC_READ | GENERIC_WRITE, Share, FILE_FLAG_OVERLAPPED));
     if (drain) {
         result_case(early, discard_first);

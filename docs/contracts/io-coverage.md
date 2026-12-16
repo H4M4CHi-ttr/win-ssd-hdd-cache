@@ -83,7 +83,7 @@ API名はqueryの実行許可でも、全OSで利用できる保証でもない�
 | zero / sparse | [通常ファイルの4 KiBゼロ化](../evidence/P04.md#dec-control)は該当範囲のWRITE 1件。[スパース64 KiB](../evidence/P04.md#dec-sparse-3329f122)は16クラスタの割当解除とゼロ読戻し。旧範囲と重なるWRITE・公開DSMは収集中ともに0件 | ファイルのゼロ読戻しから旧セクターのゼロを合成しない。範囲外の変更も個別に扱う。旧セクターの内容、後発のTRIM、一般のゼロ化経路は未確認 |
 | offload copy | [固定したTGT rdwr](../evidence/P04.md#dec-odx-fixture)ではトークン式ODXの成功試験はできない。[v2のホスト模擬](../evidence/P04.md#dec-odx-host)では転送前のActionで読出しと書込みを識別できた。宛先を容量外に変えても同一の診断となり、範囲検証は0件。Windowsの拒否やフォールバックは未観測 | Actionだけで宛先範囲の失効や通過を許可しない。未対応のOffloadWriteは転送前に拒否し、迂回構成は除外する案を維持。採否を変えるには対応先での入力検証、宛先全範囲と実際の転送量、下位処理、停止・拒否位置の証拠が必要 |
 | SCSI／ATA／NVMe・adapter-directed制御 | 正規LU宛てB2はP04要求ID 2と対象LUNのITT/CmdSN 84に対応。HBA列挙でDeviceClaimed=TRUE、別窓のP04要求・下流タスク0件。[2経路の結果](../evidence/P04.md#dec-control) | このHBAの内部完結、媒体変更の到達・拒否、物理HDD／SSDの経路は未確定。controller／firmware資料調査は②で終了、有効化可0組。対象実構成未確定で資格保留 |
-| resize／repartition／reformat、offline／再入場 | [MBR単一区画の拡張](../evidence/P04.md#dec-grow-41f18802)は32→33 MiB、拡張制御0件、LBA 0へのWRITE 1件。[同じ区画でのNTFS再作成](../evidence/P04.md#dec-reformat-d7ef51b3)はNTFS識別情報が変わり、WRITEは区画内82件、外1件。拡張は未分類制御、再作成は区画外WRITEで固定判定が保留。[拒否を加えた別試行](../evidence/P04.md#dec-veto-89f5cd2d)は呼び出し中に4件を拒否、P04のWRITEは0件。原本の無変更・API失敗の原因は未確定 | 拡張制御や境界WRITEだけでの停止は不十分。管理操作を通す前に停止とdrainを強制できなければ有効化不可。GPT、再区画、他のフォーマット条件、再検証後のcold再入場は未確認 |
+| resize／repartition／reformat、offline／再入場 | [MBR単一区画の拡張](../evidence/P04.md#dec-grow-41f18802)は32→33 MiB、拡張制御0件、LBA 0へのWRITE 1件。[同じ区画でのNTFS再作成](../evidence/P04.md#dec-reformat-d7ef51b3)はNTFS識別情報が変わり、WRITEは区画内82件、外1件。拡張は未分類制御、再作成は区画外WRITEで固定判定が保留。[RAWの同名比較](../evidence/P04.md#dec-share-open)では読書き用の新規オープンを拒否。同じ共有条件でも、[NTFSを作成した別試行](../evidence/P04.md#dec-share-ntfs)では同一LUのディスクインターフェース名で開けた。両試行ともGROWは未発行。[拒否を加えた別試行](../evidence/P04.md#dec-veto-89f5cd2d)は呼び出し中に4件を拒否、P04のWRITEは0件。原本の無変更・API失敗の原因は未確定 | 拡張制御や境界WRITEだけでの停止は不十分。管理操作を通す前に停止とdrainを強制できなければ有効化不可。GPT、再区画、他のフォーマット条件、再検証後のcold再入場は未確認 |
 | BypassIO | [現行治具](#d01-bypass-scope)は対応NVMeでの肯定例に使えず、既存記録のstorage側当該制御は0件。[別のホストのファイル限定QUERY](../evidence/P04.md#dec-bypass-file-query)ではストレージ照会省略時も互換フラグが立った | 対応構成でのファイル要求とstorage側処理の対応、拒否理由、実際のREAD経路は未確認。照会結果だけでは有効化も経路も判断しない |
 
 raw 2経路の根拠は、[試行別の全要求・完了と復旧結果](../evidence/P04.md#d01-mapped-raw-paths-20261210)に記録した。
@@ -190,9 +190,16 @@ raw 2経路の根拠は、[試行別の全要求・完了と復旧結果](../evi
 | 配置または契機 | 今回の判断 | 採択に不足する証拠 |
 | --- | --- | --- |
 | 同じ物理ディスク宛てで、変更を処理する層より上 | 元の要求を保留できる候補。現在の機器別登録では位置を保証できない。[上位に装着するAPI](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioattachdevicetodevicestacksafe)は呼出し時点の最上位に接続する。任意の時点での後付けや、以後の全経路を保証する仕組みとして採らない | 対象限定で成立するPnP登録根拠、実際の順序、元の要求を処理前に識別し保留した証拠。拒否・解除時の所有者と結果も必要 |
+| 対象の物理ディスクを読取り共有だけで保持 | [RAWの同名オープン比較](../evidence/P04.md#dec-share-open)では、保持中に旧GROW発行側と同条件で開くと共有違反。読書きハンドルが先なら保持取得が共有違反になった。[マウント済みNTFSの別プロセス比較](../evidence/P04.md#dec-share-ntfs)では、同名で拒否された読書き用オープンが同じLUの別名では成功した。単一名の保持をディスク全体の保護に使わない | 別名では開けたため、試験ファイルの作成前に停止した。保持側の事後再照合、別名での実変更、逆順の比較、保持中の通常ファイル操作は未確認。機器別装着や管理要求自体の保留も未実証 |
 | DiskDriveクラス全体の上位フィルター | [クラス内の順序設定](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/devcon-classfilter)は可能だが、[登録対象](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-a-filter-driver)は対象1台に限定されない。現在の機器限定方式として除外 | OS側の起動と障害時の影響は別のAC2評価。AddDeviceの選別だけでは登録の影響を消せない |
 | 変更通知・取り外し通知 | SDK 10.0.26100.0のioevent.hはGUID_IO_DISK_LAYOUT_CHANGEとGUID_IO_VOLUME_CHANGE_SIZEを変更後の通知として定義。[ロック・マウント解除の試行通知](https://learn.microsoft.com/en-us/windows/win32/devio/device-events)には先行ロックがない場合もある。[QUERY_REMOVE](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/handling-a-guid-target-device-query-remove-event)は取り外し用であり、任意のGROWを保留できる根拠にしない | 管理要求そのものへの転送前介入が必要。通知は再検証の契機に限る |
 | disk上位のデータ経路・disk lower／SRB | [下位宛ての別要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iobuildsynchronousfsdrequest)は上の制御位置を経由する保証がない。原要求を止められる位置でも、下位WRITEの保護を個別に確認する。lowerへの移動だけでは上で消費された元の制御を復元できない | 同一対象の制御・変換・下位要求の関係、別宛先の除外、停止中に必要な原本I/Oを塞がない根拠。実際のSRB形式と経路は未確認 |
+
+**共有制限だけでは変更経路を限定できない。** [保存25区間](../evidence/P04.md#dec-control-access)には、収録中にCREATEが現れず、書込み権限を含む制御番号が現れた区間が5件ある。うち1件は照会だった。逆にGROW試行で観測した49件の制御番号には書込みビットがなかった。新規オープンと制御番号のどちらからも、変更の有無や停止完了を判定しない。共有制限を検討するのは変更前に特定の新規オープンを防ぐ用途に限る。保持を解除する前の停止・drain、既存ハンドルや別宛先、保持元の異常終了時の処置は独立に必要。
+
+**管理サービスだけに共有制限を持たせる案は単独の防護策として採らない。** [一時NTFSファイルの対照](../evidence/P04.md#dec-share-release)で、保持を先に解除すると、別のロック要求と返却前のREAD結果が残っている間に読書き用ハンドルを取得できた。[プロセス終了時のハンドル解放](https://learn.microsoft.com/en-us/windows/win32/procthread/terminating-a-process)後に通知を受けてから停止する方式では、この順序を防げない。[正式設計](../superpowers/specs/2026-11-02-win-ssd-hdd-cache-design.md)と[T17](../validation.md)に従い、通常I/Oをサービス待ちにせず、保護を失う前に旧結果の不採用と全所有者の終了を強制できる根拠が要る。この対照で未完了だったのはバイト範囲ロック。
+
+**別のREADは個別に終端を確認する。** [通常NTFSファイルの1 MiB READ](../evidence/P04.md#dec-read-at-release)では、共有制限を外して読書き用に開けた直後も、同じボリュームの別ファイルへのREADが未完了（996）だった。全量成功を回収してから旧結果を破棄し、返却先は変更しなかった。同じファイルを読んだ対照は、解除直前には未完了、直後には完了しており、解除時に待つ保証は判定できない。実SSDの物理I/Oを追跡した証拠ではない。
 
 [拡張時の記録器の滞留量](../evidence/P04.md#dec-fifo-pressure)は最大110/256レコード、同時追跡は最大2/64件。呼出し109で返った16件にMBRへのWRITE要求と完了が含まれ、さらに94件が残っていた。記録器の容量不足を理由に、同じ位置でGROWを再試行する根拠はない。要求の処理主体は特定できていない。
 

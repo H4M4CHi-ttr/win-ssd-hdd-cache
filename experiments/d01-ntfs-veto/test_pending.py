@@ -18,6 +18,62 @@ class PendingRead(unittest.TestCase):
     def replay(self, rows, mode="inflight"):
         return audit("\n".join(f"{i} {row}" for i, row in enumerate(rows, 1)), mode)
 
+    def test_new_rw_open_is_not_proof_that_the_read_terminated(self):
+        for mode, origin in [("share-read", "same"), ("share-separate", "separate")]:
+            rows = [self.rows[0], "initial 0 0 1048576", "guard 2 0 0",
+                    "conflict 2 32 0", f"{origin} 1 0 1048576", *self.rows[1:3],
+                    "before_release 1 996 0", "release 2 0 0", "after_release 1 996 0",
+                    "rw_open 2 0 0", *self.rows[3:6], "withheld 1 0 4096", *self.rows[8:]]
+            self.assertIs(self.replay(rows, mode), True)
+            for i in range(len(rows)):
+                with self.subTest(mode=mode, missing=i), self.assertRaises(ValueError):
+                    self.replay(rows[:i] + rows[i+1:], mode)
+                with self.subTest(mode=mode, duplicate=i), self.assertRaises(ValueError):
+                    self.replay(rows[:i] + [rows[i]] + rows[i:], mode)
+            with self.assertRaises(ValueError):
+                self.replay(rows[:10] + [rows[11], rows[10]] + rows[12:], mode)
+            with self.assertRaises(ValueError):
+                self.replay(rows[:14] + ["write 0 0 4096"] + rows[14:], mode)
+            with self.assertRaises(ValueError):
+                self.replay(rows, "share-read" if mode == "share-separate" else "share-separate")
+            for i in (5, 7, 9):
+                invalid = rows.copy()
+                invalid[i] = invalid[i].replace("997", "0").replace("996", "0")
+                with self.assertRaises(ValueError):
+                    self.replay(invalid, mode)
+            for i in (11, 9, 7, 5):
+                rows[i] = rows[i].replace("997", "0").replace("996", "0")
+                self.assertIs(self.replay(rows, mode), False)
+
+    def test_write_open_requires_guard_release_but_cannot_attest_drain(self):
+        common = [
+            "clock 0 0 10000000", "initial 0 0 4096", "guard 2 0 0",
+            "waiting 3 997 0", "read 1 997 4096", "signaled 1 0 0",
+            "stop 0 0 0", "terminal 1 0 4096", "conflict 2 32 0", "probe 3 996 0",
+        ]
+        release = ["release 2 0 0", "rw_open 2 0 0"]
+        cancel = ["cancel 3 0 0", "terminal 3 995 0"]
+        drain = ["discard 1 0 4096", "withheld 1 0 4096", "unlocked 0 0 0"]
+        tail = ["unchanged 0 0 4096", "empty 0 258 0", "closed 0 0 0"]
+        early = common + release + ["probe 3 996 0"] + cancel + drain + tail
+        late = common + cancel + ["conflict 2 32 0"] + drain + release + tail
+        for mode, rows, other in [("share-early", early, late), ("share-drained", late, early)]:
+            self.replay(rows, mode)
+            with self.assertRaises(ValueError):
+                self.replay(other, mode)
+            for i in range(len(rows)):
+                with self.subTest(mode=mode, missing=i), self.assertRaises(ValueError):
+                    self.replay(rows[:i] + rows[i+1:], mode)
+                with self.subTest(mode=mode, duplicate=i), self.assertRaises(ValueError):
+                    self.replay(rows[:i] + [rows[i]] + rows[i:], mode)
+            for original, bad in [("conflict 2 32 0", "conflict 2 5 0"),
+                                  ("terminal 3 995 0", "terminal 1 995 0"),
+                                  ("probe 3 996 0", "probe 3 0 0"),
+                                  ("rw_open 2 0 0", "rw_open 2 32 0")]:
+                i = len(rows) - 1 - rows[::-1].index(original)
+                with self.subTest(mode=mode, bad=bad), self.assertRaises(ValueError):
+                    self.replay(rows[:i] + [bad] + rows[i+1:], mode)
+
     def test_byte_lock_does_not_retire_a_shared_view(self):
         rows = [
             "clock 0 0 10000000", "initial 1 0 12288", "view_only 1 0 12288",

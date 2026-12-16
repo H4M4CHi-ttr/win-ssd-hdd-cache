@@ -68,6 +68,43 @@ The same runner also checks a separate stop during a 4 KiB read on a fresh delet
 
 On Windows, all three READ submissions returned 997 and all three lock cancellations completed with 995. The two fallback reads returned the new pattern and the committed snapshot retained the old pattern. The test deliberately delays result disposition in user mode. It does not establish an outstanding physical READ at the stop, an SSD lease, or a product driver barrier.
 
+<a id="share-release"></a>
+### Does releasing a sharing restriction drain other operations?
+
+Run `python -I -B experiments/d01-ntfs-veto/check_pending.py --share-release` in
+the same SDK environment. The two children each initialize a new temporary
+file with 4 KiB. A dedicated read handle shares reads and deletion, keeping
+the delete-on-close fixture alive while excluding new write access. The
+test uses [ReOpenFile](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-reopenfile)
+on the original file. It never writes through the newly admitted RW handle.
+
+Both cases complete a READ into private storage and leave a second request
+for a byte lock just beyond EOF pending. `share-early` drops the restriction
+first and requires an incomplete lock both before and after the RW open.
+`share-drained` requires sharing violation 32 even after the lock's cancellation
+terminal, then drops the private result and unlocks before releasing the guard.
+The runner checks event order, the unchanged file and the empty directory.
+Use `python -I -B experiments/d01-ntfs-veto/test_pending.py` to exercise the
+receipt checks without Windows I/O. See [observations and limits](../../docs/evidence/P04.md#dec-share-release).
+
+Two independent opt-in cases check a READ itself. Run these separately.
+
+```text
+python -I -B experiments/d01-ntfs-veto/check_pending.py --share-read
+python -I -B experiments/d01-ntfs-veto/check_pending.py --share-separate
+```
+
+The first reads the guarded file, the second a distinct fresh file on the
+same volume. The code checks open file identities. It samples the same
+1 MiB READ immediately before guard release, after release and after a
+successful RW open. No data is written through that opening. A pending
+submission alone does not count. Exit 0 requires Win32 996 at all three
+checks, a matched full terminal, discarded bytes and an untouched 4 KiB
+caller buffer. Exit 3 means the READ was already complete by the last
+check. Failure or a missing receipt cannot establish either outcome.
+The displayed timestamps refer to emission after the checks. See the
+[measured distinction](../../docs/evidence/P04.md#dec-read-at-release).
+
 <a id="ordered-flush"></a>
 ### Shared mapping during a byte-range lock
 

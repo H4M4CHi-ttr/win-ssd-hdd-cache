@@ -97,6 +97,17 @@ target\release\examples\d01_layout.exe < collector.stdout.bin
 
 この例の対象は64 MiBの治具と、56 MiB・60 MiBの位置にある4 KiBのREADマーカー。終了コード4は未認定のJSONを出力したことを示す。終了コード2では出力を使わない。欠落・不完全な履歴や曖昧なマーカーは拒否する。制御コード、失敗完了、区間をまたぐ要求も残す。アプリの入力、区画情報、別イベント、装着、保全、復旧の検査はこの例の外で行う。
 
+<a id="d01-other-requests"></a>
+### 制御要求とオープンの記録を全区間で調べる
+
+```bat
+target\release\examples\d01_layout.exe --other-requests < collector.stdout.bin
+```
+
+[停止境界の検査](#d01-stop-boundary)を通った全履歴から、通常のREAD・WRITE・FLUSHに分類されなかった要求を `other` に送信順で出す。`pair_count` は除外前の全ペア数。マーカーを仮定せず、CREATE・CLEANUP・CLOSEや失敗完了も残す。各行の `submit` と `completion` は同じ要求IDの通番で、別要求のオープンと制御を結び付ける情報はない。
+
+公開制御番号が記録されていれば、`access_bits` はその14～15ビット（0＝任意、1＝読取り、2＝書込み、3＝両方）。番号不明・非制御は `control` ともに `null` で、0とは区別する。[保存25区間の照合](../../docs/evidence/P04.md#dec-control-access)では、照会でも3の例がある。この値から要求元、実ハンドルの権限・共有モード、媒体への作用を推定しない。終了コード4は未認定、2は解析失敗。マーカー内の帰属判定には従来の区間指定を使う。
+
 <a id="d01-record-comparison"></a>
 ### 保存した2試行のレコード列を比較する
 

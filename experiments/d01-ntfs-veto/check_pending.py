@@ -30,6 +30,36 @@ def audit(log, mode):
         i += 1
         return n
 
+    if mode in ("share-early", "share-drained"):
+        take("initial", 0, count=4096)
+        take("guard", 2)
+        take("waiting", 3, (997,))
+        take("read", 1, (0, 997), 4096)
+        take("signaled", 1)
+        take("stop")
+        take("terminal", 1, count=4096)
+        take("conflict", 2, (32,))
+        take("probe", 3, (996,))
+        if mode == "share-early":
+            take("release", 2)
+            take("rw_open", 2)
+            take("probe", 3, (996,))
+        take("cancel", 3)
+        take("terminal", 3, (995,))
+        if mode == "share-drained":
+            take("conflict", 2, (32,))
+        take("discard", 1, count=4096)
+        take("withheld", 1, count=4096)
+        take("unlocked")
+        if mode == "share-drained":
+            take("release", 2)
+            take("rw_open", 2)
+        take("unchanged", 0, count=4096)
+        take("empty", 0, (258,))
+        take("closed")
+        require(i == len(rows), "unconsumed records")
+        return
+
     if mode == "mapped-lock":
         take("initial", 1, count=12288)
         take("view_only", 1, count=12288)
@@ -118,18 +148,33 @@ def audit(log, mode):
         take("closed")
         require(i == len(rows), "extra operation")
         return observed
-    if mode in ("inflight", "revoke-first"):
+    if mode in ("inflight", "revoke-first", "share-read", "share-separate"):
+        sharing = mode in ("share-read", "share-separate")
+        if sharing:
+            take("initial", count=1 << 20)
+            take("guard", 2)
+            take("conflict", 2, (32,))
+            take("same" if mode == "share-read" else "separate", 1, count=1 << 20)
+        submission = i
         take("read", 1, (0, 997), 1 << 20)
         take("stop")
         if mode == "revoke-first":
             take("revoke", 1)
-        observed = rows[i][3] == 996 if i < len(rows) else False
-        take("probe", 1, (996,) if observed else (0,))
-        if observed:
-            require(rows[1][3] == 997, "inline read claimed pending")
+        pending = rows[submission][3] == 997
+        if sharing:
+            take("before_release", 1, (0, 996) if pending else (0,))
+            pending = rows[i - 1][3] == 996
+            take("release", 2)
+            take("after_release", 1, (0, 996) if pending else (0,))
+            pending = rows[i - 1][3] == 996
+            take("rw_open", 2)
+        take("probe", 1, (0, 996) if pending else (0,))
+        observed = rows[i - 1][3] == 996
         take("terminal", 1, count=1 << 20)
         take("discard", 1, count=1 << 20)
-        if observed:
+        if sharing:
+            take("withheld", 1, count=4096)
+        elif observed:
             take("write", count=4096)
             take("fallback", count=4096)
         take("empty", 0, (258,))
@@ -215,7 +260,12 @@ def run(source, modes):
 if __name__ == "__main__":
     require(sys.argv[1:] in ([], ["--inflight"], ["--revoke-first"], ["--two"], ["--two-cancel"],
                              ["--two-expire"], ["--flush-order"], ["--flush-withdraw"],
-                             ["--flush-race"], ["--mapped-lock"]),
+                             ["--flush-race"], ["--mapped-lock"], ["--share-release"],
+                             ["--share-read"], ["--share-separate"]),
             "unknown mode")
     cases = ("drop-first", "drain-first", "committed", "forward", "reverse", "cancel")
-    run(Path(__file__).resolve().with_name("pending.c"), (sys.argv[1][2:],) if sys.argv[1:] else cases)
+    if sys.argv[1:] == ["--share-release"]:
+        cases = ("share-early", "share-drained")
+    elif sys.argv[1:]:
+        cases = (sys.argv[1][2:],)
+    run(Path(__file__).resolve().with_name("pending.c"), cases)

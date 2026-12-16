@@ -2,7 +2,7 @@
 //! A complete ledger is still unqualified. No media, ETW or caller inference.
 #![forbid(unsafe_code)]
 
-use cache_capture_core::Operation;
+use cache_capture_core::{Operation, Submission};
 use cache_probe_core::{Command, MAX_ARCHIVE_BYTES, Record, audit_archive, decode_archive};
 use cache_types::range::{ByteRange, LineSize, checked_range, line_span};
 use serde_json::{Value, json};
@@ -299,8 +299,7 @@ fn full_transfer(pair: &Pair, range: ByteRange) -> bool {
         && done.information() == Some(length)
 }
 
-fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> {
-    let (archive, native) = checked_history(bytes)?;
+fn paired_requests(archive: &cache_probe_core::Archive) -> Result<Vec<Pair>, &'static str> {
     let mut submissions = Vec::new();
     let mut completions = BTreeMap::new();
     for &record in archive.frames().iter().flat_map(|f| f.records()) {
@@ -310,7 +309,7 @@ fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> 
             completions.insert(record.request_id(), record);
         }
     }
-    let pairs: Vec<_> = submissions
+    submissions
         .into_iter()
         .map(|s| {
             completions
@@ -318,7 +317,42 @@ fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> 
                 .map(|c| (s, c))
                 .ok_or("D01_INCOMPLETE_HISTORY")
         })
-        .collect::<Result<_, _>>()?;
+        .collect()
+}
+
+fn pair_row(record: Record, done: Record, submit: Submission) -> Value {
+    json!({
+        "id":record.request_id().to_string(),
+        "submit":record.seq(),"completion":done.seq(),
+        "major":submit.major(),"minor":submit.minor(),"stack_flags":submit.flags(),
+        "control":submit.control_code(),"status":done.status()
+    })
+}
+
+// No marker or caller is implied. A public IOCTL's encoded access field
+// is neither the handle's granted access nor a classification of its effects.
+fn other_requests(bytes: &[u8]) -> Result<Value, &'static str> {
+    let (archive, native) = checked_history(bytes)?;
+    let mut report = recording_boundaries(&archive)?;
+    let pairs = paired_requests(&archive)?;
+    let mut other = Vec::new();
+    for &(record, done) in &pairs {
+        let submit = record.submission().ok_or("D01_INCOMPLETE_HISTORY")?;
+        if submit.operation() == Operation::Other {
+            let mut row = pair_row(record, done, submit);
+            row["access_bits"] = json!(submit.control_code().map(|code| (code >> 14) & 3));
+            other.push(row);
+        }
+    }
+    report["native"] = native;
+    report["pair_count"] = json!(pairs.len());
+    report["other"] = Value::Array(other);
+    Ok(report)
+}
+
+fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> {
+    let (archive, native) = checked_history(bytes)?;
+    let pairs = paired_requests(&archive)?;
     let offsets = window.as_ref().map_or([BEGIN, END], |w| w.markers);
     let begin = marker(&pairs, offsets[0]).ok_or("D01_AMBIGUOUS_BEGIN")?;
     let end = marker(&pairs, offsets[1]).ok_or("D01_AMBIGUOUS_END")?;
@@ -338,16 +372,11 @@ fn inspect(bytes: &[u8], window: Option<Window>) -> Result<Value, &'static str> 
         if file_window && submit.operation() == Operation::Other {
             other.push(record.request_id().to_string());
         }
-        let mut row = json!({
-            "id":record.request_id().to_string(),
-            "submit":record.seq(),"completion":done.seq(),
-            "phase":phase(record.seq(),done.seq(),begin,end),
-            "major":submit.major(),"minor":submit.minor(),"stack_flags":submit.flags(),
-            "control":submit.control_code(),
-            "offset":submit.range().map(|r|r.offset()),
-            "length":submit.range().map(|r|r.length()),
-            "status":done.status(),"information":done.information()
-        });
+        let mut row = pair_row(record, done, submit);
+        row["phase"] = json!(phase(record.seq(), done.seq(), begin, end));
+        row["offset"] = json!(submit.range().map(|r| r.offset()));
+        row["length"] = json!(submit.range().map(|r| r.length()));
+        row["information"] = json!(done.information());
         // marker() already checked all READ/WRITE ranges. Include failed
         // attempts and requests outside or straddling either time boundary.
         if let Some(w) = &window
@@ -445,7 +474,12 @@ fn run() -> Result<(), &'static str> {
         compare_input(io::stdin().lock(), split)?
     } else {
         let boundary = matches!(args.as_slice(), [flag] if flag == "--stop-boundary");
-        let window = if boundary { None } else { parse_window(&args)? };
+        let other = matches!(args.as_slice(), [flag] if flag == "--other-requests");
+        let window = if boundary || other {
+            None
+        } else {
+            parse_window(&args)?
+        };
         let mut input = Vec::new();
         io::stdin()
             .lock()
@@ -454,6 +488,8 @@ fn run() -> Result<(), &'static str> {
             .map_err(|_| "D01_INPUT_IO")?;
         if boundary {
             stop_boundary(&input)?
+        } else if other {
+            other_requests(&input)?
         } else {
             inspect(&input, window)?
         }
@@ -736,6 +772,65 @@ mod tests {
         let bytes = archive(&f, true);
         assert!(audit_archive(&bytes).unwrap().retained_records_reconciled());
         assert_eq!(stop_boundary(&bytes), Err("D01_STOP_INCONSISTENT"));
+        assert_eq!(other_requests(&bytes), Err("D01_STOP_INCONSISTENT"));
+    }
+
+    #[test]
+    fn other_requests_keep_noncontrols_and_failed_controls_without_markers() {
+        let mut data = fixture();
+        // Remove the first marker by changing its pair to CREATE. The
+        // interleaved control still fails after the second READ completed.
+        set32(&mut data, common::SUBMIT + 24, 0);
+        set32(&mut data, common::SUBMIT + 32, 16);
+        set32(&mut data, common::SUBMIT + 40, 0);
+        set64(&mut data, common::SUBMIT + 48, 0);
+        set64(&mut data, common::SUBMIT + 56, 0);
+        set32(&mut data, common::COMPLETE + 68, 0);
+        set64(&mut data, common::COMPLETE + 72, 0);
+        assert_eq!(inspect(&data, None), Err("D01_AMBIGUOUS_BEGIN"));
+        let report = other_requests(&data).unwrap();
+        assert_eq!(report["native"]["coverage_verified"], false);
+        assert_eq!(report["pair_count"], 4);
+        assert_eq!(
+            report["other"],
+            json!([
+                {"id":"1","submit":0,"completion":1,"major":0,"minor":0,
+                 "stack_flags":16,"control":null,"access_bits":null,"status":0},
+                {"id":"4","submit":5,"completion":7,"major":14,"minor":0,
+                 "stack_flags":0,"control":0x002d1190,"access_bits":0,"status":0xc0000010u32}
+            ])
+        );
+        assert!(other_requests(&data[..data.len() - 64]).is_err());
+        assert_eq!(
+            other_requests(&common::read_pair()).unwrap()["other"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn other_requests_distinguish_unknown_codes_from_all_four_access_values() {
+        for (major, minor, code, access) in [
+            (14, 0, Some(0), Some(0)),
+            (14, 0, Some(0x0007405c), Some(1)),
+            (14, 0, Some(0x002d9404), Some(2)),
+            (14, 0, Some(0x0007c0d0), Some(3)),
+            (14, 0, None, None),
+            (14, 1, None, None),
+            (15, 0, None, None),
+        ] {
+            let mut data = fixture();
+            let at = common::SUBMIT + 5 * 96;
+            set32(&mut data, at + 24, major);
+            set32(&mut data, at + 28, minor);
+            set32(&mut data, at + 36, u32::from(code.is_some()));
+            set32(&mut data, at + 44, code.unwrap_or(0));
+            let result = other_requests(&data).unwrap();
+            let row = &result["other"][0];
+            assert_eq!(row["major"], major);
+            assert_eq!(row["minor"], minor);
+            assert_eq!(row["control"], json!(code));
+            assert_eq!(row.get("access_bits"), Some(&json!(access)));
+        }
     }
 
     #[test]
