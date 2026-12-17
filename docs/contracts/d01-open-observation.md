@@ -15,6 +15,8 @@
 3. **識別用の出力を独立に照合する。** [番号照会](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddstor/ni-ntddstor-ioctl_storage_get_device_number)は入力なし。[12 Bの出力](https://github.com/microsoft/win32metadata/blob/91b85c95305645db8495f88c016dde0a1f324aab/generation/WinSDK/RecompiledIdlHeaders/shared/ntddstor.h#L465-L485)の種別、ディスク番号、区画番号と実際の返却長を、当該ハンドル・要求・世代の事前対応と比較する。番号は[取り外しや再起動をまたぐ識別子にならない](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-storage_device_number)。取得できない、別の子、短い、応答の混在なら対象の結合は保留。実際の処理位置が不明でも、発行結果そのものは残す。
 4. **必要な場合だけ一要因を変える。** 初回から連続した履歴の途中で既に保持していたハンドルを使う対照、同じオブジェクトの複製を使い元を閉じる対照を区別する。これらは新規CREATEを数え直す試験ではない。既存の別名・保持・[オブジェクト再使用の反例](../evidence/P04.md#dec-create-provenance)は再利用する。通常マウントとファイル利用の正当な要求を識別できない構成は、ツール名で除外せず不適格とする。
 
+**照会は通常版1種類に絞る。** [保存記録の再照合](../evidence/P04.md#dec-number-selection)で確認した32件は拡張版で、通常版とは制御番号も出力構造も異なる。通常版を選ぶのは、同じ起動・親子関係を別途照合するこの対照ではGUIDを追加取得する必要がなく、12 Bの識別結果で比較できるため。通常版が実際の親・子の両方で成功する保証はない。不達・拒否・返却長不明なら、その結果と対象の結合保留を残す。拡張版に自動で切り替えず、後続照会の処理位置からCREATEの処理位置を決めない。
+
 ## 記録の出所と照合
 
 [既存25区間](../evidence/P04.md#dec-control-access)で書込みビットを含んだ5件の制御要求は、いずれもその収録中にCREATEがなかった。[P04のスナップショット](../../experiments/stack-trace/wdk/upper_snapshot.c)は個別の要求と完了を照合できるが、どのCREATEが後続の権限を渡したかは記録しない。収集器の制御デバイスの所有者は、試験ディスクを開いた所有者とは別。既存のETW時刻やパケットでこの不足は埋められない。
@@ -30,7 +32,7 @@
 
 成功した試験用ハンドルは、同じ依頼元の文脈で許可された範囲の[オブジェクト同一性確認](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyhandle)を候補とする。試験者自身のハンドルの型と権限を確認し、ユーザー由来ならUserModeで照合する。生存中に同じオブジェクトの予約と結び、参照を速やかに解放する。失敗したオープンには成功ハンドルを用いた照合はできない。実機のアドレス、生のハンドル・経路、個体識別子を公開しない。観測ごとに再利用しない局所的な通し番号を使う。
 
-[FileIo_Create](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-create) と[OperationEnd](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-opend) は照合の補助候補。全ての生ディスク宛て要求の収録、候補での判断、制御点間の伝達、ハンドルに付与された権限を保証しない。発行側の指定、[候補が見るDesiredAccess](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_io_security_context)、成功後の個別の権限は別の値。[NtQueryObject](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryobject) の `GrantedAccess` は取得できた場合の補助記録で、変更・削除の可能性がある。取得不能を0にせず、付与後の照会を付与前の強制に使わない。[複製](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle)の[オブジェクト一致](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles)から権限一致を推定しない。
+[FileIo_Create](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-create) と[OperationEnd](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-opend) は照合の補助候補。全ての生ディスク宛て要求の収録、候補での判断、制御点間の伝達、ハンドルに付与された権限を保証しない。候補点の受信記録がないCREATEに、その点のアクセス観測値を補わない。発行側の指定、[候補が見るDesiredAccess](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_io_security_context)、成功後の個別の権限は別の値。[NtQueryObject](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryobject) の `GrantedAccess` は取得できた場合の補助記録で、変更・削除の可能性がある。取得不能を0にせず、付与後の照会を付与前の強制に使わない。[複製](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle)の[オブジェクト一致](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles)から権限一致を推定しない。
 
 カーネルからの要求も個別に扱う。例えば [IoGetDeviceObjectPointer](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetdeviceobjectpointer) は要求アクセスとマウント状態で到達するスタックが変わり得る。これをユーザーの直接オープンの実経路とみなさない。Windowsで同一要求と処理順を独立に結合できる記録元はまだ確定していない。既存の記録元を先に評価し、足りない箇所に限って観測専用の実験契約を別途審査する。現状のP04への製品機能追加や新規lower probeは前提にしない。
 

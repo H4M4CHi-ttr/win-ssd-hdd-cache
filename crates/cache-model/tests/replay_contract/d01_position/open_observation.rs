@@ -47,10 +47,10 @@ enum Status {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Event {
     Start,
-    Candidate,
-    Pass,         // ownership handoff, not an IOCTL completion
-    LocalFailure, // ordinary local failure with no policy reason
-    PolicyDenied, // the independent test fixture has a distinct action record
+    Candidate(Option<u32>), // observed DesiredAccess, on this CREATE only
+    Pass,                   // ownership handoff, not an IOCTL completion
+    LocalFailure,           // ordinary local failure with no policy reason
+    PolicyDenied,           // the independent test fixture has a distinct action record
     NextAccepted,
     NextTerminal(Status),
     CandidateTerminal(Status),
@@ -165,7 +165,7 @@ fn open(desired: u32) -> Operation {
 // Independent fixture builder. The checker must not rely on event order in
 // this vector, on the numeric order of IDs, or on a common wall clock.
 fn capture(k: Key, op: Operation, local: bool, end: Status) -> Window {
-    let mut path = vec![Start, Candidate];
+    let mut path = vec![Start, Candidate(None)];
     if local {
         path.push(PolicyDenied);
     } else {
@@ -250,6 +250,7 @@ fn judge(w: &Window) -> Finding {
             return Unknown;
         };
         if candidates.next().is_some()
+            || (matches!(r.event, Candidate(Some(_))) && !matches!(r.operation, Operation::Open(_)))
             || r.key != k
             || r.operation != w.operation
             || r.id == 0
@@ -266,7 +267,7 @@ fn judge(w: &Window) -> Finding {
     let result = match chain.as_slice() {
         [
             Start,
-            Candidate,
+            Candidate(_),
             Pass,
             NextAccepted,
             NextTerminal(a),
@@ -275,7 +276,7 @@ fn judge(w: &Window) -> Finding {
         ] if a == b && b == c => Crossed(*c),
         [
             Start,
-            Candidate,
+            Candidate(_),
             PolicyDenied,
             CandidateTerminal(AccessDenied),
             CallerTerminal(AccessDenied),
@@ -477,7 +478,6 @@ enum Life {
 struct Crosswalk {
     opening: Window,
     control: Window,
-    candidate_desired: Option<u32>,
     same_interval: bool,
     life: Vec<Life>,
 }
@@ -495,6 +495,15 @@ struct Linked {
 
 fn pair(duplicate: bool) -> Crosswalk {
     build_pair(route(Subject::Hdd, Alias::PartitionInterface), duplicate)
+}
+
+fn attach_sample(w: &mut Window, mask: Option<u32>) {
+    let receipt = w
+        .receipts
+        .iter_mut()
+        .find(|r| matches!(r.event, Candidate(_)))
+        .unwrap();
+    receipt.event = Candidate(mask);
 }
 
 fn build_pair(target: Route, duplicate: bool) -> Crosswalk {
@@ -528,10 +537,11 @@ fn build_pair(target: Route, duplicate: bool) -> Crosswalk {
         EffectsSettled(initial),
         EffectsSettled(later),
     ]);
+    let mut opening = capture(initial, open(READ | WRITE), false, Success);
+    attach_sample(&mut opening, Some(3));
     Crosswalk {
-        opening: capture(initial, open(READ | WRITE), false, Success),
+        opening,
         control: capture(later, Operation::Control(GET_NUMBER), false, Success),
-        candidate_desired: Some(3),
         same_interval: true,
         life,
     }
@@ -621,7 +631,10 @@ fn link(w: &Crosswalk) -> Option<Linked> {
     Some(Linked {
         opening,
         requested: args.desired,
-        candidate_desired: w.candidate_desired,
+        candidate_desired: w.opening.receipts.iter().find_map(|r| match r.event {
+            Candidate(value) => value,
+            _ => None,
+        }),
         granted,
         reused,
         control,
@@ -640,7 +653,7 @@ fn a_duplicate_has_its_own_grant_but_not_a_new_create() {
         control: Crossed(Success),
     };
     assert_eq!(link(&w), Some(expected));
-    w.candidate_desired = None;
+    attach_sample(&mut w.opening, None);
     let Copy { granted, .. } = &mut w.life[1] else {
         unreachable!()
     };
@@ -648,6 +661,9 @@ fn a_duplicate_has_its_own_grant_but_not_a_new_create() {
     let linked = link(&w).unwrap();
     assert_eq!((linked.candidate_desired, linked.granted), (None, None));
     assert_eq!(link(&pair(false)).unwrap().granted, Some(3));
+    attach_sample(&mut w.control, Some(3)); // not a CREATE
+    assert_eq!(judge(&w.control), Unknown);
+    assert_eq!(link(&w), None);
 }
 
 #[test]
@@ -742,6 +758,19 @@ fn one_observed_create_does_not_locate_a_later_management_operation() {
     }
 }
 
+fn route_around_candidate(w: &mut Window) {
+    w.receipts
+        .retain(|r| !matches!(r.event, Candidate(_) | Pass | CandidateTerminal(_)));
+    for r in &mut w.receipts {
+        match r.event {
+            NextAccepted => r.follows = Some(31),
+            CallerTerminal(_) => r.follows = Some(20),
+            _ => {}
+        }
+    }
+    w.sealed = Some([2, 0, 2]);
+}
+
 // A fully observed path to a separate receiver. Missing records alone can
 // never produce the same result, even with a zero candidate count.
 #[test]
@@ -754,16 +783,7 @@ fn an_independent_receiver_can_refute_coverage_without_a_candidate_record() {
         let k = key(route(Subject::Hdd, alias));
         for op in [open(READ), Operation::Control(UPDATE)] {
             let mut w = capture(k, op, false, Success);
-            w.receipts
-                .retain(|r| !matches!(r.event, Candidate | Pass | CandidateTerminal(_)));
-            for r in &mut w.receipts {
-                match r.event {
-                    NextAccepted => r.follows = Some(31),
-                    CallerTerminal(_) => r.follows = Some(20),
-                    _ => {}
-                }
-            }
-            w.sealed = Some([2, 0, 2]);
+            route_around_candidate(&mut w);
             assert_eq!(judge(&w), Unknown); // contradictory independent log
             w.position.order = Some(vec![Seen(31), Seen(55), Seen(5)]);
             assert_eq!(judge(&w), Unknown); // location of the receiving point unknown
@@ -946,8 +966,12 @@ fn a_successful_query_cannot_bind_another_partition_or_a_previous_request() {
         }
     }
     let mut wrong = pair(true);
-    wrong.control = capture(k, Operation::Control(GET_LAYOUT), false, Success);
-    assert!(confirmed(&wrong, n).is_none());
+    for code in [GET_LAYOUT, 0x002d_1084] {
+        // GET_DEVICE_NUMBER_EX is a different reply
+        wrong.control = capture(k, Operation::Control(code), false, Success);
+        assert!(confirmed(&wrong, n).is_none());
+        assert!(confirmed(&wrong, NumberCheck { bytes: 40, ..n }).is_none());
+    }
     wrong.control = capture(k, Operation::Control(GET_NUMBER), false, AccessDenied);
     assert!(confirmed(&wrong, n).is_none());
     wrong.control = capture(k, Operation::Control(GET_NUMBER), true, AccessDenied);
@@ -970,7 +994,22 @@ fn both_the_open_and_the_query_must_settle_their_own_effects() {
 }
 
 #[test]
-fn a_prior_receiver_does_not_erase_a_successful_identity_check() {
+fn prior_handling_preserves_identity_without_inventing_a_create_access_sample() {
+    fn marker_for_pair(w: &Crosswalk) -> NumberCheck {
+        let value = Number {
+            kind: 7,
+            disk: 81,
+            partition: 2,
+        };
+        NumberCheck {
+            inventory_route: w.opening.expected.route,
+            expected: value,
+            reply_to: w.control.expected,
+            reported: Some(value),
+            bytes: 12,
+        }
+    }
+
     for (prior_open, prior_control) in [(true, false), (false, true), (true, true)] {
         let mut w = pair(true);
         if prior_open {
@@ -989,18 +1028,7 @@ fn a_prior_receiver_does_not_erase_a_successful_identity_check() {
                 .unwrap()
                 .insert(1, OtherConsumer);
         }
-        let value = Number {
-            kind: 7,
-            disk: 81,
-            partition: 2,
-        };
-        let n = NumberCheck {
-            inventory_route: w.opening.expected.route,
-            expected: value,
-            reply_to: w.control.expected,
-            reported: Some(value),
-            bytes: 12,
-        };
+        let n = marker_for_pair(&w);
         let joined = confirmed(&w, n).unwrap();
         let at = |prior| {
             if prior {
@@ -1012,6 +1040,7 @@ fn a_prior_receiver_does_not_erase_a_successful_identity_check() {
         assert_eq!(joined.opening, at(prior_open));
         assert_eq!(joined.control, at(prior_control));
         assert_eq!(joined.granted, Some(1));
+
         // Even a fully matched earlier receiver cannot turn a denial into
         // an issued handle or a successful number reply.
         let mut denied = capture(w.control.expected, w.control.operation, false, AccessDenied);
@@ -1034,4 +1063,14 @@ fn a_prior_receiver_does_not_erase_a_successful_identity_check() {
         w.opening = failed;
         assert!(link(&w).is_none());
     }
+    // Same caller result, but the earlier receiver alone handled CREATE.
+    // An observation point that saw no CREATE cannot supply its mask.
+    let mut no_entry = pair(true);
+    route_around_candidate(&mut no_entry.opening);
+    no_entry.opening.position.order = Some(vec![Seen(31), OtherConsumer, Seen(55), Seen(5)]);
+    let n = marker_for_pair(&no_entry);
+    let earlier = confirmed(&no_entry, n).unwrap();
+    assert_eq!(earlier.opening, BeforeCandidate(Success));
+    assert_eq!(earlier.candidate_desired, None);
+    assert_eq!(earlier.granted, Some(1));
 }

@@ -36,7 +36,7 @@ export const requiredD01 = Object.freeze([
   'd01_position::open_observation::a_duplicate_has_its_own_grant_but_not_a_new_create',
   'd01_position::open_observation::an_independent_receiver_can_refute_coverage_without_a_candidate_record',
   'd01_position::open_observation::a_successful_query_cannot_bind_another_partition_or_a_previous_request',
-  'd01_position::open_observation::a_prior_receiver_does_not_erase_a_successful_identity_check',
+  'd01_position::open_observation::prior_handling_preserves_identity_without_inventing_a_create_access_sample',
   'd01_position::open_observation::both_the_open_and_the_query_must_settle_their_own_effects',
   'd01_stop::rounds::an_old_producer_cannot_take_the_new_parents_reservation',
   'd01_stop::rounds::stale_receipts_cannot_silently_complete_the_reused_number',

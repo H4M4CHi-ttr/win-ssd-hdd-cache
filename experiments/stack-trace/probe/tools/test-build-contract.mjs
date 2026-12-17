@@ -213,7 +213,7 @@ test('a passing stale replay without a required D01 decision is not evidence for
   assert.ok(requiredD01.includes('d01_position::open_observation::a_duplicate_has_its_own_grant_but_not_a_new_create'));
   assert.ok(requiredD01.includes('d01_position::open_observation::an_independent_receiver_can_refute_coverage_without_a_candidate_record'));
   assert.ok(requiredD01.includes('d01_position::open_observation::a_successful_query_cannot_bind_another_partition_or_a_previous_request'));
-  assert.ok(requiredD01.includes('d01_position::open_observation::a_prior_receiver_does_not_erase_a_successful_identity_check'));
+  assert.ok(requiredD01.includes('d01_position::open_observation::prior_handling_preserves_identity_without_inventing_a_create_access_sample'));
   assert.ok(requiredD01.includes('d01_position::open_observation::both_the_open_and_the_query_must_settle_their_own_effects'));
   assert.ok(requiredD01.includes('d01_stop::rounds::effects::each_sync_requires_its_own_prefix_even_after_a_partial_error'));
   assert.ok(requiredD01.includes('d01_stop::rounds::dsm::a_competing_claim_cannot_turn_a_stale_approval_into_a_transfer'));
