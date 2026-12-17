@@ -2,6 +2,7 @@
 //! prerequisite at CREATE can protect a control consumed above that point.
 //! A continuing lease on the full set of routes is an explicit premise.
 use super::*;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Model {
@@ -88,6 +89,14 @@ impl Window {
     fn restart(&mut self) {
         if self.model == Model::ForgetOnRestart {
             self.prior.clear();
+        }
+    }
+
+    // A failed CREATE that already reached the lower path is not proof
+    // that no independent work was produced. Retain that obligation.
+    fn failed_after_issue(&mut self, f: File) {
+        if let Some((_, p @ Prior::Opening)) = self.prior.iter_mut().find(|(k, _)| *k == f) {
+            *p = Prior::Closed;
         }
     }
 
@@ -327,55 +336,55 @@ fn raw_entrance_restriction_must_cover_more_than_writable_opens() {
     );
 }
 
+fn raw_coverage(w: &Window, gap: Option<Gap>, ssd_volume_impossible: bool) -> bool {
+    use Reach::*;
+    let bound = request(Hdd, Volume, Held, SET_ATTRIBUTES).object;
+    let policy = [NoRaw, VolumeHead];
+    if !w.eligible() {
+        return false;
+    }
+    let required = |r: Request| match (r.object.door, r.origin) {
+        (_, Internal) if gap == Some(Gap::Internal) => DirectToConsumer,
+        (_, Internal) => ExcludedByConstruction,
+        (Volume, _) if gap == Some(Gap::AnyAccess) => Unknown,
+        (Volume, _) if r.object.subject == Ssd && ssd_volume_impossible => ExcludedByConstruction,
+        (Volume, _) => ControlOnly(r.object),
+        (_, Interface) if gap == Some(Gap::Alias) => Unknown,
+        (_, NewName | Interface) => OpenOnly(r.object),
+        (_, Held | Duplicate) if gap == Some(Gap::UntrackedGrant) => ControlOnly(r.object),
+        (_, Held | Duplicate) => ExcludedByConstruction,
+    };
+    let outside = if gap == Some(Gap::Adapter) {
+        Unknown
+    } else {
+        ExcludedByConstruction
+    };
+    qualifies(
+        &policy,
+        required,
+        [outside; 2],
+        Outstanding::Settled,
+        [Some(&[bound]), None],
+    )
+}
+
 // Nothing in the raw restriction implies these external premises. In
 // particular, a file-system callback cannot stand in for a non-handle issuer
 // and an unmounted cache partition does not have an NTFS instance.
 #[test]
 fn a_conditional_cut_without_parent_or_child_control_filters() {
-    use Reach::*;
     let mut window = Window::first(Model::Normal);
     let old = file(Ssd, Partition, 5);
     assert!(window.reserve(old)); // includes a possible read-only handle
     window.granted(old);
     window.armed = true;
-    let bound = request(Hdd, Volume, Held, SET_ATTRIBUTES).object;
     let policy = [NoRaw, VolumeHead];
-    let check = |w: &Window, gap: Option<Gap>, ssd_volume_impossible: bool| {
-        if !w.eligible() {
-            return false;
-        }
-        let required = |r: Request| match (r.object.door, r.origin) {
-            (_, Internal) if gap == Some(Gap::Internal) => DirectToConsumer,
-            (_, Internal) => ExcludedByConstruction,
-            (Volume, _) if gap == Some(Gap::AnyAccess) => Unknown,
-            (Volume, _) if r.object.subject == Ssd && ssd_volume_impossible => {
-                ExcludedByConstruction
-            }
-            (Volume, _) => ControlOnly(r.object),
-            (_, Interface) if gap == Some(Gap::Alias) => Unknown,
-            (_, NewName | Interface) => OpenOnly(r.object),
-            (_, Held | Duplicate) if gap == Some(Gap::UntrackedGrant) => ControlOnly(r.object),
-            (_, Held | Duplicate) => ExcludedByConstruction,
-        };
-        let outside = if gap == Some(Gap::Adapter) {
-            Unknown
-        } else {
-            ExcludedByConstruction
-        };
-        qualifies(
-            &policy,
-            required,
-            [outside; 2],
-            Outstanding::Settled,
-            [Some(&[bound]), None],
-        )
-    };
-    assert!(!check(&window, None, true));
+    assert!(!raw_coverage(&window, None, true));
     window.close(old);
-    assert!(!check(&window, None, true));
+    assert!(!raw_coverage(&window, None, true));
     window.settled(old);
-    assert!(check(&window, None, true));
-    assert!(!check(&window, None, false));
+    assert!(raw_coverage(&window, None, true));
+    assert!(!raw_coverage(&window, None, false));
     for gap in [
         Gap::Alias,
         Gap::AnyAccess,
@@ -383,7 +392,7 @@ fn a_conditional_cut_without_parent_or_child_control_filters() {
         Gap::Internal,
         Gap::Adapter,
     ] {
-        assert!(!check(&window, Some(gap), true));
+        assert!(!raw_coverage(&window, Some(gap), true));
     }
     for r in obligations() {
         let direct = r.object.door != Volume;
@@ -400,4 +409,142 @@ fn a_conditional_cut_without_parent_or_child_control_filters() {
         };
         assert_eq!(issue(&policy, r)[0], expected, "{r:?}");
     }
+}
+
+// The first request and its accounting must use the same admission
+// decision on both media. A checked revision protects any external
+// qualification that runs outside the guard. This models admission only.
+struct Admission {
+    owner: Arc<()>,
+    w: Window,
+    revision: Option<u8>,
+}
+
+// A private host identity. Holding this token does not prove I/O completion.
+struct Check {
+    owner: Arc<()>,
+    revision: u8,
+}
+
+impl Admission {
+    fn new() -> Self {
+        Self {
+            w: Window::first(Model::Normal),
+            revision: Some(0),
+            owner: Arc::new(()),
+        }
+    }
+
+    fn begin(&mut self) -> Option<Check> {
+        self.w.armed = true;
+        self.revision
+            .filter(|_| self.w.eligible())
+            .map(|revision| Check {
+                owner: Arc::clone(&self.owner),
+                revision,
+            })
+    }
+
+    fn changed(&mut self, continuous: bool) {
+        self.revision = self.revision.and_then(|v| v.checked_add(1));
+        self.w.continuous &= continuous;
+    }
+
+    // Supplied premises have to describe the same protected interval.
+    fn finish(&mut self, check: Check, gap: Option<Gap>, ssd_volume_impossible: bool) -> bool {
+        if !Arc::ptr_eq(&check.owner, &self.owner) || self.revision != Some(check.revision) {
+            return false;
+        }
+        // Consume all other samples of this same interval, even on failure.
+        self.changed(true);
+        self.revision.is_some() && raw_coverage(&self.w, gap, ssd_volume_impossible)
+    }
+}
+
+#[test]
+fn the_raw_gate_and_both_reservations_share_one_decision_point() {
+    use std::sync::Mutex;
+    for early in 0u8..4 {
+        let lock = Mutex::new(Admission::new());
+        let files = [file(Hdd, Whole, 11), file(Ssd, Partition, 12)];
+        let prechecked = files.map(|_| !lock.lock().unwrap().w.armed);
+        let mut forwarded = [false; 2];
+        for i in 0..2 {
+            if early & (1 << i) != 0 {
+                forwarded[i] = lock.lock().unwrap().w.reserve(files[i]);
+            }
+        }
+        // No wait while holding the guard. Both orderings of each
+        // reservation versus the cut are exercised without a timing race.
+        let active = std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut g = lock.lock().unwrap();
+                g.begin().is_some_and(|proof| g.finish(proof, None, true))
+            })
+            .join()
+            .unwrap()
+        });
+        for i in 0..2 {
+            if early & (1 << i) == 0 {
+                forwarded[i] = lock.lock().unwrap().w.reserve(files[i]);
+            }
+        }
+        assert_eq!(active, early == 0);
+        assert_eq!(forwarded, [early & 1 != 0, early & 2 != 0]);
+        if active {
+            assert_eq!(forwarded, [false, false]);
+            assert_eq!(prechecked, [true, true]); // both would escape on stale checks
+        }
+        let mut g = lock.into_inner().unwrap();
+        for i in 0..2 {
+            if forwarded[i] {
+                g.w.failed_after_issue(files[i]);
+                assert!(g.begin().is_none());
+                g.w.settled(files[i]);
+            }
+        }
+        if !active {
+            let fresh = g.begin().unwrap();
+            assert!(g.finish(fresh, None, true));
+        }
+    }
+}
+
+#[test]
+fn a_gone_and_recreated_entrance_is_not_the_old_verified_interval() {
+    let mut g = Admission::new();
+    let old = g.begin().unwrap();
+    g.changed(true);
+    assert!(!g.finish(old, None, true));
+    let fresh = g.begin().unwrap();
+    assert!(g.finish(fresh, None, true));
+    let check = g.begin().unwrap();
+    assert!(!g.finish(check, Some(Gap::Adapter), true));
+    let interrupted = g.begin().unwrap();
+    g.changed(false);
+    g.changed(true);
+    assert!(!g.finish(interrupted, None, true));
+    assert!(g.begin().is_none());
+
+    let mut exhausted = Admission::new();
+    let before = exhausted.begin().unwrap();
+    for _ in 0..=u8::MAX {
+        exhausted.changed(true);
+    }
+    assert!(!exhausted.finish(before, None, true));
+    assert!(exhausted.begin().is_none());
+}
+
+#[test]
+fn another_owners_equal_revision_is_not_a_fresh_proof() {
+    let mut first = Admission::new();
+    let mut second = Admission::new();
+    let stale = first.begin().unwrap();
+    let current = second.begin().unwrap();
+    let duplicate = second.begin().unwrap();
+    assert!(!second.finish(stale, None, true));
+    assert!(second.finish(current, None, true));
+    assert!(!second.finish(duplicate, None, true));
+    let unproved_ssd = second.begin().unwrap();
+    assert!(!second.finish(unproved_ssd, None, false));
 }
