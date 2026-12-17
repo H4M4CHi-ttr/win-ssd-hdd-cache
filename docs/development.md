@@ -62,3 +62,11 @@ The [workflow](../.github/workflows/host-tests.yml) is intentionally written in 
 The policy is an audit aid, not a security sandbox. It does not prove arbitrary Rust source, build scripts, procedural macros, dependencies or runner images harmless. Changing the policy and workflow together still requires independent review. There is no signing/release/deployment pipeline; do not widen this PR job to add one. Update the verified action SHA and the pinned recipe together under a reviewed dependency change.
 
 Check [F10 evidence](evidence/F10.md) and the linked Actions run for actual execution. A workflow file or local Linux success is not Windows evidence.
+
+## D01 user-mode checks in the separate P04 workflow
+
+The existing [P04 job](../.github/workflows/probe-build-proof.yml) verifies the pinned kit before [running the D01 fixtures](../experiments/stack-trace/probe/tools/d01-host.mjs). Its text receipt `d01-host-receipts.txt` records the host sources and selected includes, the five expected veto messages, hold-v2 cases 0 through 32 in fresh processes and all 13 SDK results. Process failures, timeouts, missing or reordered output and an incomplete final receipt fail the job. Only the existing text/JSON evidence paths are uploaded.
+
+The host runner can be tested separately in a non-elevated x64 MSVC developer environment with an already verified kit, English compiler diagnostics and Node.js. Use `node experiments/stack-trace/probe/tools/d01-host.mjs --kit <absolute-kit-root>`. The root contains `Include/10.0.26100.0/{km,shared,um,ucrt}`. The runner does not fetch packages. It compiles named user-mode fixtures into a fresh temporary directory. It never runs a native driver or the guest workload. The guarded P04 build entry remains exclusive to its Windows Actions runner.
+
+Use `node --test --test-reporter=tap experiments/stack-trace/probe/tools/test-build-contract.mjs` on either host OS for the receipt rejection checks. The ordinary Cargo host workflow already covers the D01 regression tests registered with Cargo. None of these jobs qualifies a live capture or selects a product driver.

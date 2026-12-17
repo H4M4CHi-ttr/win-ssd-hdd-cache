@@ -150,3 +150,43 @@ test('TAP proof requires complete unique nonzero all-pass summary',async()=>{
   assert.equal(verifyTapProof(pass),1);
   for(const bad of ['',pass.replace('# pass 1','# pass 0'),pass.replace('# skipped 0','# skipped 1'),pass+'# tests 1\n',pass.replace('# todo 0',''),pass.replace('ok 1 - example','not ok 1 - example')]) assert.throws(()=>verifyTapProof(bad));
 });
+
+test('the three user-mode WDK/SDK fixtures run after kit validation and before native linking',()=>{
+  const b=build();
+  const call="Invoke-Recorded 'node' @('tools/d01-host.mjs', '--kit', $kit) 'd01-host-receipts.txt'";
+  const i=b.indexOf(call);
+  assert.ok(i>b.indexOf('P04_KIT_COLLISION') && i<b.indexOf('$kernelCompilerArguments ='));
+  assert.equal(i,b.lastIndexOf(call));
+  assert.match(b,/D01_HOST_PASS veto=5 hold=33 sdk=13/);
+  assert.match(b,/throw 'D01_HOST_RECEIPT_MISSING'/);
+  const runner=read('experiments/stack-trace/probe/tools/d01-host.mjs');
+  for(const source of ['d01-ntfs-veto/host_test.c','d01-ntfs-veto/hold-v2/host_test.c','stack-trace/host/dsm_trim_sdk.c']) {
+    assert.ok(runner.includes(source), source);
+  }
+  assert.doesNotMatch(runner,/\.sys\b|\.inf\b|\/kernel\b|pnputil|pending\.c|\.\/collect|CreateFile|DeviceIoControl|shell:\s*true|\/DNDEBUG/i);
+  assert.ok(runner.includes('timeout:'));
+});
+
+test('D01 receipt requires exact named output for each invocation, including 0 and 32',async()=>{
+  const { verifyD01Run } = await import('./d01-host.mjs');
+  const ok = stdout => ({status:0,signal:null,stdout,stderr:''});
+  const veto = read('experiments/d01-ntfs-veto/host_test.c').matchAll(/^\s+puts\("([^"]+)"\);$/gm);
+  const messages = Array.from(veto,m=>m[1]);
+  assert.equal(messages.length,5);
+  const names = ['data','disk-start','512-only','last-block','past-end','two-data','second-at-end',
+    'no-file','bypass-rzat','whole','whole-list','no-range','short-table'];
+  const sdk=names.map((n,i)=>n+' sdk='+Number(i<10)).join('\n')+'\n';
+  const rows=[ok(messages.join('\r\n')+'\r\n'),...Array.from({length:33},(_,i)=>ok('ok '+i+'\n')),ok(sdk)];
+  assert.equal(verifyD01Run(rows),'D01_HOST_PASS veto=5 hold=33 sdk=13');
+  for(let i=0;i<rows.length;i++){
+    const one=rows[i], change=to=>rows.map((r,j)=>i===j?to:r);
+    assert.throws(()=>verifyD01Run(rows.filter((_,j)=>i!==j)));
+    for(const bad of [{stdout:''},{stdout:one.stdout+one.stdout},{stderr:'diagnostic'},
+      {error:new Error('timeout')},{status:7},{signal:'SIGTERM'}]){
+      assert.throws(()=>verifyD01Run(change({...one,...bad})));
+    }
+  }
+  assert.throws(()=>verifyD01Run([...rows,rows[1]]));
+  assert.throws(()=>verifyD01Run(rows.map((r,i)=>i===3?rows[4]:r)));
+  assert.throws(()=>verifyD01Run([...rows.slice(0,-1),ok(sdk.replace('past-end sdk=1','past-end sdk=0'))]));
+});
