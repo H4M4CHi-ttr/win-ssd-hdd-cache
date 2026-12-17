@@ -3,6 +3,8 @@
 use self::{Door::*, Origin::*, Point::*, Subject::*};
 #[path = "d01_position/admission.rs"]
 mod admission;
+#[path = "d01_position/compatibility.rs"]
+mod compatibility;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Subject {
