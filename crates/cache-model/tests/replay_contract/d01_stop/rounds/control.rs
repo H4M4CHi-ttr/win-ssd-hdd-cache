@@ -1,4 +1,4 @@
-//! Two writer liabilities and up to two caller-ordered management pairs.
+//! Two initial writers. Up to two more can arrive between the ordered pairs.
 //! The first hold closes the cohort. A later hold cannot acquire a new one.
 use super::super::gate::{Children, Fault as ChildFault};
 use super::{Cause, Command::*, Effect, Effect::*, Stamp, Status};
@@ -12,6 +12,7 @@ pub(super) enum Fault {
     OldFlush,
     WarmAgain,
     OneWriter,
+    IgnoreArrival(u8),
     ForgetPrefix,
     DropStop,
     ReconnectOpens,
@@ -22,6 +23,7 @@ pub(super) enum Fault {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Transfer {
+    Absent,
     Owed,
     Sent,
     Done,
@@ -56,7 +58,7 @@ pub(super) struct Machine {
     fault: Fault,
     generation: u8,
     children: Children,
-    writers: [Transfer; 2],
+    writers: [Transfer; 4],
     sync: Option<Transfer>,
     pairs: Vec<Pair>,
     // A released reason stays retired in this generation. If the table
@@ -78,7 +80,12 @@ impl Machine {
             fault,
             generation,
             children: Children::new(ChildFault::None, warm),
-            writers: [Transfer::Owed; 2],
+            writers: [
+                Transfer::Owed,
+                Transfer::Owed,
+                Transfer::Absent,
+                Transfer::Absent,
+            ],
             sync: None,
             pairs: Vec::with_capacity(2),
             reasons: [None; 2],
@@ -109,8 +116,11 @@ impl Machine {
     }
 
     fn writers_done(&self) -> bool {
-        self.writers[0] == Transfer::Done
-            && (self.writers[1] == Transfer::Done || self.fault == Fault::OneWriter)
+        self.writers.iter().enumerate().all(|(index, phase)| {
+            matches!(phase, Transfer::Absent | Transfer::Done)
+                || (index == 1 && self.fault == Fault::OneWriter)
+                || self.fault == Fault::IgnoreArrival(index as u8)
+        })
     }
 
     fn drained(&self) -> bool {
@@ -146,6 +156,13 @@ impl Machine {
         match op {
             Cache(a) => return self.children.step(a, !self.sealed),
             CacheFailed(c) if self.children.fail(c) => self.retire(Cause::CacheFault),
+            OrderWrite(i)
+                if self.pairs.len() == 1
+                    && self.pairs[0].flush == Transfer::Sent
+                    && self.writers.get(i as usize) == Some(&Transfer::Absent) =>
+            {
+                self.writers[i as usize] = Transfer::Owed;
+            }
             Write(i) if self.writers.get(i as usize) == Some(&Transfer::Owed) => {
                 self.writers[i as usize] = Transfer::Sent
             }

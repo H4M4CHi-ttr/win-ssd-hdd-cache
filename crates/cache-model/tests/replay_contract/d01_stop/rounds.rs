@@ -16,6 +16,7 @@ use history::{Log, Problem};
 enum Command {
     Cache(Action),
     CacheFailed(super::Child), // confirmed terminal, not a cancellation request
+    OrderWrite(u8),            // named new arrival during the first FLUSH
     Write(u8),
     Written(u8),
     // Optional caller-ordered FLUSH before either management pair.

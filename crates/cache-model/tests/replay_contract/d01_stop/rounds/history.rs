@@ -117,14 +117,29 @@ impl Log {
         };
         let available =
             |i| self.did(Hold(i)) && !self.did(Claim(i)) && self.withdrawal(i).is_none();
-        let writers = self.did(Written(0)) && self.did(Written(1));
+        let writers = self.did(Written(0))
+            && self.did(Written(1))
+            && self
+                .window
+                .iter()
+                .filter_map(|&o| match o {
+                    OrderWrite(i) => Some(i),
+                    _ => None,
+                })
+                .all(|i| self.did(Written(i)));
         let barrier = prefix_ready
             && self.did(Reclaim)
             && writers
             && self.children.live().next().is_none()
             && self.reasons().all(|i| self.did(Clear(i)));
         let yes = match op {
-            Write(i) => i < 2 && !self.did(op),
+            OrderWrite(i) => {
+                matches!(i, 2 | 3)
+                    && !self.did(op)
+                    && self.holds().count() == 1
+                    && self.holds().any(|h| self.did(Flush(h)) && !self.flushed(h))
+            }
+            Write(i) => (i < 2 || self.did(OrderWrite(i))) && !self.did(op),
             Written(i) => self.did(Write(i)) && !self.did(op),
             OrderSync => !self.did(op) && self.holds().next().is_none(),
             SendSync => self.did(OrderSync) && writers && !self.did(op),
