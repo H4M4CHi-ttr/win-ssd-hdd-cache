@@ -102,6 +102,9 @@ try {
     $null = Invoke-Recorded 'cargo' @('test', '-p', 'cache-probe-core', '-p', 'cache-probe-collector', '--release', '--locked') 'rust-host-tests.txt'
     $rustProof = Invoke-Recorded 'node' @('tools/result-proof.mjs', 'rust', (Join-Path $evidence 'rust-host-tests.txt')) 'rust-host-proof.txt'
     $rustTestCount = Get-ResultCount $rustProof 'rust'
+    $null = Invoke-Recorded 'cargo' @('test', '--release', '--locked', '-p', 'cache-model', '--test', 'replay_contract') 'd01-replay.txt'
+    $d01Proof = Invoke-Recorded 'node' @('tools/result-proof.mjs', 'd01', (Join-Path $evidence 'd01-replay.txt')) 'd01-replay-proof.txt'
+    $null = Get-ResultCount $d01Proof 'd01'
     # Compile AND link the explicitly gated Win32 path; never invoke its binary.
     $null = Invoke-Recorded 'cargo' @('check', '-p', 'cache-probe-collector', '--features', 'experimental-live', '--locked') 'collector-enabled-check.txt'
     $null = Invoke-Recorded 'cargo' @('build', '-p', 'cache-probe-collector', '--features', 'experimental-live', '--locked') 'collector-enabled-link.txt'

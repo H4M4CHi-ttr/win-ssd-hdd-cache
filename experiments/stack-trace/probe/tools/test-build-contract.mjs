@@ -190,3 +190,37 @@ test('D01 receipt requires exact named output for each invocation, including 0 a
   assert.throws(()=>verifyD01Run(rows.map((r,i)=>i===3?rows[4]:r)));
   assert.throws(()=>verifyD01Run([...rows.slice(0,-1),ok(sdk.replace('past-end sdk=1','past-end sdk=0'))]));
 });
+
+test('the optimized D01 replay uses the same receipt on the two existing host jobs',()=>{
+  const linux=workflow().jobs['host-linux'].steps.filter(s=>s.name==='D01 optimized admission and stop');
+  assert.equal(linux.length,1);
+  assert.deepEqual(linux[0].run.split('\n'),[
+    'set -euo pipefail',
+    'cargo test --release --locked -p cache-model --test replay_contract | tee "$RUNNER_TEMP/d01-replay.txt"',
+    `node experiments/stack-trace/probe/tools/result-proof.mjs d01 "$RUNNER_TEMP/d01-replay.txt" | grep -Ex 'P04_RESULT_PROOF kind=d01 passed=[1-9][0-9]*'`
+  ]);
+  const b=build();
+  assert.ok(b.includes("Invoke-Recorded 'cargo' @('test', '--release', '--locked', '-p', 'cache-model', '--test', 'replay_contract') 'd01-replay.txt'"));
+  assert.ok(b.includes("Invoke-Recorded 'node' @('tools/result-proof.mjs', 'd01', (Join-Path $evidence 'd01-replay.txt')) 'd01-replay-proof.txt'"));
+  assert.ok(b.includes("Get-ResultCount $d01Proof 'd01'"));
+});
+
+test('a passing stale replay without a required D01 decision is not evidence for this tree',async()=>{
+  const { requiredD01,verifyD01Proof,verifyRustProof }=await import('./result-proof.mjs');
+  assert.ok(requiredD01.includes('d01_position::admission::another_owners_equal_revision_is_not_a_fresh_proof'));
+  assert.ok(requiredD01.includes('d01_stop::rounds::effects::each_sync_requires_its_own_prefix_even_after_a_partial_error'));
+  assert.ok(requiredD01.includes('d01_stop::rounds::dsm::a_competing_claim_cannot_turn_a_stale_approval_into_a_transfer'));
+  const report=names=>names.map(n=>'test '+n+' ... ok\r\n').join('')+
+    'test result: ok. '+names.length+' passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s\r\n';
+  const current=report([...requiredD01,'earlier_contract']);
+  assert.equal(verifyD01Proof(current),requiredD01.length);
+  for(const entry of requiredD01) {
+    const stale=report(requiredD01.filter(n=>n!==entry));
+    assert.ok(verifyRustProof(stale)>0);
+    assert.throws(()=>verifyD01Proof(stale),/D01_REPLAY_MISSING/);
+  }
+  for(const bad of [report([...requiredD01,requiredD01[0]]), current.replace('0 filtered','1 filtered'),
+    current+report([]),current.replace('... ok','... ignored'),current.replace('... ok','... FAILED')]){
+    assert.throws(()=>verifyD01Proof(bad));
+  }
+});
