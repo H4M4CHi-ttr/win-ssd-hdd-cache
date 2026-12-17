@@ -208,6 +208,13 @@ test('the optimized D01 replay uses the same receipt on the two existing host jo
 test('a passing stale replay without a required D01 decision is not evidence for this tree',async()=>{
   const { requiredD01,verifyD01Proof,verifyRustProof }=await import('./result-proof.mjs');
   assert.ok(requiredD01.includes('d01_position::admission::another_owners_equal_revision_is_not_a_fresh_proof'));
+  assert.ok(requiredD01.includes('d01_position::compatibility::keeping_an_open_does_not_preserve_the_required_command'));
+  assert.ok(requiredD01.includes('d01_position::compatibility::losing_one_alias_cannot_be_hidden_and_a_separate_child_need_not_cost_parent_reads'));
+  assert.ok(requiredD01.includes('d01_position::open_observation::a_duplicate_has_its_own_grant_but_not_a_new_create'));
+  assert.ok(requiredD01.includes('d01_position::open_observation::an_independent_receiver_can_refute_coverage_without_a_candidate_record'));
+  assert.ok(requiredD01.includes('d01_position::open_observation::a_successful_query_cannot_bind_another_partition_or_a_previous_request'));
+  assert.ok(requiredD01.includes('d01_position::open_observation::a_prior_receiver_does_not_erase_a_successful_identity_check'));
+  assert.ok(requiredD01.includes('d01_position::open_observation::both_the_open_and_the_query_must_settle_their_own_effects'));
   assert.ok(requiredD01.includes('d01_stop::rounds::effects::each_sync_requires_its_own_prefix_even_after_a_partial_error'));
   assert.ok(requiredD01.includes('d01_stop::rounds::dsm::a_competing_claim_cannot_turn_a_stale_approval_into_a_transfer'));
   const report=names=>names.map(n=>'test '+n+' ... ok\r\n').join('')+
