@@ -1,6 +1,8 @@
 //! #112. A finite cut across the first consumers of layout controls.
 //! These are synthetic routes, not a Windows device or an admission API.
 use self::{Door::*, Origin::*, Point::*, Subject::*};
+#[path = "d01_position/admission.rs"]
+mod admission;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Subject {
@@ -37,6 +39,7 @@ enum Origin {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Point {
     Open,
+    NoRaw, // stronger alternative in the separate admission experiment
     DiskHead,
     ChildHead,
     VolumeHead,
@@ -97,7 +100,7 @@ enum Event {
 fn issue(policy: &[Point], req: Request) -> Vec<Event> {
     let mut log = Vec::new();
     let visit = |site: Point| policy.contains(&site) && denies(site, req);
-    if matches!(req.origin, NewName | Interface) && visit(Open) {
+    if matches!(req.origin, NewName | Interface) && (visit(Open) || visit(NoRaw)) {
         return vec![Event::OpenDenied];
     }
     let first = match req.object.door {
@@ -127,6 +130,7 @@ fn denies(site: Point, req: Request) -> bool {
     }
     match site {
         Open => !matches!(req.access, Rights::Read),
+        NoRaw => matches!(req.object.door, Whole | Partition),
         AfterTranslation => true, // deliberately late negative control
         DiskHead | ChildHead | VolumeHead => req.control != GET_LAYOUT,
     }
@@ -137,7 +141,7 @@ fn denies(site: Point, req: Request) -> bool {
 const DISK: [u32; 5] = [GROW, 0x0007_c010, 0x0007_c054, 0x0007_c058, 0x0007_c100];
 const CHILD: [u32; 2] = [0x0007_c008, SET_INFO_EX];
 const GET_LAYOUT: u32 = 0x0007_0050;
-const PLACES: [Point; 5] = [Open, DiskHead, ChildHead, VolumeHead, AfterTranslation];
+const BASE_POINTS: [Point; 5] = [Open, DiskHead, ChildHead, VolumeHead, AfterTranslation];
 
 fn obligations() -> impl Iterator<Item = Request> {
     [Hdd, Ssd].into_iter().flat_map(|subject| {
@@ -187,9 +191,9 @@ fn covers(policy: &[Point], req: Request, reach: Reach) -> bool {
         return false;
     }
     let caught_at_open = !matches!(reach, Reach::ControlOnly(_))
-        && policy.contains(&Open)
         && matches!(req.origin, NewName | Interface)
-        && (req.control >> 14) & 2 != 0;
+        && ((policy.contains(&Open) && (req.control >> 14) & 2 != 0)
+            || (policy.contains(&NoRaw) && req.object.door != Volume));
     let at_destination = match req.object.door {
         Whole => DiskHead,
         Partition => ChildHead,
@@ -265,8 +269,8 @@ fn the_opened_object_selects_the_target_before_the_first_consumer() {
 #[test]
 fn every_minimal_combination_meets_the_first_consumer_in_the_fixture() {
     let mut minimum = Vec::new();
-    for bits in 0..1 << PLACES.len() {
-        let policy: Vec<_> = PLACES
+    for bits in 0..1 << BASE_POINTS.len() {
+        let policy: Vec<_> = BASE_POINTS
             .into_iter()
             .enumerate()
             .filter_map(|(i, site)| (bits & (1 << i) != 0).then_some(site))
@@ -561,7 +565,7 @@ fn a_record_for_a_sibling_or_for_one_of_several_affected_volumes_is_insufficient
             scope[1] = Some(std::slice::from_ref(&c.object));
             scope[usize::from(subject == Ssd)] = inventory;
             assert!(!qualifies(
-                &PLACES,
+                &BASE_POINTS,
                 |x| Reach::Interposed(x.object),
                 [Reach::ExcludedByConstruction; 2],
                 Outstanding::Settled,
@@ -572,7 +576,7 @@ fn a_record_for_a_sibling_or_for_one_of_several_affected_volumes_is_insufficient
         let unrelated = request(System, Partition, Held, SET_INFO_EX);
         let query = request(subject, Whole, Held, GET_LAYOUT);
         for q in [unrelated, query] {
-            assert!(!covers(&PLACES, q, Reach::Interposed(q.object)));
+            assert!(!covers(&BASE_POINTS, q, Reach::Interposed(q.object)));
         }
     }
 }
