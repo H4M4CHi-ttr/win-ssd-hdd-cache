@@ -121,11 +121,33 @@ API名はqueryの実行許可でも、全OSで利用できる保証でもない�
 
 [同じ反例に対する正常・故障候補の結果](../evidence/P04.md#dec-stop-113)。停止を独立に強制できない場合の拒否・構成除外を維持する。
 
+<a id="d01-enforcement-candidates"></a>
+### 既存NTFSを維持する場合の具体案（2026-12-17）
+
+**初版の評価候補は、保護中のレイアウト変更を明示拒否し、保守はキャッシュを停止してから別に行う構成。現行の配置では有効化しない。** 単一の既存NTFSデータ区画を持つ基本ディスクと、別SSDの専有区画を想定する。Aが通常の変更を各WRITEの転送前に処理する。Cは元の管理要求が最初に作用する手前で制御し、Dはこの組合せを強制できない構成を利用開始前に除外する。サービスの生存や利用者の手順順守を保護の根拠にしない。
+
+| 制御位置の候補 | その位置で行うこと | 有効化を見送る条件 |
+| --- | --- | --- |
+| #112　ディスクのレイアウトを処理する層より上の機器別フィルター | ディスクの実体に結び付いた元のデバイス制御を検査し、保護中の区画変更・再作成を転送前に拒否する。既存ハンドルと別名も同じ位置を通る必要がある。拒否した操作は内部で再送しない | [実測した配置](../evidence/P04.md#dec-grow-41f18802)では元のGROWを確認できなかった。[固定ディスクの構成例](https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/device-object-example-for-a-scsi-hba)もディスク全体と各区画の処理を区別する。基本INFに[順序の根拠](../evidence/P04.md#dec-base-level)がなく、別宛先も未確認。機器別upperという名前、起動後の一標本、処理後の通知だけでは採らない |
+| #114　対象NTFSに結び付けた独立ミニフィルター | 到達した `FSCTL_EXTEND_VOLUME` を明示的に識別し、保護中は[pre-operationで局所完了](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/completing-an-i-o-operation-in-a-preoperation-callback-routine)させる候補。LOCK・DISMOUNTにも個々の処置が必要。通常の原本I/Oを管理サービス待ちにしない | [既存2版は拡張を通した](../evidence/P04.md#dec-extend-scope)。区画内に余裕があれば[ロックも先行GROWも必須ではない](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_extend_volume)。再フォーマットの全入口を覆えない場合や[解除中に保護が途切れる](../evidence/P04.md#dec-teardown-window)場合は、この方法だけで許可しない |
+| #116　実際にDSMが届くディスク上位の制御点 | [入力と操作別の条件](#d01-dsm-disposition)を適用する。既知のTrimでも転送の根拠が確定するまでは拒否。根拠を得た経路だけ、元の要求を保持し、[#113の停止条件](#d01-stop-model)を満たしてから最大1回渡す。未対応のOffloadWriteや未知の破壊的操作を共通番号だけで渡さない | 要求の処理・拒否ができない、別の発行先が残る、正当な通常操作を壊す、または拒否の互換性が成立しない構成を除外する。APIの失敗・通常コピーへの切替を製品による拒否の証拠にしない |
+
+**固定レイアウトの検査だけで通過を許可しない。** ディスク末尾まで使用していても、[Win32のサイズ差分](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-disk_grow_partition)は縮小も記述し、[レイアウト設定](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-ioctl_disk_set_drive_layout_ex)は別の入口を持つ。これは実機で縮小が成功するという主張ではない。[スナップショット用の書込み停止](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ni-ntifs-ioctl_volsnap_flush_and_hold_writes)はファイルシステムのボリューム宛てであり、物理ディスクやアダプターに先回りする根拠にはならない。
+
+**保守への遷移。** 対象セッションの新規hit・fillを止め、旧発行権を回収する。先行writerと停止に必要な原本I/Oは進めながら、[発行元と未完了I/Oを別々に解消](#d01-stop-model)する。変更許可を確定する前に停止が崩れたら、当該要求を拒否できる位置で一度だけ局所完了する。既に転送を引き受けたものをもう一度発行しない。結果が不明、または旧領域に触れ得る処理が残れば、停止完了を通知せず領域も再利用しない。明示拒否された元の要求を後から再生する仕組みは設けない。保守後は両媒体の再検証と空の状態からの再入場が必要。
+
+**別案の比較。**
+
+- DiskDriveクラス上位に専用の制御点を置く案では、[クラス内の登録順](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/devcon-classfilter)を扱えても、[登録対象](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-a-filter-driver)はOSを含み得る。対象別の判定より前に生じる起動時の影響が残るため、現行の機器限定案から除外する。実効位置と全経路も未確認。
+- 代替の検討対象は、既存ディスクの区画表を変更せず、**データ区画の範囲だけを単独のボリュームとして提示する方式**。提示側では範囲を固定し、元ディスクのレイアウト変更を公開しない。ディスク全体を仮想LUとして見せるだけでは、提示側に区画管理が再び生じ得る。[Mount Managerとの契約](https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/supporting-mount-manager-requests-in-a-storage-class-driver)は名前と識別に関するもので、背後のHDDの排他を与えない。元の区画を二重にマウントさせず、直接変更・別宛先を遮断し、NTFSのセクター形状とデータを保ち、障害時にも通常のNTFSへ戻せる根拠が必要。提示側のNTFS拡張と再作成にも上表の処置が要る。提示側と背後の両方について、DSM・raw・別宛先への変更を同じ基準で事前に止めるか除外する。仮想側の完了だけでSSD領域を再利用せず、背後の全使用者の実際の終端と使用権回収を確認する。これらを満たすWindows構成は未実証で、採択前に対象範囲と復旧をADRで再審査する。
+
+採否を変える次の証拠は、**特定の構成で全ての変更経路が最初の作用より前に対象限定の制御点を通るか、機械的に使用不能であること**。とくに#112でその根拠が得られたときだけ、同じ要求の保留中の転送0回、拒否なら0回、継続なら1回を独立に照合する。#115の実機選定、追加の登録・試験、D04以降の実装はこの比較に含めない。
+
 ### 採否を変える証拠と終了条件
 
 | Issue・既存AC | ここまでに確定したこと | 次に必要な最小の根拠と判定 |
 | --- | --- | --- |
-| [#112](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/112) AC1・3 | [既存の登録指定](../evidence/P04.md#dec-base-level)ではpartmgrより上の順序を保証できない。単一名の保持も不足 | 実構成で元の制御を消費する層と、それより手前の対象限定の強制点を一つ対応付ける。登録根拠が得られた場合だけ、別名・既存ハンドルを含む処理前の保留／拒否と転送回数を独立に確認する。経路が残る構成は除外 |
+| [#112](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/112) AC1・3 | [既存の登録指定](../evidence/P04.md#dec-base-level)ではpartmgrより上の順序を保証できない。単一名の保持も不足 | [構成候補](#d01-enforcement-candidates)ごとに、実構成で元の制御を消費する層と、それより手前の対象限定の強制点を結び付ける。登録根拠が得られた場合だけ、別名・既存ハンドルを含む処理前の保留／拒否と転送回数を独立に確認する。経路が残る構成は除外 |
 | [#113](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/113) AC3 | [第8試行](../evidence/P04.md#dec-retire-35044a67)では先行READ 1件の成功返却を抑止。[再生モデル](../evidence/P04.md#dec-flush-order)では、先行の変更を受理する前に後続FLUSHを受け付けると、その同期対象から変更が漏れた | [要求別の発行権と独立判定](#d01-stop-model)で反例を防止した範囲に限定。Windowsで同じ制御点、終端・返却の所有者、実際の競合と物理領域回収を裏付ける。D04・W03〜W05は別判定 |
 | [#114](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/114) AC1・3 | [LOCK・DISMOUNTの拒否](../evidence/P04.md#dec-veto-89f5cd2d)だけではNTFS拡張を覆わない。[解除開始や再装着への依存](../evidence/P04.md#dec-teardown-window)も除外 | 区画内の拡張とディスクの区画変更を分ける。ロックを前提にせず、[FSCTL_EXTEND_VOLUME](../evidence/P04.md#dec-extend-scope)と再フォーマットごとに最初の変更前の処置または除外根拠を示す |
 | [#115](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/115) AC1・3 | [LU照会とHBA列挙](../evidence/P04.md#dec-control)は別経路。実構成未確定による資格保留は1件 | 同一起動で、原本・SSDと各区画、OSビルド、コントローラーとの親子関係、稼働中のport・miniport・filterの版と順序、実FW版とSFU構成の有無を1組に結び付ける。OS・特殊用途・同一媒体を除外し、実際の変更経路と事前停止の根拠を確認。構成変更時の失効・再確認条件を[D05](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/15)へ渡す。構成記録だけで認定しない |
