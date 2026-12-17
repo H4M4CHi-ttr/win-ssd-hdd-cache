@@ -3,10 +3,14 @@
 //! observations the history oracle checks after threads have joined.
 use super::super::oracle::Violation;
 use super::*;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 struct Host {
+    // The gate survives a controller reconnect. A replacement gate has
+    // a distinct identity even at the same revision and stamp.
+    owner: Arc<()>,
+    foreign: Vec<Stamp>,
     gate: Machine,
     journal: Vec<(Stamp, Effect)>,
     revision: Option<u16>, // only for work performed outside the final decision
@@ -15,6 +19,8 @@ struct Host {
 impl Host {
     fn start(prefix: &[Command]) -> Self {
         let mut h = Self {
+            owner: Arc::new(()),
+            foreign: Vec::new(),
             gate: Machine::new(Fault::None),
             journal: Vec::new(),
             revision: Some(0),
@@ -37,11 +43,15 @@ impl Host {
     // A speculative check has no authority. Clone only the bounded host
     // fixture, so the negative control can actually apply the old decision.
     fn prepare(&self, op: Command) -> Ticket {
+        self.prepare_at(Stamp(1, op))
+    }
+
+    fn prepare_at(&self, stamp: Stamp) -> Ticket {
         let mut snapshot = self.gate.clone();
-        let stamp = Stamp(1, op);
         let proposed = snapshot.step(stamp);
         assert_ne!(proposed, Wait);
         Ticket {
+            owner: Arc::clone(&self.owner),
             stamp,
             old: snapshot,
             proposed,
@@ -51,11 +61,17 @@ impl Host {
 
     fn commit(&mut self, ticket: Ticket, policy: Policy) -> Effect {
         let Ticket {
+            owner,
             stamp,
             old,
             proposed,
             at,
         } = ticket;
+        if policy != Policy::NumbersOnly && !Arc::ptr_eq(&self.owner, &owner) {
+            // Never insert an attempt into a different command history.
+            self.foreign.push(stamp);
+            return Wait;
+        }
         if policy == Policy::Blind {
             self.gate = old;
             self.journal.push((stamp, proposed));
@@ -63,7 +79,7 @@ impl Host {
         }
         // A new lookup can validate a live issuer again. It cannot make
         // the result of an earlier external check current.
-        if policy == Policy::Recheck
+        if policy != Policy::ReuseProof
             && stamp.1 == Cold(true)
             && (at.is_none() || at != self.revision)
         {
@@ -82,6 +98,7 @@ impl Host {
 }
 
 struct Ticket {
+    owner: Arc<()>,
     stamp: Stamp,
     old: Machine,
     proposed: Effect,
@@ -93,6 +110,7 @@ enum Policy {
     Recheck,
     Blind,
     ReuseProof,
+    NumbersOnly,
 }
 
 fn interpose(prefix: &[Command], op: Command, interference: &[Command], policy: Policy) -> Host {
@@ -268,5 +286,54 @@ fn no_split_proof_when_the_revision_would_wrap() {
     assert_eq!(h.commit(old, Policy::Recheck), Wait);
     let fresh = h.prepare(Cold(true));
     assert_eq!(h.commit(fresh, Policy::Recheck), Wait);
+    h.audit().unwrap();
+}
+
+// Same-generation tickets are transferable in memory. They still belong
+// to one live owner. The second host never shares a physical device here.
+#[test]
+fn a_ticket_from_another_owner_cannot_discharge_our_same_numbered_work() {
+    let earlier = close_round();
+    let hit_chain = hit();
+    for (prefix, op) in [
+        (&earlier[..6], Claim(0)),
+        (&earlier[..7], Forward(0)),
+        (&earlier[..8], Lower(0, Applied)),
+        (&earlier[..11], Flushed(0, Applied)),
+        (&earlier[..], Cold(true)),
+        (&hit_chain[..], Cache(Terminal(Hit(1)))),
+    ] {
+        let peer = Host::start(prefix);
+        let late = peer.prepare(op);
+        let mut numeric = Host::start(prefix);
+        assert_eq!(
+            numeric.commit(peer.prepare(op), Policy::NumbersOnly),
+            Accepted
+        );
+        // Local ordering alone cannot observe which host prepared the ticket.
+        numeric.audit().unwrap();
+        let mut local = Host::start(prefix);
+        assert_eq!(local.commit(late, Policy::Recheck), Wait, "foreign: {op:?}");
+        assert_eq!(local.foreign, [Stamp(1, op)]);
+        assert_eq!(local.journal.len(), prefix.len());
+        assert_eq!(local.commit(local.prepare(op), Policy::Recheck), Accepted);
+        local.audit().unwrap();
+    }
+}
+
+#[test]
+fn a_second_terminal_receipt_cannot_act_in_a_new_incarnation_of_the_same_owner() {
+    let mut h = Host::start(&close_round()[..11]);
+    let duplicate = h.prepare(Flushed(0, Applied));
+    assert_eq!(h.call(Stamp(1, Flushed(0, Applied))), Accepted);
+    assert_eq!(h.call(Stamp(1, Cold(true))), Accepted);
+    for &op in &close_round()[..11] {
+        assert_ne!(h.call(Stamp(2, op)), Wait);
+    }
+    assert_eq!(h.commit(duplicate, Policy::Recheck), Wait);
+    assert_eq!(h.call(Stamp(2, Cold(true))), Wait);
+    let current = h.prepare_at(Stamp(2, Flushed(0, Applied)));
+    assert_eq!(h.commit(current, Policy::Recheck), Accepted);
+    assert_eq!(h.call(Stamp(2, Cold(true))), Accepted);
     h.audit().unwrap();
 }
