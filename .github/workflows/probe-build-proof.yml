@@ -32,6 +32,10 @@
           "run": "set -euo pipefail\nnode --test --test-reporter=tap experiments/stack-trace/probe/tools/test-build-contract.mjs | tee \"$RUNNER_TEMP/p04-build-tests.txt\"\nnode experiments/stack-trace/probe/tools/result-proof.mjs tap \"$RUNNER_TEMP/p04-build-tests.txt\"\nnode experiments/stack-trace/probe/tools/test-host.mjs --suite all\nnode experiments/stack-trace/probe/tools/test-host.mjs --suite top\nnode experiments/rust-wdk/tools/test-pe.mjs"
         },
         {
+          "name": "D01 optimized admission and stop",
+          "run": "set -euo pipefail\ncargo test --release --locked -p cache-model --test replay_contract | tee \"$RUNNER_TEMP/d01-replay.txt\"\nnode experiments/stack-trace/probe/tools/result-proof.mjs d01 \"$RUNNER_TEMP/d01-replay.txt\" | grep -Ex 'P04_RESULT_PROOF kind=d01 passed=[1-9][0-9]*'"
+        },
+        {
           "name": "Run optimized pure/native-parser and default-off collector tests",
           "run": "set -euo pipefail\ncargo test -p cache-probe-core -p cache-probe-collector --release --locked | tee \"$RUNNER_TEMP/p04-rust-tests.txt\"\nnode experiments/stack-trace/probe/tools/result-proof.mjs rust \"$RUNNER_TEMP/p04-rust-tests.txt\""
         }

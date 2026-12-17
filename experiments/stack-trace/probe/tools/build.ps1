@@ -102,6 +102,9 @@ try {
     $null = Invoke-Recorded 'cargo' @('test', '-p', 'cache-probe-core', '-p', 'cache-probe-collector', '--release', '--locked') 'rust-host-tests.txt'
     $rustProof = Invoke-Recorded 'node' @('tools/result-proof.mjs', 'rust', (Join-Path $evidence 'rust-host-tests.txt')) 'rust-host-proof.txt'
     $rustTestCount = Get-ResultCount $rustProof 'rust'
+    $null = Invoke-Recorded 'cargo' @('test', '--release', '--locked', '-p', 'cache-model', '--test', 'replay_contract') 'd01-replay.txt'
+    $d01Proof = Invoke-Recorded 'node' @('tools/result-proof.mjs', 'd01', (Join-Path $evidence 'd01-replay.txt')) 'd01-replay-proof.txt'
+    $null = Get-ResultCount $d01Proof 'd01'
     # Compile AND link the explicitly gated Win32 path; never invoke its binary.
     $null = Invoke-Recorded 'cargo' @('check', '-p', 'cache-probe-collector', '--features', 'experimental-live', '--locked') 'collector-enabled-check.txt'
     $null = Invoke-Recorded 'cargo' @('build', '-p', 'cache-probe-collector', '--features', 'experimental-live', '--locked') 'collector-enabled-link.txt'
@@ -128,6 +131,13 @@ try {
             }
         }
     }
+    # Only the user-mode fixtures use this runner. The SDK/WDK kit above
+    # has already passed the pinned digest, signature and collision checks.
+    $d01 = Invoke-Recorded 'node' @('tools/d01-host.mjs', '--kit', $kit) 'd01-host-receipts.txt'
+    $d01Receipts = @($d01.Lines | Where-Object { $_ -cmatch '^D01_HOST_PASS' })
+    if ($d01Receipts.Count -ne 1 -or $d01Receipts[0] -cne 'D01_HOST_PASS veto=6 hold=33 sdk=13' -or
+        $d01.Lines[-1] -cne $d01Receipts[0]) { throw 'D01_HOST_RECEIPT_MISSING' }
+
     $km = Join-Path $kit "Include\$($pins.kitVersion)\km"
     $shared = Join-Path $kit "Include\$($pins.kitVersion)\shared"
     $lib = Join-Path $kit "Lib\$($pins.kitVersion)\km\x64"

@@ -12,7 +12,7 @@ const build = () => read('experiments/stack-trace/probe/tools/build.ps1');
 const output = (suite,names) => names.map(n=>'P04_CASE_PASS '+n).join('\n')+`\nP04_SUITE_PASS suite=${suite} cases=${names.length}\n`;
 
 test('all three suites require their independently named fixed schedules',()=>{
-  assert.equal(requiredCases.wire.length,7); assert.equal(requiredCases.recorder.length,15); assert.equal(requiredCases.driver.length,50);
+  assert.equal(requiredCases.wire.length,7); assert.equal(requiredCases.recorder.length,15); assert.equal(requiredCases.driver.length,52);
   for(const [suite,names] of Object.entries(requiredCases)) assert.equal(verifySuite(suite,output(suite,names)),names.length);
 });
 test('a self-consistent smaller suite cannot omit a mandatory case',()=>{
@@ -149,4 +149,78 @@ test('TAP proof requires complete unique nonzero all-pass summary',async()=>{
   const pass='TAP version 13\nok 1 - example\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n';
   assert.equal(verifyTapProof(pass),1);
   for(const bad of ['',pass.replace('# pass 1','# pass 0'),pass.replace('# skipped 0','# skipped 1'),pass+'# tests 1\n',pass.replace('# todo 0',''),pass.replace('ok 1 - example','not ok 1 - example')]) assert.throws(()=>verifyTapProof(bad));
+});
+
+test('the three user-mode WDK/SDK fixtures run after kit validation and before native linking',()=>{
+  const b=build();
+  const call="Invoke-Recorded 'node' @('tools/d01-host.mjs', '--kit', $kit) 'd01-host-receipts.txt'";
+  const i=b.indexOf(call);
+  assert.ok(i>b.indexOf('P04_KIT_COLLISION') && i<b.indexOf('$kernelCompilerArguments ='));
+  assert.equal(i,b.lastIndexOf(call));
+  assert.match(b,/D01_HOST_PASS veto=6 hold=33 sdk=13/);
+  assert.match(b,/throw 'D01_HOST_RECEIPT_MISSING'/);
+  const runner=read('experiments/stack-trace/probe/tools/d01-host.mjs');
+  for(const source of ['d01-ntfs-veto/host_test.c','d01-ntfs-veto/hold-v2/host_test.c','stack-trace/host/dsm_trim_sdk.c']) {
+    assert.ok(runner.includes(source), source);
+  }
+  assert.doesNotMatch(runner,/\.sys\b|\.inf\b|\/kernel\b|pnputil|pending\.c|\.\/collect|CreateFile|DeviceIoControl|shell:\s*true|\/DNDEBUG/i);
+  assert.ok(runner.includes('timeout:'));
+});
+
+test('D01 receipt requires exact named output for each invocation, including 0 and 32',async()=>{
+  const { verifyD01Run } = await import('./d01-host.mjs');
+  const ok = stdout => ({status:0,signal:null,stdout,stderr:''});
+  const veto = read('experiments/d01-ntfs-veto/host_test.c').matchAll(/^\s+puts\("([^"]+)"\);$/gm);
+  const messages = Array.from(veto,m=>m[1]);
+  assert.equal(messages.length,6);
+  const names = ['data','disk-start','512-only','last-block','past-end','two-data','second-at-end',
+    'no-file','bypass-rzat','whole','whole-list','no-range','short-table'];
+  const sdk=names.map((n,i)=>n+' sdk='+Number(i<10)).join('\n')+'\n';
+  const rows=[ok(messages.join('\r\n')+'\r\n'),...Array.from({length:33},(_,i)=>ok('ok '+i+'\n')),ok(sdk)];
+  assert.equal(verifyD01Run(rows),'D01_HOST_PASS veto=6 hold=33 sdk=13');
+  for(let i=0;i<rows.length;i++){
+    const one=rows[i], change=to=>rows.map((r,j)=>i===j?to:r);
+    assert.throws(()=>verifyD01Run(rows.filter((_,j)=>i!==j)));
+    for(const bad of [{stdout:''},{stdout:one.stdout+one.stdout},{stderr:'diagnostic'},
+      {error:new Error('timeout')},{status:7},{signal:'SIGTERM'}]){
+      assert.throws(()=>verifyD01Run(change({...one,...bad})));
+    }
+  }
+  assert.throws(()=>verifyD01Run([...rows,rows[1]]));
+  assert.throws(()=>verifyD01Run(rows.map((r,i)=>i===3?rows[4]:r)));
+  assert.throws(()=>verifyD01Run([...rows.slice(0,-1),ok(sdk.replace('past-end sdk=1','past-end sdk=0'))]));
+});
+
+test('the optimized D01 replay uses the same receipt on the two existing host jobs',()=>{
+  const linux=workflow().jobs['host-linux'].steps.filter(s=>s.name==='D01 optimized admission and stop');
+  assert.equal(linux.length,1);
+  assert.deepEqual(linux[0].run.split('\n'),[
+    'set -euo pipefail',
+    'cargo test --release --locked -p cache-model --test replay_contract | tee "$RUNNER_TEMP/d01-replay.txt"',
+    `node experiments/stack-trace/probe/tools/result-proof.mjs d01 "$RUNNER_TEMP/d01-replay.txt" | grep -Ex 'P04_RESULT_PROOF kind=d01 passed=[1-9][0-9]*'`
+  ]);
+  const b=build();
+  assert.ok(b.includes("Invoke-Recorded 'cargo' @('test', '--release', '--locked', '-p', 'cache-model', '--test', 'replay_contract') 'd01-replay.txt'"));
+  assert.ok(b.includes("Invoke-Recorded 'node' @('tools/result-proof.mjs', 'd01', (Join-Path $evidence 'd01-replay.txt')) 'd01-replay-proof.txt'"));
+  assert.ok(b.includes("Get-ResultCount $d01Proof 'd01'"));
+});
+
+test('a passing stale replay without a required D01 decision is not evidence for this tree',async()=>{
+  const { requiredD01,verifyD01Proof,verifyRustProof }=await import('./result-proof.mjs');
+  assert.ok(requiredD01.includes('d01_position::admission::another_owners_equal_revision_is_not_a_fresh_proof'));
+  assert.ok(requiredD01.includes('d01_stop::rounds::effects::each_sync_requires_its_own_prefix_even_after_a_partial_error'));
+  assert.ok(requiredD01.includes('d01_stop::rounds::dsm::a_competing_claim_cannot_turn_a_stale_approval_into_a_transfer'));
+  const report=names=>names.map(n=>'test '+n+' ... ok\r\n').join('')+
+    'test result: ok. '+names.length+' passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s\r\n';
+  const current=report([...requiredD01,'earlier_contract']);
+  assert.equal(verifyD01Proof(current),requiredD01.length);
+  for(const entry of requiredD01) {
+    const stale=report(requiredD01.filter(n=>n!==entry));
+    assert.ok(verifyRustProof(stale)>0);
+    assert.throws(()=>verifyD01Proof(stale),/D01_REPLAY_MISSING/);
+  }
+  for(const bad of [report([...requiredD01,requiredD01[0]]), current.replace('0 filtered','1 filtered'),
+    current+report([]),current.replace('... ok','... ignored'),current.replace('... ok','... FAILED')]){
+    assert.throws(()=>verifyD01Proof(bad));
+  }
 });

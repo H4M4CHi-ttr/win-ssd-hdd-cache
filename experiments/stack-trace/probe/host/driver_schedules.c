@@ -372,6 +372,192 @@ static void expect_begin_blocked(void)
     expect(!extension()->LastCallId && !((P04ControlExtension *)h_cdo()->DeviceExtension)->Owner);
 }
 
+/* A CREATE on the observed FDO is not a collector open on the CDO.
+ * Keep object identity in this host fixture only. The fake lower path
+ * compares the entire forwarded stack with the original before completion. */
+static void target_file_operation(PFILE_OBJECT file, UCHAR major)
+{
+    PIRP value = request(major, 0);
+    HLowerPlan plan = {0, STATUS_SUCCESS, STATUS_SUCCESS, 0, FALSE, FALSE, PASSIVE_LEVEL};
+    value->Stack[0].FileObject = file;
+    if (major == IRP_MJ_CREATE) plan.information = 1;
+    h_plan(value, plan);
+    expect(h_dispatch(h_fdo(), value) == plan.returned);
+    HResult r = h_result(value);
+    expect(r.forwarded == 1 && r.completed == 1 && r.status == plan.completed);
+}
+
+/* Test-side association only. A number is scoped to one fixture and
+ * reserved before CREATE is forwarded. No address enters a P04 record.
+ * The harness supplies a continuous prefix and ordered lifetimes. */
+typedef struct {
+    PFILE_OBJECT file;
+    ULONG birth;
+} OpenInstance;
+typedef struct {
+    OpenInstance current[2];
+    ULONG last;
+    int incomplete;
+} OpenHistory;
+
+static ULONG open_birth(OpenHistory *h, PFILE_OBJECT file)
+{
+    unsigned free_slot = 2;
+    if (!file || h->incomplete || h->last == 0xffffffffu) h->incomplete = 1;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (h->current[i].file == file) h->incomplete = 1;
+        if (!h->current[i].file) free_slot = i;
+    }
+    if (free_slot == 2) h->incomplete = 1;
+    if (h->incomplete) return 0;
+    h->current[free_slot] = (OpenInstance){file, ++h->last};
+    return h->last;
+}
+
+static ULONG open_identity(OpenHistory *h, PFILE_OBJECT file)
+{
+    if (!h->incomplete && file) {
+        for (unsigned i = 0; i < 2; ++i)
+            if (h->current[i].file == file) return h->current[i].birth;
+    }
+    h->incomplete = 1; /* no matching earlier CREATE */
+    return 0;
+}
+
+static void open_ended(OpenHistory *h, PFILE_OBJECT file, ULONG birth)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        if (file && h->current[i].file == file && h->current[i].birth == birth) {
+            h->current[i] = (OpenInstance){0};
+            return;
+        }
+    }
+    h->incomplete = 1;
+}
+
+static void file_lifetime_incomplete_is_unknown(void)
+{
+    FILE_OBJECT x = {0}, y = {0}, z = {0};
+    OpenHistory map = {0};
+    expect(!open_identity(&map, &x) && !open_birth(&map, &x));
+    map = (OpenHistory){0};
+    expect(open_birth(&map, &x) && !open_birth(&map, &x));
+    expect(!open_identity(&map, &x));
+    map = (OpenHistory){0};
+    expect(open_birth(&map, &x) && open_birth(&map, &y) && !open_birth(&map, &z));
+    expect(!open_identity(&map, &y));
+    map = (OpenHistory){0};
+    map.last = 0xfffffffeu;
+    expect(open_birth(&map, &x) == 0xffffffffu && !open_birth(&map, &y));
+    map = (OpenHistory){0};
+    ULONG old = open_birth(&map, &x);
+    open_ended(&map, &x, old);
+    ULONG next = open_birth(&map, &x);
+    expect(old && next && old != next);
+    open_ended(&map, &x, old);
+    expect(!open_identity(&map, &x));
+}
+
+/* The fake lower request is paused and still owns this stack location.
+ * Copy an opaque equality result only. No file pointer is serialized. */
+static ULONG query_birth(PFILE_OBJECT issuer, OpenHistory *history, int *same_address, PFILE_OBJECT prior)
+{
+    PIRP query = request(IRP_MJ_DEVICE_CONTROL, 0);
+    HLowerPlan plan = delayed(STATUS_NOT_SUPPORTED);
+    plan.information = 0;
+    query->Stack[0].FileObject = issuer;
+    query->Stack[0].Parameters.DeviceIoControl.IoControlCode = 0x00070050u; /* layout query */
+    h_plan(query, plan);
+    expect(h_dispatch(h_fdo(), query) == STATUS_PENDING);
+    HResult pending = h_result(query);
+    expect(pending.copied == 1 && pending.forwarded == 1 && pending.completed == 0);
+    *same_address = query->Stack[1].FileObject == prior;
+    const ULONG birth = open_identity(history, query->Stack[1].FileObject);
+    expect(query->Stack[1].FileObject == issuer);
+    h_complete_lower(query);
+    HResult done = h_result(query);
+    expect(done.completed == 1 && done.forwarded == 1 && done.status == STATUS_NOT_SUPPORTED);
+    return birth;
+}
+
+static void target_file_retire(PFILE_OBJECT file)
+{
+    target_file_operation(file, IRP_MJ_CLEANUP);
+    target_file_operation(file, IRP_MJ_CLOSE);
+}
+
+static void begin_after_create_is_not_open_provenance(void)
+{
+    enum { DRAIN_BYTES = 144 + 8 * 96 };
+    UCHAR reference[DRAIN_BYTES + 2 * 144] = {0};
+    for (int which = 0; which < 3; ++which) {
+        FILE_OBJECT prior = {0}, fresh = {0};
+        const int keep = which == 1;
+        const int recycle = which == 2;
+        PFILE_OBJECT second = recycle ? &prior : &fresh;
+        OpenHistory history = {0};
+        UCHAR bytes[sizeof(reference)];
+        start_fixture(); attach(); start(); create_a();
+        PIRP opening = request(IRP_MJ_CREATE, 0);
+        HLowerPlan plan = delayed(STATUS_SUCCESS);
+        plan.information = 1;
+        plan.completion_irql = PASSIVE_LEVEL;
+        const ULONG old_birth = open_birth(&history, &prior);
+        opening->Stack[0].FileObject = &prior;
+        h_plan(opening, plan);
+        expect(h_dispatch(h_fdo(), opening) == STATUS_PENDING);
+        expect(extension()->BeforeBegin == 1);
+        expect_begin_blocked();
+        h_complete_lower(opening);
+        expect(h_result(opening).completed == 1 && h_result(opening).forwarded == 1);
+        expect(h_result(opening).status == STATUS_SUCCESS && h_result(opening).information == 1);
+        expect(extension()->BeforeBegin == 0);
+        if (!keep) {
+            target_file_retire(&prior);
+            open_ended(&history, &prior, old_birth);
+        }
+
+        CommandResult begin = command(0x8337e000u, 1);
+        expect(begin.returned == STATUS_SUCCESS && begin.result.information == 144);
+        const ULONG new_birth = open_birth(&history, second);
+        expect(old_birth && new_birth && old_birth != new_birth);
+        target_file_operation(second, IRP_MJ_CREATE);
+        int same_address = 0;
+        const ULONG queried = query_birth(keep ? &prior : second, &history, &same_address, &prior);
+        h_expect(same_address == (keep || recycle), "lower_query_file_relation");
+        h_expect(queried == (keep ? old_birth : new_birth), "lower_query_lifetime");
+        target_file_retire(second);
+        open_ended(&history, second, new_birth);
+        CommandResult drain = command(0x8337e008u, 2);
+        CommandResult stop = command(0x8337e00cu, 3);
+        expect(drain.returned == STATUS_SUCCESS && drain.result.information == DRAIN_BYTES);
+        expect(stop.returned == STATUS_SUCCESS && stop.result.information == 144);
+        const UCHAR *records = drain.bytes + 144;
+        const UCHAR majors[] = {IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL, IRP_MJ_CLEANUP, IRP_MJ_CLOSE};
+        for (unsigned i = 0; i < sizeof(majors); ++i) {
+            const UCHAR *pair = records + i * 192;
+            expect(get32(pair + 16) == 1 && get32(pair + 24) == majors[i]);
+            expect(get32(pair + 112) == 2 && get64(pair + 8) == get64(pair + 104));
+        }
+        expect(get32(records + 192 + 44) == 0x00070050u);
+        WinCacheP04Stats state = stats();
+        expect(state.observer_state == WIN_CACHE_P04_SEALED &&
+               state.attempted == 8 && state.popped == 8 && !state.active_contexts &&
+               !state.queued_records && !state.skipped && !state.dropped && !state.fault_mask);
+        memcpy(bytes, begin.bytes, 144);
+        memcpy(bytes + 144, drain.bytes, DRAIN_BYTES);
+        memcpy(bytes + 144 + DRAIN_BYTES, stop.bytes, 144);
+        if (!which) memcpy(reference, bytes, sizeof(bytes));
+        else h_expect(!memcmp(reference, bytes, sizeof(bytes)), "preexisting_open_has_same_native_view");
+        if (keep) {
+            target_file_retire(&prior);
+            open_ended(&history, &prior, old_birth);
+        }
+        expect(!history.incomplete && !history.current[0].file && !history.current[1].file);
+        finish_fixture();
+    }
+}
+
 static void begin_boundary_write_visibility(void)
 {
     Job write = {0};
@@ -1013,6 +1199,7 @@ int main(void)
     RUN(stop_selection_boundary);
     RUN(begin_wins_before_dispatch_selection);
     RUN(begin_waits_for_every_earlier_dispatch); RUN(begin_counter_is_independent_and_saturates);
+    RUN(begin_after_create_is_not_open_provenance); RUN(file_lifetime_incomplete_is_unknown);
     RUN(begin_does_not_release_earlier_remove_hold);
     RUN(context_retire_reuse_before_old_remove_release);
     RUN(remove_waits_for_tracked_completion); RUN(remove_waits_for_unobserved_completion); RUN(active_zero_is_not_rundown);
