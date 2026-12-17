@@ -1,0 +1,60 @@
+# #112　ディスクと子区画の直接オープンを照合する実験契約
+
+2026-12-17　[ADR-022](../adr/0022-d01-direct-open-compatibility.md) の候補を絞るための**ホスト限定実験**。P04の公開形式、装着先、製品のABI、受入条件を変更しない。以下のWindowsでの観測は未実施で、実行の許可も含まない。
+
+## 何を先に決めるか
+
+[実際の区画拡張](../evidence/P04.md#dec-grow-41f18802)では元のGROWを確認できなかった。最初に知りたいのは、**変更に使える権限を成立させるCREATEなら、対象限定の候補を、作用する処理より先に通るか**。この仮説が崩れる経路が一つあれば、その権限を別の位置で制御するか、その構成を外す。先にレイアウトを変更する必要はない。
+
+一件の成功から言えるのは、その時点・対象・別名・アクセス条件の経路だけ。読取りを残すには、そこで残る全ての変更能力について制御位置か到達不能の根拠が別に要る。直接オープンを全て止める案にも、開始前の既存権限の解消と通常動作の維持が要る。
+
+## 最小の比較単位
+
+1. **入口を固定する。** 同一起動・監視所有者・構成世代の原本候補とSSD候補を分け、親、対象オブジェクトの生存世代、[ディスク](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/guid-devinterface-disk)・[子区画](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/guid-devinterface-partition)・[ボリューム](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/guid-devinterface-volume)の実体を事前情報と結ぶ。OS・特殊用途・対象外を除外する。[デバイスパス](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupdigetdeviceinterfacedetailw)は分解して識別子にしない。試験の前後と途中の構成変化を確認し、変化・空白なら失効。名前だけ同じ再作成も別物とする。
+2. **一度に一つの要求を観測する。** まず固定した親の通常名、その実体のディスクインターフェース、子区画インターフェースを別区間にする。追加の有効な別名・子があれば適用範囲外と明示し、未検査のまま全体を許可しない。将来の隔離対照では、変更用に必要なRWでのオープンを最初の判別候補とする。オープン自体の副作用も監視する。成功した場合だけ同じハンドルに識別用の `IOCTL_STORAGE_GET_DEVICE_NUMBER` を最大1件、最後に閉じる。Rとアクセス指定0は、その開き方を残せるかが採否を変えるときだけ、各々を別の区間で確認する。RWの到達をRや0から推定しない。ディスク書込み・GROW・フォーマット・リセット・SMARTの設定は不要。
+3. **識別用の出力を独立に照合する。** [番号照会](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddstor/ni-ntddstor-ioctl_storage_get_device_number)は入力なし。[12 Bの出力](https://github.com/microsoft/win32metadata/blob/91b85c95305645db8495f88c016dde0a1f324aab/generation/WinSDK/RecompiledIdlHeaders/shared/ntddstor.h#L465-L485)の種別、ディスク番号、区画番号と実際の返却長を、当該ハンドル・要求・世代の事前対応と比較する。番号は[取り外しや再起動をまたぐ識別子にならない](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-storage_device_number)。取得できない、別の子、短い、応答の混在なら対象の結合は保留。実際の処理位置が不明でも、発行結果そのものは残す。
+4. **必要な場合だけ一要因を変える。** 初回から連続した履歴の途中で既に保持していたハンドルを使う対照、同じオブジェクトの複製を使い元を閉じる対照を区別する。これらは新規CREATEを数え直す試験ではない。既存の別名・保持・[オブジェクト再使用の反例](../evidence/P04.md#dec-create-provenance)は再利用する。通常マウントとファイル利用の正当な要求を識別できない構成は、ツール名で除外せず不適格とする。
+
+## 記録の出所と照合
+
+[既存25区間](../evidence/P04.md#dec-control-access)で書込みビットを含んだ5件の制御要求は、いずれもその収録中にCREATEがなかった。[P04のスナップショット](../../experiments/stack-trace/wdk/upper_snapshot.c)は個別の要求と完了を照合できるが、どのCREATEが後続の権限を渡したかは記録しない。収集器の制御デバイスの所有者は、試験ディスクを開いた所有者とは別。既存のETW時刻やパケットでこの不足は埋められない。
+
+| 出所 | 必要な証拠 | 得られない場合 |
+| --- | --- | --- |
+| 発行側 | 別名の種類、事前に区別した対象、操作ごとに一意な呼出し、要求アクセス、共有、開き方・オプション、開始と最終結果。成功したハンドルの誕生・複製・各クローズ、照会の出力と実長 | 発行者の推定にプロセス名や時刻だけを使わない。原始のWin32エラーとネイティブ結果の対応が多対一なら、それを同一の終端と断定しない |
+| 候補点 | 対象・世代を照合して、転送前のCREATEに再使用しない番号を予約する。受信、同じ要求での引渡しまたは明示的な方針による拒否、完了を記録する。後続制御も独立した要求番号で記録し、開いたオブジェクトの生存番号と結ぶ | 身元が欠けた対象、通常の局所エラー、下位からの拒否、未完了を方針による拒否に含めない。通常権限の照会が許されたことだけで別の制御の通過を認定しない |
+| 独立した受け手と順序の根拠 | 同じ元要求を受けた位置と終端。候補より前の処理可能な受け手の有無を、受け手自身の記録と対象版の経路根拠で検査する。発行・候補・最初の受け手の識別を一対一に結び、同期完了でも下位呼出し前の引渡し記録を使う | 候補の自己申告、候補より下の派生WRITEだけ、最上位の一標本、受信0件だけでは不足。先行処理者を確認できなければ順序は未判定 |
+| 生存期間と区間の終端 | 初回からの連続した対応、各記録元の開始・終端、件数、欠落、対象の前後照合。全ハンドルの解放、[CLEANUP](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/irp-mj-cleanup)、[CLOSE](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/irp-mj-close)、独立して残り得る処理の解消は別々に確認 | 不明は保護の根拠に使わない。失敗したCREATEも転送済みなら、派生処理が終わったかは別に確認する |
+
+**実際の取得候補。** 発行側は呼出しごとに[スレッドのactivity ID](https://learn.microsoft.com/en-us/windows/win32/api/evntprov/nf-evntprov-eventactivityidcontrol)を設定・復元し、候補と受け手では[IRP側の値](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetactivityidirp)を別に照合する方法がある。[同じ値が複数の要求に伝播し得る](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/using-activity-identifiers)。0、取得失敗、重複、親子の混同は結合に使えない。異なる発行をまとめたり、時刻差で欠落を補ったりしない。
+
+成功した試験用ハンドルは、同じ依頼元の文脈で許可された範囲の[オブジェクト同一性確認](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyhandle)を候補とする。試験者自身のハンドルの型と権限を確認し、ユーザー由来ならUserModeで照合する。生存中に同じオブジェクトの予約と結び、参照を速やかに解放する。失敗したオープンには成功ハンドルを用いた照合はできない。実機のアドレス、生のハンドル・経路、個体識別子を公開しない。観測ごとに再利用しない局所的な通し番号を使う。
+
+[FileIo_Create](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-create) と[OperationEnd](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-opend) は照合の補助候補。全ての生ディスク宛て要求の収録、候補での判断、制御点間の伝達、ハンドルに付与された権限を保証しない。発行側の指定、[候補が見るDesiredAccess](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_io_security_context)、成功後の個別の権限は別の値。[NtQueryObject](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryobject) の `GrantedAccess` は取得できた場合の補助記録で、変更・削除の可能性がある。取得不能を0にせず、付与後の照会を付与前の強制に使わない。[複製](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle)の[オブジェクト一致](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles)から権限一致を推定しない。
+
+カーネルからの要求も個別に扱う。例えば [IoGetDeviceObjectPointer](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetdeviceobjectpointer) は要求アクセスとマウント状態で到達するスタックが変わり得る。これをユーザーの直接オープンの実経路とみなさない。Windowsで同一要求と処理順を独立に結合できる記録元はまだ確定していない。既存の記録元を先に評価し、足りない箇所に限って観測専用の実験契約を別途審査する。現状のP04への製品機能追加や新規lower probeは前提にしない。
+
+## ホストで検証する判定
+
+[open_observation.rs](../../crates/cache-model/tests/replay_contract/d01_position/open_observation.rs) は、あらかじめ照合された入出力だけを扱う。Windowsの記録を取り込む実装ではない。順序付きの証明と、独立に採番した記録間の直前関係が必要。記録の物理的な並びや時計で整列させない。
+
+| 結果 | 成立する範囲 |
+| --- | --- |
+| `Crossed(status)` | 発行、候補の受信、引渡し1回、受け手の受信・完了、候補と発行側の終端が一意に対応し、位置の裏付けも一致。下位の拒否もこの経路に含む |
+| `LocalRefusal` | 当該方針の局所判断、引渡し0回、受け手0件、同じアクセス拒否の終端、独立した位置の裏付けが揃う。これは故障対照用の合成記録。実際のP04はこの拒否を実装しない |
+| `BeforeCandidate(status)` | 先に処理し得る別の受け手を独立に確認。発行結果も保持する。後から候補を通っても手前を確保したとは扱わない。候補記録0件の場合も、当該受信から応答までの積極的な証拠が必要。媒体変更の発生は判定しない |
+| `Unknown` | 別の対象・起動・世代、欠番、重複、矛盾、未封止、取得不能を含む。新規・複製ハンドルの対応が欠けた場合は別途、操作間の結合を保留する |
+
+制御番号のみの照合では入力の同一性や内容を認定しない。生存期間の対照は成功したCREATE 1件、複製最大1件、後続制御1件と、規定の終端順だけを扱う。CREATEと照会から派生した処理には要求ごとの解消記録が必要で、照会の終端でCREATEの解消を代用しない。最後に照合する2件の解消記録の順序は問わない。両方が成功した場合は、対象と権限を照合できても、先行する処理者を確認した操作の反証は残す。ほかの正当な順序や結果もこの比較の外。アクセスビットが必要なユーザー制御と矛盾する権限の記録は結合しない。権限不明のまま結合できた番号上の要求権限が0の標本からも、権限上限や適合性を推定しない。識別用照会の合成入力は、区画を持つディスクで全体の番号を0、子を既知の正の番号とした限定例。
+
+[compatibility.rs](../../crates/cache-model/tests/replay_contract/d01_position/compatibility.rs) は、必要な入口と強制条件を外部から完全に与えた場合に限り、[4案](../adr/0022-d01-direct-open-compatibility.md)を順に比較する。通常動作の維持を前提に、アクセスの二つのデータビットの全組合せと必須の開き方の全ての部分集合を別の許可表と照合する。オープン拒否時だけアクセス指定0へ戻る例では、残る権限と照会内容も調べる。NVMeの二つの初回入力は形式を区別するだけで、どちらも許可しない。有限の例から構成の完全性は得られない。
+
+## 実機選定後に残すこと
+
+| 実施場所 | 判断を変える最小の作業 | 打ち切る条件 |
+| --- | --- | --- |
+| 既存記録、必要なら選定後の読取り専用照会 | 同一起動のOS・対象・コントローラー・FW・ドライバー版、親子・別名、実効順序、特殊用途、SSD専有、セクターと範囲を照合。既存の構成情報を優先する。読取りもマウントや起動を誘発し得るため自動でツールを実行しない | OS対象、別経路の未解消、同一性不明、必要な位置を構成上確保できない場合、その組合せの実験を増やさない |
+| 破棄可能な隔離Windows | 上記の経路と権限の対応、開始時の競合、マウント・通常ファイルI/O・回復、必要な診断・VSSの成否を対象別に比較。配置が成立した候補に限り、別の承認下で元の変更を最初の作用前に拒否して転送0回、継続を許すものでは保留中0回・解除後1回を検証 | 対象の取り違え、制御より先の作用、通常利用の破壊、対応不能な欠落で停止。証拠保全と撤去・基準復元を確認。変更試験を照会に混ぜない |
+| 選定した物理機器でしか決まらない部分 | 仮想機器で代用できない実コントローラー、miniport、FW、機器固有の管理経路と障害・再認識の挙動。原本での診断用読取り、装置やアダプター内の処理をソースと実構成で確認する。実機固有の変更・障害試験は必要性を再判定し、専用の破棄可能機器と別承認が前提 | 制御不能な経路、実際の終端・所有権や通常動作を証明できない組合せは除外。利用中の原本で試さない |
+
+#115の選定は保留。現時点では上記3段の実行を開始しない。新規の構成変更、権限付与、署名・登録・ロード、有効化の承認は含まれない。
