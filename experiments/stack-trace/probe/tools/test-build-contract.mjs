@@ -157,7 +157,7 @@ test('the three user-mode WDK/SDK fixtures run after kit validation and before n
   const i=b.indexOf(call);
   assert.ok(i>b.indexOf('P04_KIT_COLLISION') && i<b.indexOf('$kernelCompilerArguments ='));
   assert.equal(i,b.lastIndexOf(call));
-  assert.match(b,/D01_HOST_PASS veto=5 hold=33 sdk=13/);
+  assert.match(b,/D01_HOST_PASS veto=6 hold=33 sdk=13/);
   assert.match(b,/throw 'D01_HOST_RECEIPT_MISSING'/);
   const runner=read('experiments/stack-trace/probe/tools/d01-host.mjs');
   for(const source of ['d01-ntfs-veto/host_test.c','d01-ntfs-veto/hold-v2/host_test.c','stack-trace/host/dsm_trim_sdk.c']) {
@@ -172,12 +172,12 @@ test('D01 receipt requires exact named output for each invocation, including 0 a
   const ok = stdout => ({status:0,signal:null,stdout,stderr:''});
   const veto = read('experiments/d01-ntfs-veto/host_test.c').matchAll(/^\s+puts\("([^"]+)"\);$/gm);
   const messages = Array.from(veto,m=>m[1]);
-  assert.equal(messages.length,5);
+  assert.equal(messages.length,6);
   const names = ['data','disk-start','512-only','last-block','past-end','two-data','second-at-end',
     'no-file','bypass-rzat','whole','whole-list','no-range','short-table'];
   const sdk=names.map((n,i)=>n+' sdk='+Number(i<10)).join('\n')+'\n';
   const rows=[ok(messages.join('\r\n')+'\r\n'),...Array.from({length:33},(_,i)=>ok('ok '+i+'\n')),ok(sdk)];
-  assert.equal(verifyD01Run(rows),'D01_HOST_PASS veto=5 hold=33 sdk=13');
+  assert.equal(verifyD01Run(rows),'D01_HOST_PASS veto=6 hold=33 sdk=13');
   for(let i=0;i<rows.length;i++){
     const one=rows[i], change=to=>rows.map((r,j)=>i===j?to:r);
     assert.throws(()=>verifyD01Run(rows.filter((_,j)=>i!==j)));

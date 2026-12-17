@@ -34,6 +34,8 @@
 
 既存のC17ホスト試験だけで、登録に用いたWDKの関数型とパラメーター共用体をそのまま使い、[拡張を明示的に拒否する場合](../evidence/P04.md#dec-extend-candidate)と既存の通過を比較した。コールバックの差し替えは模擬用のコピーに限る。装着、実際のファイルシステムへの到達、区画変更、原本の無変更を受入済みにしない。既存の実行物と承認範囲は維持する。
 
+[ボリューム宛て制御のホスト対照](../evidence/P04.md#dec-volume-entrance)も、WDKのcallback関数型とFast I/O・IRPの共用体を直接比較する同じC17試験内に限る。実際の登録に新しいmajor functionを追加せず、物理ディスクや対象外のインスタンスにはこの判断を適用しない。
+
 ## 補足　ストレージ照会を省いたBypassIOのファイル照会
 
 通常権限の[ホスト対照](../../experiments/d01-ntfs-veto/README.md#file-only-query)に限り、Windows SDKの `FS_BPIO_INPUT` と `FS_BPIO_OUTPUT` のレイアウトをC17で検査し、専用の新規NTFSファイルに対して `FS_BPIO_OP_QUERY` を1回だけ指定する。`FSBPIO_INFL_SKIP_STORAGE_STACK_QUERY` を必須にし、任意パス、任意の操作番号、ENABLE、ストレージへの直接照会は受け付けない。子プロセスの同期呼出し中だけバッファを保持する。返却長と操作別ステータスを呼出し結果から分離し、診断文字列を公開しない。既存のカーネル実験と製品の契約は変更しない。

@@ -14,6 +14,7 @@ const veto = [
   'D01 resize: two volume extension passes, no device control registration',
   'D01 teardown: no prior control, neither new offer attached in this load',
   'D01 extension preview: local denial and routing controls matched',
+  'D01 volume preview: fast and IRP routing controls matched',
   'D01 checks: startup/unwind, attach isolation, repeated veto, passthrough, loss and bounded teardown passed',
 ];
 const shapes = [
@@ -35,7 +36,7 @@ export function verifyD01Run(rows) {
       throw new Error('D01_HOST_RESULT '+i);
     }
   }
-  return 'D01_HOST_PASS veto=5 hold=33 sdk=13';
+  return 'D01_HOST_PASS veto=6 hold=33 sdk=13';
 }
 
 function run(kit) {
@@ -80,7 +81,9 @@ function run(kit) {
   }
   try {
     const ddi = base => [[include,'km/fltKernel.h'],[experiments,base+'/host_ddi.h'],[experiments,base+'/D01Veto.c']];
-    const vetoExe=compile('veto','d01-ntfs-veto/host_test.c',ddi('d01-ntfs-veto'));
+    const vetoExe=compile('veto','d01-ntfs-veto/host_test.c',[
+      ...ddi('d01-ntfs-veto'),[include,'shared/ntdddisk.h'],[include,'shared/ntddvol.h'],
+    ]);
     results.push(invoke(vetoExe,[],10000));
     const holdExe=compile('hold','d01-ntfs-veto/hold-v2/host_test.c',ddi('d01-ntfs-veto/hold-v2'));
     for (let i=0;i<=32;i++) results.push(invoke(holdExe,[String(i)],10000));

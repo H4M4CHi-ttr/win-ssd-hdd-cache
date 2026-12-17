@@ -65,7 +65,7 @@ Check [F10 evidence](evidence/F10.md) and the linked Actions run for actual exec
 
 ## D01 user-mode checks in the separate P04 workflow
 
-The existing [P04 job](../.github/workflows/probe-build-proof.yml) verifies the pinned kit before [running the D01 fixtures](../experiments/stack-trace/probe/tools/d01-host.mjs). Its text receipt `d01-host-receipts.txt` records the host sources and selected includes, the five expected veto messages, hold-v2 cases 0 through 32 in fresh processes and all 13 SDK results. Process failures, timeouts, missing or reordered output and an incomplete final receipt fail the job. Only the existing text/JSON evidence paths are uploaded.
+The existing [P04 job](../.github/workflows/probe-build-proof.yml) verifies the pinned kit before [running the D01 fixtures](../experiments/stack-trace/probe/tools/d01-host.mjs). Its text receipt `d01-host-receipts.txt` records the host sources and selected includes, the six expected veto messages, hold-v2 cases 0 through 32 in fresh processes and all 13 SDK results. Process failures, timeouts, missing or reordered output and an incomplete final receipt fail the job. Only the existing text/JSON evidence paths are uploaded.
 
 The host runner can be tested separately in a non-elevated x64 MSVC developer environment with an already verified kit, English compiler diagnostics and Node.js. Use `node experiments/stack-trace/probe/tools/d01-host.mjs --kit <absolute-kit-root>`. The root contains `Include/10.0.26100.0/{km,shared,um,ucrt}`. The runner does not fetch packages. It compiles named user-mode fixtures into a fresh temporary directory. It never runs a native driver or the guest workload. The guarded P04 build entry remains exclusive to its Windows Actions runner.
 
