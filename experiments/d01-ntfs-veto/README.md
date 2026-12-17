@@ -41,6 +41,12 @@ Build with assertions enabled. [The host replay](host_test.c) dispatches the 23 
 
 The same host test calls the registered teardown-start callback with the volume-dismount flag after a clean bind, with no intervening controls. A fresh simulated volume using the same names does not acquire an automatic or a second manual instance in that load. This tests the one-shot binding, without actually mounting or dismounting a volume. See [the two variants and limits](../../docs/evidence/P04.md#dec-teardown-window).
 
+### Extension refusal candidate in the host fixture only
+
+The [host test](host_test.c) first checks that the original registered callback passes both EXTEND_VOLUME control minors. For the comparison it copies one registration entry **on the host**, substitutes a local pre-operation callback and models delivery only to the bound volume and instance. The new callback does not inspect the input payload, pend the request, wait for a lock or modify the original driver. Other controls delegate to the original callback. The route and the next-layer counts are simulated, including the deliberate gap after teardown.
+
+Both control minors return `FLT_PREOP_COMPLETE`, access denied, zero information and a null completion context. The test keeps the parameter block and synthetic buffer unchanged, includes a short length and missing buffer, and puts the same numeric value in the union for mount and verify. It checks a query, the two earlier refusal cases, a disk control and three missed routes separately. This is not a deployable filter or an observation of NTFS media effects. The original binaries and their evidence remain unchanged.
+
 ## What the records mean
 
 The independent provider emits ID 3, version 1 with 32 bytes. The fields in order are a 64-bit sequence and six 32-bit scalars for kind, minor, control or teardown flags, decision status, loss and reserved zero. Start, bind, pass, deny, teardown and end are kinds 1 through 6. A pass is a forwarding decision only. The first 1,024 events are bounded, followed by an end record. Lost events or an absent end block a complete-window inference. The kernel does not export names, handles or pointers.

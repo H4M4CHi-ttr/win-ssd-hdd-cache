@@ -114,6 +114,98 @@ static void check_dismount_gap(void)
     assert(FakeLookups == before && FakeEvents == 3 && !FakeDenied);
 }
 
+/* A host-only pre-operation alternative. No driver registration changes. */
+static FLT_PREOP_CALLBACK_STATUS FLTAPI preview_extension(PFLT_CALLBACK_DATA data,
+    PCFLT_RELATED_OBJECTS related, PVOID *completion)
+{
+    const FLT_IO_PARAMETER_BLOCK *p = data->Iopb;
+    if (p->MajorFunction == IRP_MJ_FILE_SYSTEM_CONTROL &&
+        (p->MinorFunction == IRP_MN_USER_FS_REQUEST || p->MinorFunction == IRP_MN_KERNEL_CALL) &&
+        p->Parameters.FileSystemControl.Common.FsControlCode == FSCTL_EXTEND_VOLUME) {
+        /* A refusal has no reason to inspect a buffer or wait for a lock. */
+        *completion = NULL;
+        data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        data->IoStatus.Information = 0;
+        return FLT_PREOP_COMPLETE;
+    }
+    return FakePre(data, related, completion);
+}
+
+/* FltMgr routing and the next recipient are synthetic. The original
+ * registration supplies the major function. A different instance, a
+ * teardown gap and physical-disk controls do not reach this callback. */
+static int check_extension_preview(PCFLT_RELATED_OBJECTS bound)
+{
+    enum { Here, Other, Replaced, Detached };
+    static const struct {
+        int route;
+        UCHAR major, minor;
+        ULONG code, bytes;
+        int visits, denied;
+    } cases[] = {
+        { Here, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MN_USER_FS_REQUEST, FSCTL_EXTEND_VOLUME, 8, 1, 1 },
+        { Here, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MN_KERNEL_CALL, FSCTL_EXTEND_VOLUME, 8, 1, 1 },
+        { Here, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MN_USER_FS_REQUEST, FSCTL_EXTEND_VOLUME, 0, 1, 1 },
+        { Here, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MN_KERNEL_CALL, FSCTL_EXTEND_VOLUME, 7, 1, 1 },
+        { Here, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MN_MOUNT_VOLUME, FSCTL_EXTEND_VOLUME, 8, 1, 0 },
+        { Here, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MN_VERIFY_VOLUME, FSCTL_EXTEND_VOLUME, 8, 1, 0 },
+        { Here, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MN_USER_FS_REQUEST, FSCTL_GET_NTFS_VOLUME_DATA, 0, 1, 0 },
+        { Here, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MN_KERNEL_CALL, FSCTL_LOCK_VOLUME, 0, 1, 1 },
+        { Here, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MN_USER_FS_REQUEST, FSCTL_DISMOUNT_VOLUME, 0, 1, 1 },
+        { Here, IRP_MJ_DEVICE_CONTROL, 0, 0x0007c0d0, 0, 0, 0 }, /* disk GROW */
+        { Other, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MN_USER_FS_REQUEST, FSCTL_EXTEND_VOLUME, 8, 0, 0 },
+        { Replaced, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MN_KERNEL_CALL, FSCTL_EXTEND_VOLUME, 8, 0, 0 },
+        { Detached, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MN_USER_FS_REQUEST, FSCTL_EXTEND_VOLUME, 8, 0, 0 },
+    };
+    assert(FakePre && Attached && bound->Instance && bound->Volume);
+    FLT_OPERATION_REGISTRATION preview = Registration.OperationRegistration[0];
+    preview.PreOperation = preview_extension;
+    for (size_t i = 0; i < RTL_NUMBER_OF(cases); ++i) {
+        const FLT_RELATED_OBJECTS at = {
+            .Volume = cases[i].route == Other ? (PFLT_VOLUME)2 : bound->Volume,
+            .Instance = cases[i].route == Replaced ? (PFLT_INSTANCE)3 : bound->Instance
+        };
+        LARGE_INTEGER sectors = { .QuadPart = 67584 }; /* 33 MiB at 512 bytes */
+        FLT_IO_PARAMETER_BLOCK p = {0}, before;
+        p.MajorFunction = cases[i].major;
+        p.MinorFunction = cases[i].minor;
+        /* For mount/verify deliberately place a colliding value in the
+         * union. Only the common fields of control minors are meaningful. */
+        p.Parameters.FileSystemControl.Buffered.FsControlCode = cases[i].code;
+        p.Parameters.FileSystemControl.Buffered.InputBufferLength = cases[i].bytes;
+        p.Parameters.FileSystemControl.Buffered.SystemBuffer = cases[i].bytes ? &sectors : NULL;
+        FLT_CALLBACK_DATA data = {.Iopb = &p}, expected;
+        data.IoStatus.Status = STATUS_SUCCESS;
+        data.IoStatus.Information = 31;
+        memcpy(&before, &p, sizeof(p));
+        memcpy(&expected, &data, sizeof(data));
+        PVOID context = NULL;
+        int visits = 0, completions = 0, downstream = 0;
+        FLT_PREOP_CALLBACK_STATUS result = FLT_PREOP_SUCCESS_NO_CALLBACK;
+        if (cases[i].route != Detached && at.Instance == bound->Instance &&
+            at.Volume == bound->Volume && p.MajorFunction == preview.MajorFunction) {
+            ++visits;
+            context = (PVOID)1;
+            result = preview.PreOperation(&data, &at, &context);
+        }
+        if (result == FLT_PREOP_COMPLETE) ++completions;
+        else if (result == FLT_PREOP_SUCCESS_NO_CALLBACK) ++downstream;
+        if (cases[i].denied) {
+            expected.IoStatus.Status = STATUS_ACCESS_DENIED;
+            expected.IoStatus.Information = 0;
+        }
+        if (visits != cases[i].visits || completions != cases[i].denied ||
+            downstream != 1 - cases[i].denied || context ||
+            memcmp(&p, &before, sizeof(p)) || memcmp(&data, &expected, sizeof(data)) ||
+            sectors.QuadPart != 67584) {
+            fprintf(stderr, "extension case %zu: visits=%d completions=%d downstream=%d\n",
+                    i, visits, completions, downstream);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void reset_image(void)
 {
     assert(!FakeProvider && !FakeRegistered && !FakePre);
@@ -194,6 +286,17 @@ int main(void)
     assert(NT_SUCCESS(D01Unload(0)));
     assert(FakeEvents == 4 && FakeEndCount == 1 && !FakeEndLost);
     puts("D01 teardown: no prior control, neither new offer attached in this load");
+
+    reset_image();
+    assert(NT_SUCCESS(DriverEntry(&driver, &reg)));
+    FLT_RELATED_OBJECTS bound = {.Volume = (PFLT_VOLUME)1, .Instance = (PFLT_INSTANCE)2};
+    assert(Registration.InstanceSetupCallback(&bound, FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT,
+        FILE_DEVICE_DISK_FILE_SYSTEM, FLT_FSTYPE_NTFS) == STATUS_SUCCESS);
+    if (!check_extension_preview(&bound)) return 3;
+    D01Teardown(&bound, FLTFL_INSTANCE_TEARDOWN_MANUAL);
+    assert(NT_SUCCESS(D01Unload(0)));
+    assert(FakeEndCount==1 && !FakeEndLost);
+    puts("D01 extension preview: local denial and routing controls matched");
 
     reset_image();
     assert(NT_SUCCESS(DriverEntry(&driver, &reg)));

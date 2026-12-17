@@ -131,7 +131,7 @@ API名はqueryの実行許可でも、全OSで利用できる保証でもない�
 | 制御位置の候補 | その位置で行うこと | 有効化を見送る条件 |
 | --- | --- | --- |
 | #112　ディスクのレイアウトを処理する層より上の機器別フィルター | ディスクの実体に結び付いた元のデバイス制御を検査し、保護中の区画変更・再作成を転送前に拒否する。既存ハンドルと別名も同じ位置を通る必要がある。拒否した操作は内部で再送しない | [実測した配置](../evidence/P04.md#dec-grow-41f18802)では元のGROWを確認できなかった。[固定ディスクの構成例](https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/device-object-example-for-a-scsi-hba)もディスク全体と各区画の処理を区別する。基本INFに[順序の根拠](../evidence/P04.md#dec-base-level)がなく、別宛先も未確認。機器別upperという名前、起動後の一標本、処理後の通知だけでは採らない |
-| #114　対象NTFSに結び付けた独立ミニフィルター | 到達した `FSCTL_EXTEND_VOLUME` を明示的に識別し、保護中は[pre-operationで局所完了](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/completing-an-i-o-operation-in-a-preoperation-callback-routine)させる候補。LOCK・DISMOUNTにも個々の処置が必要。通常の原本I/Oを管理サービス待ちにしない | [既存2版は拡張を通した](../evidence/P04.md#dec-extend-scope)。区画内に余裕があれば[ロックも先行GROWも必須ではない](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_extend_volume)。再フォーマットの全入口を覆えない場合や[解除中に保護が途切れる](../evidence/P04.md#dec-teardown-window)場合は、この方法だけで許可しない |
+| #114　対象NTFSに結び付けた独立ミニフィルター | 到達した `FSCTL_EXTEND_VOLUME` を明示的に識別し、保護中は[pre-operationで局所完了](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/completing-an-i-o-operation-in-a-preoperation-callback-routine)させる候補。LOCK・DISMOUNTにも個々の処置が必要。通常の原本I/Oを管理サービス待ちにしない | [既存2版は拡張を通した](../evidence/P04.md#dec-extend-scope)。[ホスト限定の候補](../evidence/P04.md#dec-extend-candidate)では届いた拡張を拒否できた。区画内に余裕があれば[ロックも先行GROWも必須ではない](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_extend_volume)。再フォーマットの全入口を覆えない場合や[解除中に保護が途切れる](../evidence/P04.md#dec-teardown-window)場合は、この方法だけで許可しない |
 | #116　実際にDSMが届くディスク上位の制御点 | [入力と操作別の条件](#d01-dsm-disposition)を適用する。既知のTrimでも転送の根拠が確定するまでは拒否。根拠を得た経路だけ、元の要求を保持し、[#113の停止条件](#d01-stop-model)を満たしてから最大1回渡す。未対応のOffloadWriteや未知の破壊的操作を共通番号だけで渡さない | 要求の処理・拒否ができない、別の発行先が残る、正当な通常操作を壊す、または拒否の互換性が成立しない構成を除外する。APIの失敗・通常コピーへの切替を製品による拒否の証拠にしない |
 
 **固定レイアウトの検査だけで通過を許可しない。** ディスク末尾まで使用していても、[Win32のサイズ差分](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-disk_grow_partition)は縮小も記述し、[レイアウト設定](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-ioctl_disk_set_drive_layout_ex)は別の入口を持つ。これは実機で縮小が成功するという主張ではない。[スナップショット用の書込み停止](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ni-ntifs-ioctl_volsnap_flush_and_hold_writes)はファイルシステムのボリューム宛てであり、物理ディスクやアダプターに先回りする根拠にはならない。
@@ -337,7 +337,7 @@ raw 2経路の根拠は、[試行別の全要求・完了と復旧結果](../evi
 | 変更 | 先に止める必要がある処理 | 配置の判断 |
 | --- | --- | --- |
 | [IOCTL_DISK_GROW_PARTITION](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-ioctl_disk_grow_partition) | 区画の変更。利用中でもロックなしで拡張できる | ディスク宛ての元要求を処理前に止める根拠が必要。NTFSの後続操作への介入では遅い |
-| [FSCTL_EXTEND_VOLUME](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_extend_volume) | ファイルシステムの拡張。既に区画内に余裕があれば先行するGROWもロックも必須ではない | NTFSに届く当該FSCTLのpre-operationはその操作に限った候補。現状は通過し、保留・停止・drainの実証はない |
+| [FSCTL_EXTEND_VOLUME](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_extend_volume) | ファイルシステムの拡張。既に区画内に余裕があれば先行するGROWもロックも必須ではない | NTFSに届く当該FSCTLは[ホスト模擬で同期拒否](../evidence/P04.md#dec-extend-candidate)。実際の到達、呼出し結果、保留・停止・drain、原本への作用は未確認 |
 
 一方の経路だけを監視して他方を許可しない。両経路について事前に停止・拒否できるか、構成上その変更が起こらない根拠が揃うまで有効化しない。
 
