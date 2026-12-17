@@ -6,6 +6,7 @@ use Command::*;
 
 mod control;
 mod history;
+mod race;
 use control::{Fault, Machine};
 use history::{Log, Problem};
 

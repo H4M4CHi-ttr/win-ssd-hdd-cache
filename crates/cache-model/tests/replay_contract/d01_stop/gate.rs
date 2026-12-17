@@ -50,6 +50,7 @@ enum Phase {
     Ready,
 }
 
+#[derive(Clone)]
 struct Job {
     child: Child,
     permitted: bool,
@@ -68,6 +69,7 @@ impl Job {
 
 // Shared by the original one-cut experiment and the multi-generation one.
 // A fresh binding always starts empty after the initial warm fixture.
+#[derive(Clone)]
 pub(super) struct Children {
     fault: Fault,
     jobs: BTreeMap<u8, Job>,

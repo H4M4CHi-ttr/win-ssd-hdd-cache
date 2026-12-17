@@ -37,6 +37,7 @@ enum Change {
     Answered,
 }
 
+#[derive(Clone)]
 struct Pair {
     id: u8,
     change: Change,
@@ -50,6 +51,7 @@ enum Owner {
     Standby,
 }
 
+#[derive(Clone)]
 pub(super) struct Machine {
     fault: Fault,
     generation: u8,
