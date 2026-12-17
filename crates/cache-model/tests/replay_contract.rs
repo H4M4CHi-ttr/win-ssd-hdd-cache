@@ -1,5 +1,7 @@
 #[path = "replay_contract/d01_drain.rs"]
 mod d01_drain;
+#[path = "replay_contract/d01_position.rs"]
+mod d01_position;
 #[path = "replay_contract/d01_stop/mod.rs"]
 mod d01_stop;
 
