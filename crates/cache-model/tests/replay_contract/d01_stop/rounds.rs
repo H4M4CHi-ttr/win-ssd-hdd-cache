@@ -6,6 +6,7 @@ use Command::*;
 
 mod control;
 mod dsm;
+mod effects;
 mod history;
 mod race;
 use control::{Fault, Machine};
