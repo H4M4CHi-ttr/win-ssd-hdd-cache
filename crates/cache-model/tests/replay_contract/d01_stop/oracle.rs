@@ -28,7 +28,7 @@ impl History {
     }
 
     // Subtract only witnessed withdrawal (no send) or a matching terminal.
-    fn live(&self) -> impl Iterator<Item = Child> + '_ {
+    pub(super) fn live(&self) -> impl Iterator<Item = Child> + '_ {
         self.0
             .iter()
             .filter_map(|&(op, effect)| match (op, effect) {
@@ -41,7 +41,7 @@ impl History {
 
     // No candidate generation or visibility bit. The slot initially has a
     // value. Rebinding and any exclusive reservation end that incarnation.
-    fn visible(&self) -> bool {
+    fn visible(&self, start_empty: bool) -> bool {
         self.0
             .iter()
             .rev()
@@ -50,7 +50,7 @@ impl History {
                 (Reserve(Store(_)) | Reopen(true), Accepted) => Some(false),
                 _ => None,
             })
-            .unwrap_or(true)
+            .unwrap_or(!start_empty)
     }
 
     fn unchanged_since(&self, point: Action) -> bool {
@@ -62,12 +62,21 @@ impl History {
     }
 
     pub(super) fn observe(&mut self, op: Action, effect: Effect) -> Result<(), Violation> {
-        self.check(op, effect)?;
+        self.observe_from(false, op, effect)
+    }
+
+    pub(super) fn observe_from(
+        &mut self,
+        start_empty: bool,
+        op: Action,
+        effect: Effect,
+    ) -> Result<(), Violation> {
+        self.check(start_empty, op, effect)?;
         self.0.push((op, effect));
         Ok(())
     }
 
-    fn check(&self, op: Action, effect: Effect) -> Result<(), Violation> {
+    fn check(&self, start_empty: bool, op: Action, effect: Effect) -> Result<(), Violation> {
         use Violation::*;
         let did = |s| self.did(s);
         let since = |s| {
@@ -185,7 +194,7 @@ impl History {
             Admit(c)
                 if closed
                     || matches!(c, Store(_))
-                    || (matches!(c, Hit(_)) && !self.visible())
+                    || (matches!(c, Hit(_)) && !self.visible(start_empty))
                     || self.0.iter().any(
                         |&(a, _)| matches!(a,Admit(x @ (Source(_) | Hit(_))) if x.id() == c.id()),
                     ) =>

@@ -1,6 +1,7 @@
 //! #113: one bounded admission cut. Only test code, outside trace v1.
 mod gate;
 mod oracle;
+mod rounds;
 
 use self::gate::{Fault, Gate};
 use self::oracle::{History, Violation};
@@ -30,6 +31,9 @@ enum Cause {
     Cancel,
     Deadline,
     ServiceExit,
+    CacheFault,
+    NoCapacity,
+    SyncFailed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

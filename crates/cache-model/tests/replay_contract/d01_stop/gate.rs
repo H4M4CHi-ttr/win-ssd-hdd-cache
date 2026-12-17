@@ -66,40 +66,44 @@ impl Job {
     }
 }
 
-pub(super) struct Gate {
+// Shared by the original one-cut experiment and the multi-generation one.
+// A fresh binding always starts empty after the initial warm fixture.
+pub(super) struct Children {
     fault: Fault,
     jobs: BTreeMap<u8, Job>,
-    blockers: BTreeMap<u8, bool>,
-    prior: Transfer,
-    change: Change,
-    flush: Transfer,
-    service: bool,
-    reclaimed: bool,
-    cold: bool,
     visible: bool,
 }
 
-impl Gate {
-    pub(super) fn new(fault: Fault) -> Self {
+impl Children {
+    pub(super) fn new(fault: Fault, visible: bool) -> Self {
         Self {
             fault,
             jobs: BTreeMap::new(),
-            blockers: BTreeMap::new(),
-            prior: Transfer::Reserved,
-            change: Change::Before,
-            flush: Transfer::Reserved,
-            service: true,
-            reclaimed: false,
-            cold: false,
-            visible: true,
+            visible,
         }
     }
 
-    fn blocked(&self) -> bool {
-        self.blockers.values().any(|active| *active)
+    pub(super) fn leases(&self) -> bool {
+        self.jobs.values().any(Job::owns_slot)
     }
 
-    fn seal(&mut self) {
+    pub(super) fn busy(&self) -> bool {
+        self.jobs.values().any(Job::busy)
+    }
+
+    pub(super) fn fail(&mut self, c: Child) -> bool {
+        let Some(job) = self.jobs.get_mut(&c.id()) else {
+            return false;
+        };
+        if job.child != c || job.phase != Phase::Sent {
+            return false;
+        }
+        job.phase = Phase::Retired;
+        job.permitted = false;
+        true
+    }
+
+    pub(super) fn seal(&mut self) {
         self.visible = false;
         for j in self.jobs.values_mut() {
             if (self.fault == Fault::KeepUnused && j.phase == Phase::Available)
@@ -113,11 +117,8 @@ impl Gate {
         }
     }
 
-    // Each call denotes one linearization point. No wait spans two calls.
-    pub(super) fn step(&mut self, cmd: Action) -> Effect {
+    pub(super) fn step(&mut self, cmd: Action, open: bool) -> Effect {
         let fault = self.fault;
-        let open = self.service
-            && ((self.change == Change::Before && self.blockers.is_empty()) || self.cold);
         match cmd {
             Admit(c @ (Source(_) | Hit(_))) => {
                 if self.jobs.contains_key(&c.id()) {
@@ -223,10 +224,53 @@ impl Gate {
                     _ => return Wait,
                 }
             }
+            _ => return Wait,
+        }
+        Accepted
+    }
+}
+
+pub(super) struct Gate {
+    fault: Fault,
+    children: Children,
+    blockers: BTreeMap<u8, bool>,
+    prior: Transfer,
+    change: Change,
+    flush: Transfer,
+    service: bool,
+    reclaimed: bool,
+    cold: bool,
+}
+
+impl Gate {
+    pub(super) fn new(fault: Fault) -> Self {
+        Self {
+            fault,
+            children: Children::new(fault, true),
+            blockers: BTreeMap::new(),
+            prior: Transfer::Reserved,
+            change: Change::Before,
+            flush: Transfer::Reserved,
+            service: true,
+            reclaimed: false,
+            cold: false,
+        }
+    }
+
+    fn blocked(&self) -> bool {
+        self.blockers.values().any(|active| *active)
+    }
+
+    // Each call denotes one linearization point. No wait spans two calls.
+    pub(super) fn step(&mut self, cmd: Action) -> Effect {
+        let fault = self.fault;
+        let open = self.service
+            && ((self.change == Change::Before && self.blockers.is_empty()) || self.cold);
+        match cmd {
             PriorSend if self.prior == Transfer::Reserved => self.prior = Transfer::Sent,
             PriorDone if self.prior == Transfer::Sent => self.prior = Transfer::Done,
             Hold if self.change == Change::Before => {
-                self.seal();
+                self.children.seal();
                 if !self.service {
                     self.change = Change::Replied;
                     return Local(Cause::ServiceExit);
@@ -234,7 +278,7 @@ impl Gate {
                 self.change = Change::Held;
             }
             Block(id) if !self.cold && !self.blockers.contains_key(&id) => {
-                self.seal();
+                self.children.seal();
                 self.blockers.insert(id, true);
             }
             Clear(id) if self.blockers.get(&id) == Some(&true) => {
@@ -251,7 +295,7 @@ impl Gate {
                         return Wait;
                     }
                     self.service = false;
-                    self.seal();
+                    self.children.seal();
                 }
                 if self.change == Change::Held
                     || (fault == Fault::RefundClaim && self.change == Change::Committed)
@@ -262,7 +306,7 @@ impl Gate {
                 return Wait;
             }
             Reclaim if !open && !self.reclaimed => {
-                if fault != Fault::ReleaseLiveSlot && self.jobs.values().any(Job::owns_slot) {
+                if fault != Fault::ReleaseLiveSlot && self.children.leases() {
                     return Wait;
                 }
                 self.reclaimed = true;
@@ -271,7 +315,7 @@ impl Gate {
                 if !self.reclaimed
                     || self.blocked()
                     || (self.prior != Transfer::Done && fault != Fault::IgnorePrior)
-                    || self.jobs.values().any(|j| {
+                    || self.children.jobs.values().any(|j| {
                         j.busy() && (j.phase == Phase::Sent || fault != Fault::SkipReservation)
                     })
                     || (fault == Fault::WaitForSelf && self.flush != Transfer::Done)
@@ -307,7 +351,7 @@ impl Gate {
                 if !open
                     && self.service
                     && self.reclaimed
-                    && !self.jobs.values().any(Job::busy)
+                    && !self.children.busy()
                     && !self.blocked()
                     && self.change == Change::Replied
                     && self.flush == Transfer::Done
@@ -315,7 +359,7 @@ impl Gate {
             {
                 self.cold = true
             }
-            _ => return Wait,
+            _ => return self.children.step(cmd, open),
         }
         Accepted
     }
