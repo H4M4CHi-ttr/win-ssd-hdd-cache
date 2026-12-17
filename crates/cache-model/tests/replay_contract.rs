@@ -1,5 +1,7 @@
 #[path = "replay_contract/d01_drain.rs"]
 mod d01_drain;
+#[path = "replay_contract/d01_stop/mod.rs"]
+mod d01_stop;
 
 use cache_model::replay::{run_trace, run_trace_with_fault};
 use cache_types::{

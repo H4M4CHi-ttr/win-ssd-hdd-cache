@@ -19,23 +19,24 @@ fn invalid_next(initial: &str, events: &[String], extra: String) {
     assert_eq!(v.event_index, events.len() as u64);
 }
 
+pub(super) fn before_first_child(retire: u64) -> Vec<String> {
+    vec![
+        bind(0),
+        fill(1, 0),
+        invalidate(),
+        control("cancel_request", 1),
+        fill(2, 0),
+        control("retire_request", retire),
+        cache_visible(false),
+    ]
+}
+
 #[test]
 fn identical_drained_reports_can_hide_a_fill_before_its_first_child() {
     // Only fill 1 was admitted. Retiring the rejected declaration instead
     // costs the same ownership check, but leaves a different producer live.
-    let prefix = |retire| {
-        vec![
-            bind(0),
-            fill(1, 0),
-            invalidate(),
-            control("cancel_request", 1),
-            fill(2, 0),
-            control("retire_request", retire),
-            cache_visible(false),
-        ]
-    };
-    let closed = prefix(1);
-    let mut live = prefix(2);
+    let closed = before_first_child(1);
+    let mut live = before_first_child(2);
     let a = run_trace(&trace("4141", &closed));
     let b = run_trace(&trace("4141", &live));
     assert_eq!(a.evidence(), b.evidence());
