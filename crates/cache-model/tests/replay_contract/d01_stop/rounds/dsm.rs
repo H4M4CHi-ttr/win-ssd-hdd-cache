@@ -224,9 +224,9 @@ enum Forwarding {
 // A comparison on borrowed bytes, not a kernel lifetime or copying scheme.
 // The stamp and original input are retained until the final decision.
 impl Checked<'_> {
-    fn recheck(self, now: Incoming<'_>, rule: Forwarding) -> Result<(), Block> {
+    fn recheck(&self, now: Incoming<'_>, rule: Forwarding) -> Result<(), Block> {
         let verified = inspect(now)?;
-        if self != verified {
+        if *self != verified {
             return Err(Refuse(Changed));
         }
         match rule {
@@ -680,5 +680,156 @@ fn a_larger_table_and_role_relative_endpoints_use_the_same_all_entries_rule() {
                 }
             }
         }
+    }
+}
+
+// One queue owner, one immutable input. A request delivered to this fixture
+// cannot obtain a claim through the ordinary path. Re-evaluate on every
+// attempt, including one after a previous wait. The host lock models the
+// binding remaining stable at commitment, not a kernel buffer lifetime.
+mod handoff {
+    use super::super::{
+        Accepted, Cause, Claim, Command, Effect, Fault, Forward, Hold, Interrupt, Machine, Stamp,
+        Stop, Wait,
+    };
+    use super::{Block::*, Checked, Forwarding, Incoming, inspect};
+    pub(super) struct Pending<'a> {
+        machine: Machine,
+        original: Checked<'a>,
+        live: Incoming<'a>,
+        rule: Forwarding,
+        committed: bool,
+        excluded: bool,
+        stale_precheck: bool,
+        observations: Vec<(Stamp, Effect)>,
+    }
+
+    impl<'a> Pending<'a> {
+        pub(super) fn new(r: Incoming<'a>, rule: Forwarding, stale_precheck: bool) -> Self {
+            let mut pending = Self {
+                machine: Machine::new(Fault::None),
+                original: inspect(r).unwrap(),
+                live: r,
+                rule,
+                committed: false,
+                excluded: false,
+                stale_precheck,
+                observations: Vec::new(),
+            };
+            assert_eq!(pending.apply(Hold(0)), Accepted);
+            pending
+        }
+
+        fn apply(&mut self, cmd: Command) -> Effect {
+            let mark = Stamp(self.original.target.generation, cmd);
+            let got = self.machine.step(mark);
+            self.observations.push((mark, got));
+            got
+        }
+
+        pub(super) fn replace(&mut self, r: Incoming<'a>) -> bool {
+            if self.committed || self.excluded {
+                return false;
+            }
+            self.live = r;
+            true
+        }
+
+        pub(super) fn ask(&mut self, cmd: Command) -> Effect {
+            if cmd != Claim(0) || self.committed {
+                return self.apply(cmd);
+            }
+            if self.excluded {
+                return Wait;
+            }
+            if !self.stale_precheck {
+                match self.original.recheck(self.live, self.rule) {
+                    Ok(()) => (),
+                    Err(Refuse(_)) => {
+                        self.apply(Interrupt(0, Cause::PolicyDenied));
+                        return Wait;
+                    }
+                    Err(Exclude) => {
+                        self.excluded = true;
+                        self.apply(Stop(0));
+                        return Wait;
+                    }
+                }
+            }
+            let outcome = self.apply(cmd);
+            self.committed = outcome == Accepted;
+            outcome
+        }
+
+        pub(super) fn finish(mut self) -> Vec<(Stamp, Effect)> {
+            self.ask(Forward(0));
+            self.ask(Forward(0));
+            self.observations
+        }
+    }
+}
+
+#[test]
+fn a_competing_claim_cannot_turn_a_stale_approval_into_a_transfer() {
+    use super::{
+        Accepted, Cause, Claim, Forward, Local, Log, Reclaim, Reply, Stamp, Wait, Write, Written,
+    };
+    use std::sync::Mutex;
+    let first = list(&[(2_097_152, 4096)]);
+    let second = list(&[(2_101_248, 4096)]);
+    let (initial, changed) = (sample(&first), sample(&second));
+    let lost = Incoming {
+        below_dispatch: false,
+        ..initial
+    };
+    // Both spatial checks succeed. Only the original list was held.
+    assert!(inspect(changed).is_ok());
+    let hyp = Forwarding::AssumedForOrderTest;
+    for (stale, rule, live, expected_sends, local) in [
+        (false, hyp, changed, 0, 1),
+        (false, hyp, lost, 0, 0),
+        (false, Forwarding::Unresolved, initial, 0, 1),
+        (false, hyp, initial, 1, 0),
+        (true, hyp, changed, 1, 0), // stale decision: wrong transfer on the same schedule
+    ] {
+        let staged = Mutex::new(handoff::Pending::new(initial, rule, stale));
+        {
+            let mut q = staged.lock().unwrap();
+            for c in [Write(0), Write(1), Written(1), Reclaim] {
+                assert_eq!(q.ask(c), Accepted);
+            }
+            assert_eq!(q.ask(Claim(0)), Wait);
+            assert!(q.replace(live));
+            assert_eq!(q.ask(Written(0)), Accepted);
+        }
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| staged.lock().unwrap().ask(Claim(0)));
+            }
+        });
+        let mut q = staged.into_inner().unwrap();
+        if expected_sends == 1 || !live.below_dispatch {
+            assert!(!q.replace(changed));
+        }
+        q.ask(Reply(0));
+        q.ask(Reply(0));
+        let observed = q.finish();
+        let mut audit = Log::default();
+        for &(s, e) in &observed {
+            audit.record(s, e).unwrap();
+        }
+        let count = |op, result| {
+            observed
+                .iter()
+                .filter(|&&(s, e)| s == Stamp(1, op) && e == result)
+                .count()
+        };
+        assert_eq!(count(Claim(0), Accepted), expected_sends);
+        assert_eq!(count(Forward(0), Accepted), expected_sends);
+        assert_eq!(count(Reply(0), Local(Cause::PolicyDenied)), local);
+        // The queue's own history cannot know the bytes. Check the
+        // externally offered version separately from the ordering oracle.
+        let wrong_payload = live.buffer != initial.buffer && count(Forward(0), Accepted) > 0;
+        assert_eq!(wrong_payload, stale);
     }
 }
