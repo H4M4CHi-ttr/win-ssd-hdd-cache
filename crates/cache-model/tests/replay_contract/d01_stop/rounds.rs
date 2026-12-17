@@ -5,6 +5,7 @@ use Action::{Admit, CancelIo, Publish, Reserve, Revoke, Send, Terminal, Withdraw
 use Command::*;
 
 mod control;
+mod dsm;
 mod history;
 mod race;
 use control::{Fault, Machine};

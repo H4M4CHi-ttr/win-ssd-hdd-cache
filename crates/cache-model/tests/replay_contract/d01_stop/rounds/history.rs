@@ -134,7 +134,7 @@ impl Log {
             Clear(i) => self.reasons().take(2).any(|r| r == i) && !self.did(op),
             Exit => !self.lost(),
             Reconnect => self.lost(),
-            Interrupt(i, Cause::Cancel | Cause::Deadline) => available(i),
+            Interrupt(i, Cause::Cancel | Cause::Deadline | Cause::PolicyDenied) => available(i),
             Interrupt(..) => false,
             Claim(i) => barrier && before(i) && available(i),
             Forward(i) => self.did(Claim(i)) && !self.did(op),

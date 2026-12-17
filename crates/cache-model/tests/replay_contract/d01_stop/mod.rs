@@ -34,6 +34,7 @@ enum Cause {
     CacheFault,
     NoCapacity,
     SyncFailed,
+    PolicyDenied,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

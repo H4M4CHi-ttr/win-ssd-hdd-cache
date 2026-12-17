@@ -244,7 +244,7 @@ impl Machine {
                 let no_cycle = self.fault != Fault::WaitForSuffix || index + 1 == self.pairs.len();
                 let p = &mut self.pairs[index];
                 match op {
-                    Interrupt(_, c @ (Cause::Cancel | Cause::Deadline))
+                    Interrupt(_, c @ (Cause::Cancel | Cause::Deadline | Cause::PolicyDenied))
                         if p.change == Change::Held =>
                     {
                         p.change = Change::LocalOnly(c)
