@@ -12,7 +12,7 @@ const build = () => read('experiments/stack-trace/probe/tools/build.ps1');
 const output = (suite,names) => names.map(n=>'P04_CASE_PASS '+n).join('\n')+`\nP04_SUITE_PASS suite=${suite} cases=${names.length}\n`;
 
 test('all three suites require their independently named fixed schedules',()=>{
-  assert.equal(requiredCases.wire.length,7); assert.equal(requiredCases.recorder.length,15); assert.equal(requiredCases.driver.length,50);
+  assert.equal(requiredCases.wire.length,7); assert.equal(requiredCases.recorder.length,15); assert.equal(requiredCases.driver.length,52);
   for(const [suite,names] of Object.entries(requiredCases)) assert.equal(verifySuite(suite,output(suite,names)),names.length);
 });
 test('a self-consistent smaller suite cannot omit a mandatory case',()=>{
