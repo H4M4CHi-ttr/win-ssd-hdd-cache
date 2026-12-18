@@ -1,10 +1,35 @@
 # Only synthetic values. The collection functions are never called.
 $ErrorActionPreference='Stop'
 $source=Join-Path $PSScriptRoot 'read-pair-inventory.ps1'
-. $source
 
 function Confirm-Result([bool]$ok,[string]$label) {
     if (!$ok) {throw "pair inventory fixture failed ($label)"}
+}
+$tokens=$null;$parserErrors=$null
+$tree=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$parserErrors)
+Confirm-Result (!$parserErrors.Count -and !@($tree.EndBlock.Statements|Where-Object {
+    $_ -isnot [Management.Automation.Language.FunctionDefinitionAst]
+}).Count) 'definitions only'
+$commands=@($tree.FindAll({param($v)$v -is [Management.Automation.Language.CommandAst]},$true))
+foreach($call in $commands) {
+    $name=$call.GetCommandName()
+    Confirm-Result ($name -in 'Select-Object','Sort-Object','Where-Object','ForEach-Object','ConvertTo-Json',
+        'Resolve-D01PairInventory','Get-D01InventoryView','Get-D01RecheckedDisk','Get-D01ParentEvidence',
+        'Get-D01CounterHolds','Test-D01PrivateReaders','Confirm-D01InventoryDirectory',
+        'Get-CimInstance','Get-Disk','Get-Partition','Get-PhysicalDisk','Get-PnpDevice','Get-PnpDeviceProperty',
+        'Get-StoragePool','Get-BitLockerVolume','Get-StorageReliabilityCounter','Get-ItemProperty','Get-Item',
+        'Get-Acl','Get-FileHash','Join-Path') 'review every command and exclude native helpers'
+}
+
+# Load only the three in-memory predicates. No collection or export
+# function is defined in the test runspace, even on the Windows CI host.
+foreach($required in 'Resolve-D01PairInventory','Get-D01CounterHolds','Test-D01PrivateReaders'){
+    $one=@($tree.EndBlock.Statements | Where-Object Name -ceq $required)
+    Confirm-Result ($one.Count -eq 1) 'exactly one predicate'
+    foreach($call in $one[0].FindAll({param($n)$n -is [Management.Automation.Language.CommandAst]},$true)){
+        Confirm-Result ($call.GetCommandName() -in 'Select-Object','Sort-Object','Where-Object','ForEach-Object') 'pure predicate'
+    }
+    . ([scriptblock]::Create($one[0].Extent.Text))
 }
 function New-TestView {
     $h=[pscustomobject]@{Number=2;Model='ST3500413AS';SerialNumber='H001';UniqueId='uid-h';BusType='SATA';Size=[long]500107862016;FirmwareVersion='test-a';
@@ -86,19 +111,4 @@ Confirm-Result (!(Test-D01PrivateReaders 'S-1-5-18' $self $local)) 'unexpected o
 Confirm-Result (!(Test-D01PrivateReaders $self $self @())) 'missing permissions'
 Confirm-Result (!(Test-D01PrivateReaders $self $self ($local+@(New-SampleAccessRule 'S-1-1-0')))) 'world access'
 Confirm-Result (!(Test-D01PrivateReaders $self $self ($local+@(New-SampleAccessRule 'S-1-5-32-545')))) 'other users'
-$tokens=$null;$parserErrors=$null
-$tree=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$parserErrors)
-Confirm-Result (!$parserErrors.Count -and !@($tree.EndBlock.Statements|Where-Object {
-    $_ -isnot [Management.Automation.Language.FunctionDefinitionAst]
-}).Count) 'definitions only'
-$commands=@($tree.FindAll({param($v)$v -is [Management.Automation.Language.CommandAst]},$true))
-foreach($call in $commands) {
-    $name=$call.GetCommandName()
-    Confirm-Result ($name -in 'Select-Object','Sort-Object','Where-Object','ForEach-Object','ConvertTo-Json',
-        'Resolve-D01PairInventory','Get-D01InventoryView','Get-D01RecheckedDisk','Get-D01ParentEvidence',
-        'Get-D01CounterHolds','Test-D01PrivateReaders','Confirm-D01InventoryDirectory',
-        'Get-CimInstance','Get-Disk','Get-Partition','Get-PhysicalDisk','Get-PnpDevice','Get-PnpDeviceProperty',
-        'Get-StoragePool','Get-BitLockerVolume','Get-StorageReliabilityCounter','Get-ItemProperty','Get-Item',
-        'Get-Acl','Get-FileHash','Join-Path') 'review every command and exclude native helpers'
-}
 'PAIR_SCOPE_SYNTHETIC_ONLY private ACL, no commands at import, no native command-line identifiers.'
