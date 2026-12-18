@@ -452,35 +452,48 @@ fn losing_one_alias_cannot_be_hidden_and_a_separate_child_need_not_cost_parent_r
     };
     let needs_parent_read = |b| raw_open(b, Read);
     let optional = |_| true;
-    let combined = |disk: &[Facts], child: &[Facts]| {
-        if disk.len() != 2 || child.len() != 1 {
-            return None;
-        }
-        let a = common(disk, needs_parent_read);
-        let b = common(child, optional);
+    use super::open_observation::{Route, fixture_routes, match_routes};
+    let scope = super::Subject::Hdd;
+    let [numbered, interface, child] = fixture_routes(scope);
+    let combined = |rows: &[(Route, Facts)]| {
+        let [one, two, partition] = match_routes(scope, rows)?;
+        let a = common(&[one, two], needs_parent_read);
+        let b = common(&[partition], optional);
         (a != StayOff && b != StayOff).then_some([a, b])
     };
+    let a = (numbered, all);
+    let b = (interface, r);
+    let c = (child, unknown);
+    assert_eq!(combined(&[a, b, c]), Some([RejectWritable, RejectAllRaw]));
     assert_eq!(
-        combined(&[all, r], &[unknown]),
+        combined(&[(numbered, r), (interface, all), c]),
         Some([RejectWritable, RejectAllRaw])
     );
+    assert_eq!(combined(&[c, b, a]), Some([RejectWritable, RejectAllRaw]));
+    assert_eq!(combined(&[a, (interface, unknown), (child, all)]), None);
+    assert_eq!(combined(&[a, b, (child, open_bypasses)]), None);
+    assert_eq!(combined(&[a, b]), None);
+    assert_eq!(combined(&[a, (child, r)]), None);
+    assert_eq!(combined(&[a, b, b, (child, r)]), None);
     assert_eq!(
-        combined(&[r, all], &[unknown]),
-        Some([RejectWritable, RejectAllRaw])
+        combined(&[
+            a,
+            b,
+            (
+                child,
+                Facts {
+                    ordinary_and_mount_preserved: false,
+                    ..unknown
+                }
+            )
+        ]),
+        None
     );
-    assert_eq!(combined(&[all, unknown], &[all]), None);
-    assert_eq!(combined(&[all, r], &[open_bypasses]), None);
-    assert_eq!(combined(&[all, r], &[]), None);
-    assert_eq!(combined(&[all], &[r]), None);
-    assert_eq!(combined(&[all, r, r], &[r]), None);
+    // Missing the second parent name or the partition cannot be repaired
+    // by repeating another name, even with a plausible scope and count.
+    assert_eq!(combined(&[(numbered, r), (numbered, all), c]), None);
     assert_eq!(
-        combined(
-            &[all, r],
-            &[Facts {
-                ordinary_and_mount_preserved: false,
-                ..unknown
-            }]
-        ),
+        combined(&[(numbered, r), (interface, all), (interface, unknown)]),
         None
     );
     // Disjoint certificates cannot be pieced together across aliases.
