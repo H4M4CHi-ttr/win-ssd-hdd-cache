@@ -32,24 +32,45 @@ typedef struct {
 _Static_assert(sizeof(Guard)==40 && offsetof(Guard,status)==20,"hold event v2");
 #endif
 static unsigned seen,bad;
+#ifdef D01_LAB_PAIR_READER
+#ifndef D01_LAB_EXTEND
+#error Pair reader is only defined for the extension roles
+#endif
+static const GUID lower={0x49c0b2d8,0x64e8,0x4868,{0x86,0x23,0x4c,0x67,0x28,0x4a,0x12,0x1d}};
+static ULONG buffers;
+static ULONG WINAPI delivered(PEVENT_TRACE_LOGFILEW log)
+{
+    (void)log;
+    ++buffers;
+    return TRUE;
+}
+#endif
 static void WINAPI consume(PEVENT_RECORD r)
 {
     const EVENT_DESCRIPTOR *d=&r->EventHeader.EventDescriptor;
+#ifdef D01_LAB_PAIR_READER
+    const int below=!memcmp(&r->EventHeader.ProviderId,&lower,sizeof(lower));
+    if(below || !memcmp(&r->EventHeader.ProviderId,&veto,sizeof(veto))){
+        if((below ? d->Id!=5 : (d->Id!=4 && d->Id!=6)) ||
+#else
     if(!memcmp(&r->EventHeader.ProviderId,&veto,sizeof(veto))){
-        Guard g;
-        if(d->Id!=GuardId || d->Version!=GuardVersion || d->Opcode || d->Task || d->Channel ||
+        if(d->Id!=GuardId ||
+#endif
+           d->Version!=GuardVersion || d->Opcode || d->Task || d->Channel ||
            d->Level!=4 || (d->Keyword & 0x0000ffffffffffffULL)!=1 ||
-           !r->UserData || r->UserDataLength!=sizeof(g) || seen>=4096 ||
+           !r->UserData || r->UserDataLength!=sizeof(Guard) || seen>=4096 ||
            r->EventHeader.TimeStamp.QuadPart<=0){bad=1;return;}
+        Guard g;
         memcpy(&g,r->UserData,sizeof(g));
 #ifdef D01_LAB_EXTEND
         if (!g.seq || g.seq>1025 || !g.kind || g.kind>6 || g.lost || g.minor>255 ||
-            (g.declared && (g.kind!=4 || g.code!=0x900f0))) { bad=1;return; }
+            (g.declared && (g.kind!=(d->Id==4?4u:3u) || g.code!=0x900f0)) ||
+            (d->Id!=4 && g.kind==4)) { bad=1;return; }
         ++seen;
-        printf("{\"id\":4,\"version\":1,\"size\":32,\"seq\":%llu,\"kind\":%u,"
+        printf("{\"id\":%u,\"version\":1,\"size\":32,\"seq\":%llu,\"kind\":%u,"
                "\"minor\":%u,\"code\":%u,\"status\":%u,\"lost\":%u,\"declared\":%u,"
                "\"tick\":%llu,\"pid\":%lu,\"tid\":%lu}\n",
-               g.seq,g.kind,g.minor,g.code,g.status,g.lost,g.declared,
+               (unsigned)d->Id,g.seq,g.kind,g.minor,g.code,g.status,g.lost,g.declared,
                (uint64_t)r->EventHeader.TimeStamp.QuadPart,r->EventHeader.ProcessId,r->EventHeader.ThreadId);
 #else
         if(g.seq==0 || g.seq>1025 || !g.kind || g.kind>15 || !g.cookie || g.cookie>0xffffff || g.reserved || g.lost || g.minor>255){bad=1;return;}
@@ -82,6 +103,10 @@ static int vectors(const wchar_t *name,int isGuard)
     r.EventHeader.ProviderId=isGuard?veto:provider;
     r.EventHeader.EventDescriptor=(EVENT_DESCRIPTOR){2,1,0,4,0,0,1};
     if(isGuard){r.EventHeader.EventDescriptor.Id=GuardId;r.EventHeader.EventDescriptor.Version=GuardVersion;}
+#ifdef D01_LAB_PAIR_READER
+    if(isGuard==5){r.EventHeader.ProviderId=lower;r.EventHeader.EventDescriptor.Id=5;}
+    if(isGuard==6)r.EventHeader.EventDescriptor.Id=6;
+#endif
     r.EventHeader.TimeStamp.QuadPart=1;
     r.UserData=v;
     size_t n=0;
@@ -96,12 +121,19 @@ static int vectors(const wchar_t *name,int isGuard)
 }
 int wmain(int argc,wchar_t **argv)
 {
+#ifdef D01_LAB_PAIR_READER
+    if(argc==3 && !wcscmp(argv[1],L"--lower-vectors"))return vectors(argv[2],5);
+    if(argc==3 && !wcscmp(argv[1],L"--pass-vectors"))return vectors(argv[2],6);
+#endif
     if(argc==3 && !wcscmp(argv[1],L"--host-vectors"))return vectors(argv[2],0);
     if(argc==3 && !wcscmp(argv[1],L"--veto-vectors"))return vectors(argv[2],1);
     if(argc!=2)return 2;
     DWORD attr=GetFileAttributesW(argv[1]);
     if (attr==INVALID_FILE_ATTRIBUTES || (attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))) return 2;
     EVENT_TRACE_LOGFILEW log={0};log.LogFileName=argv[1];log.ProcessTraceMode=PROCESS_TRACE_MODE_EVENT_RECORD|PROCESS_TRACE_MODE_RAW_TIMESTAMP;
+#ifdef D01_LAB_PAIR_READER
+    log.BufferCallback=delivered;
+#endif
     log.EventRecordCallback=consume;TRACEHANDLE handle=OpenTraceW(&log);
     if(handle==INVALID_PROCESSTRACE_HANDLE)return 3;
     if((log.LogfileHeader.ReservedFlags&3)!=1 || log.LogfileHeader.PerfFreq.QuadPart<=0){
@@ -112,5 +144,13 @@ int wmain(int argc,wchar_t **argv)
     fprintf(stderr,"process=%lu close=%lu eventsLost=%lu buffersLost=%lu seen=%u bad=%u\n",
             rc,closed,log.LogfileHeader.EventsLost,log.LogfileHeader.BuffersLost,seen,bad);
     if(rc || closed || log.LogfileHeader.EventsLost || log.LogfileHeader.BuffersLost || bad)return 4;
+#ifdef D01_LAB_PAIR_READER
+    /* No seal on truncation, trace loss or failure. Never emitted by vectors. */
+    if(!buffers || buffers!=log.LogfileHeader.BuffersWritten || log.LogfileHeader.PointerSize!=8 ||
+        !(log.LogfileHeader.LogFileMode&EVENT_TRACE_FILE_MODE_SEQUENTIAL) ||
+        (log.LogfileHeader.LogFileMode&(EVENT_TRACE_FILE_MODE_CIRCULAR|EVENT_TRACE_FILE_MODE_NEWFILE|EVENT_TRACE_FILE_MODE_APPEND)))return 4;
+    if(printf("{\"seal\":1,\"seen\":%u,\"buffers\":%lu}\n",seen,buffers)<0 ||
+        fflush(stdout) || ferror(stdout))return 4;
+#endif
     return seen?0:5;
 }

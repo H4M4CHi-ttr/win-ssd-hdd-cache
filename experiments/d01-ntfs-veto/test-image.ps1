@@ -44,6 +44,17 @@ try{
  $name='p04-iscsi-lab.sys'
  $sys='\Device\Mock\p04-iscsi-lab.sys'
  Invoke-Sample 'other approved image' $good $true
+ $name='D01Witness.sys'
+ $sys='\Device\Mock\D01Witness.sys'
+ $witness=$evt.Replace('D01Veto.sys',$name)
+ $both=$good.Replace('</Events>',$evt+$witness+'</Events>')
+ Invoke-Sample 'paired lower observer' $both $true
+ Invoke-Sample 'no lower load' $good $false
+ Invoke-Sample 'duplicate lower load' ($both.Replace($witness,$witness+$witness)) $false
+ Invoke-Sample 'wrong lower path' ($both.Replace($sys,'\Device\Other\D01Witness.sys')) $false
+ $name='D01Veto.sys'
+ $sys='\Device\Mock\D01Veto.sys'
+ Invoke-Sample 'paired upper veto' $both $true
  $large=[IO.File]::Open($path,'Open','Write','None')
  try{$large.SetLength(24MB+1)}finally{$large.Dispose()}
  $closed=$false

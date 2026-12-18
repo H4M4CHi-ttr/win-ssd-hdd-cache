@@ -33,7 +33,7 @@ public sealed class TrialImageRead {
   return Eq(key,"EventsLost")||Eq(key,"BuffersLost")||Eq(key,"LogBuffersLost")||Eq(key,"RealTimeBuffersLost");
  }
  public static TrialImageRead Inspect(string path,string filename){
-  Need(Eq(filename,"D01Veto.sys") || Eq(filename,"p04-iscsi-lab.sys"));
+  Need(Eq(filename,"D01Veto.sys") || Eq(filename,"D01Witness.sys") || Eq(filename,"p04-iscsi-lab.sys"));
   var cfg=new System.Xml.XmlReaderSettings();
   cfg.DtdProcessing=System.Xml.DtdProcessing.Prohibit;cfg.XmlResolver=null;
   cfg.MaxCharactersInDocument=24L*1024*1024;cfg.IgnoreWhitespace=true;
