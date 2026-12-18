@@ -11,6 +11,9 @@ mod direct_open;
 #[path = "d01_open/topology.rs"]
 mod topology;
 
+#[path = "d01_open/parent.rs"]
+mod parent;
+
 use cache_capture_core::{Operation, Submission};
 use cache_probe_core::{Command, MAX_ARCHIVE_BYTES, Record, audit_archive, decode_archive};
 use cache_types::range::{ByteRange, LineSize, checked_range, line_span};
@@ -499,7 +502,9 @@ fn compare_input(reader: impl Read, size: &std::ffi::OsStr) -> Result<Value, &'s
 
 fn run() -> Result<(), &'static str> {
     let args = std::env::args_os().skip(1).take(11).collect::<Vec<_>>();
-    let report = if matches!(args.as_slice(), [flag] if flag=="--open-topology") {
+    let report = if matches!(args.as_slice(), [flag] if flag=="--parent-create") {
+        parent::inspect(io::stdin().lock())?
+    } else if matches!(args.as_slice(), [flag] if flag=="--open-topology") {
         topology::inspect(io::stdin().lock())?
     } else if matches!(args.as_slice(), [flag] if flag=="--open-issuer") {
         direct_open::issuer(io::stdin().lock())?

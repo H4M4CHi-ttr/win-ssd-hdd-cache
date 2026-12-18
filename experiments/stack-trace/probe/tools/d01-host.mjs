@@ -28,6 +28,8 @@ function succeeded(row) {
 }
 
 export function verifyD01Run(rows) {
+  const parent=readFileSync(path.join(experiments,'d01-direct-open/parent-fixture.hex'),'ascii').replaceAll('\r\n','\n');
+  if (!/^[0-9a-f]{320}\n$/.test(parent)) throw new Error('D01_PARENT_RECEIPT');
   const owner=readFileSync(path.join(experiments,'stack-trace/host/dsm_owner.txt'),'utf8').replaceAll('\r\n','\n');
   if (createHash('sha256').update(owner).digest('hex')!=='72c2135e191679d9514bd21d43f2eec4cbb7fd69a5c00a838097de92515a5840') {
     throw new Error('D01_OWNER_RECEIPT');
@@ -39,7 +41,8 @@ export function verifyD01Run(rows) {
     'D01 pass: unprotected extension and loss held',
     'D01 lower: independent passive receipt and loss held', owner.slice(0,-1),
     'D01 DSM range: bounded private projection, no transfer authority',
-    ...[4,6,5].map(id=>'D01 unload '+id+': seven edges, failed write marked lost')];
+    ...[4,6,5].map(id=>'D01 unload '+id+': seven edges, failed write marked lost'),
+    parent.slice(0,-1)];
   if (rows.length !== expected.length) throw new Error('D01_HOST_COUNT');
   for (const [i, text] of expected.entries()) {
     const r = rows[i];
@@ -47,7 +50,7 @@ export function verifyD01Run(rows) {
       throw new Error('D01_HOST_RESULT '+i);
     }
   }
-  return 'D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 topology=1 extend=3 owner=7 ranges=1 unload=3';
+  return 'D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 topology=1 extend=3 owner=7 ranges=1 unload=3 parent=1';
 }
 
 function run(kit) {
@@ -144,6 +147,10 @@ function run(kit) {
       const check=compile('unload-'+role,'d01-ntfs-veto/host_unload.c',ddi('d01-ntfs-veto'));
       results.push(invoke(check,[],10000));
     }
+    const parent=compile('parent','d01-direct-open/parent-window-test.cpp',[
+      ...actorHeaders,[experiments,'d01-direct-open/parent-window.hpp'],
+    ]);
+    results.push(invoke(parent,[],10000));
     const proof=verifyD01Run(results);
     for (const row of results) process.stdout.write(row.stdout);
     return proof;
