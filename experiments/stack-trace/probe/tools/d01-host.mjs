@@ -28,7 +28,13 @@ function succeeded(row) {
 }
 
 export function verifyD01Run(rows) {
-  const expected = [veto.join('\n'), ...Array.from({length:33}, (_,i) => 'ok '+i), shapes.join('\n')];
+  const owner=readFileSync(path.join(experiments,'stack-trace/host/dsm_owner.txt'),'utf8').replaceAll('\r\n','\n');
+  if (createHash('sha256').update(owner).digest('hex')!=='72c2135e191679d9514bd21d43f2eec4cbb7fd69a5c00a838097de92515a5840') {
+    throw new Error('D01_OWNER_RECEIPT');
+  }
+  const expected = [veto.join('\n'), ...Array.from({length:33}, (_,i) => 'ok '+i), shapes.join('\n'),
+    'D01_ISSUER_PASS', 'D01_VIEW_VERIFIED',
+    'D01 EXTEND: registered pre-op, six extension denials, mount/verify/query pass, both losses held', owner.slice(0,-1)];
   if (rows.length !== expected.length) throw new Error('D01_HOST_COUNT');
   for (const [i, text] of expected.entries()) {
     const r = rows[i];
@@ -36,7 +42,7 @@ export function verifyD01Run(rows) {
       throw new Error('D01_HOST_RESULT '+i);
     }
   }
-  return 'D01_HOST_PASS veto=6 hold=33 sdk=13';
+  return 'D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 extend=1 owner=7';
 }
 
 function run(kit) {
@@ -61,8 +67,13 @@ function run(kit) {
     const obj = path.join(scratch,name+'.obj');
     generated.push(exe,obj);
     const input = path.join(experiments,source);
-    const flags = ['/nologo','/TC','/std:c17','/MT','/O2','/GS','/W4','/WX','/showIncludes'];
-    if (name !== 'sdk') {
+    const cpp=source.endsWith('.cpp');
+    const flags = ['/nologo','/MT','/O2','/GS','/W4','/WX','/showIncludes','/utf-8'];
+    if(cpp)flags.push('/TP','/std:c++20','/EHsc','/permissive-','/DUNICODE','/D_UNICODE',
+      '/D_WIN32_WINNT=0x0A00','/DNTDDI_VERSION=0x0A00000C');
+    else flags.push('/TC','/std:c17');
+    if(name==='extend')flags.push('/DD01_LAB_EXTEND');
+    if (!cpp && name !== 'sdk') {
       flags.push('/D_AMD64_', '/DAMD64', '/D_WIN32_WINNT=0x0A00', '/DNTDDI_VERSION=0x0A00000C',
         '/D_CRT_SECURE_NO_WARNINGS','/I'+path.join(include,'km'));
     }
@@ -89,6 +100,20 @@ function run(kit) {
     for (let i=0;i<=32;i++) results.push(invoke(holdExe,[String(i)],10000));
     const sdkExe=compile('sdk','stack-trace/host/dsm_trim_sdk.c',[[include,'shared/ntddstor.h']]);
     results.push(invoke(sdkExe,[],10000));
+    // Only deterministic in-memory fixtures. No laboratory executable.
+    const actorHeaders=['records.hpp','issue.hpp','test-actor.hpp'].map(k=>[experiments,'d01-direct-open/'+k]);
+    const actor=compile('actor','d01-direct-open/issue-test.cpp',actorHeaders);
+    const view=compile('view','d01-direct-open/view-test.cpp',[
+      ...actorHeaders,[experiments,'d01-direct-open/view.hpp'],[include,'shared/evntrace.h'],[include,'um/evntcons.h'],
+    ]);
+    results.push(invoke(actor,[],10000),invoke(view,[],10000));
+    const extend=compile('extend','d01-ntfs-veto/host_extend_test.c',[
+      ...ddi('d01-ntfs-veto'),[include,'shared/ntdddisk.h'],
+    ]);
+    const owner=compile('owner','stack-trace/host/dsm_owner.c',[
+      [include,'km/ntddk.h'],[include,'shared/ntddstor.h'],
+    ]);
+    results.push(invoke(extend,[],10000),invoke(owner,[],10000));
     const proof=verifyD01Run(results);
     for (const row of results) process.stdout.write(row.stdout);
     return proof;

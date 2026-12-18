@@ -45,6 +45,7 @@ test('D01 runs only the named offline checks, with evidence of nonempty executio
   const w=workflow();
   for(const event of ['pull_request','push']) {
     assert.ok(w.on[event].paths.includes('experiments/d01-ntfs-veto/**'));
+    assert.ok(w.on[event].paths.includes('experiments/d01-direct-open/**'));
   }
   const step = (job,name) => {
     const found=w.jobs[job].steps.filter(s=>s.name===name);
@@ -55,7 +56,7 @@ test('D01 runs only the named offline checks, with evidence of nonempty executio
   const linux=step('host-linux','D01 offline receipt tests');
   assert.match(linux,/^set -euo pipefail\n/);
   assert.ok(linux.includes('for suite in d01-ntfs-veto/test_pending d01-ntfs-veto/test_hold_evidence '+
-    'd01-ntfs-veto/test_bypass_query stack-trace/probe/tools/test_disk_model_scope; do'));
+    'd01-ntfs-veto/test_extend_evidence d01-ntfs-veto/test_bypass_query stack-trace/probe/tools/test_disk_model_scope; do'));
   assert.match(linux,/python3 -I -B "experiments\/\$suite\.py"/);
   assert.ok(linux.includes('Ran [1-9][0-9]* tests?'));
   assert.doesNotMatch(linux,/--query|--flush|--two|\|\|/);
@@ -151,19 +152,22 @@ test('TAP proof requires complete unique nonzero all-pass summary',async()=>{
   for(const bad of ['',pass.replace('# pass 1','# pass 0'),pass.replace('# skipped 0','# skipped 1'),pass+'# tests 1\n',pass.replace('# todo 0',''),pass.replace('ok 1 - example','not ok 1 - example')]) assert.throws(()=>verifyTapProof(bad));
 });
 
-test('the three user-mode WDK/SDK fixtures run after kit validation and before native linking',()=>{
+test('the named user-mode WDK/SDK fixtures run after kit validation and before native linking',()=>{
   const b=build();
   const call="Invoke-Recorded 'node' @('tools/d01-host.mjs', '--kit', $kit) 'd01-host-receipts.txt'";
   const i=b.indexOf(call);
   assert.ok(i>b.indexOf('P04_KIT_COLLISION') && i<b.indexOf('$kernelCompilerArguments ='));
   assert.equal(i,b.lastIndexOf(call));
-  assert.match(b,/D01_HOST_PASS veto=6 hold=33 sdk=13/);
+  assert.match(b,/D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 extend=1 owner=7/);
   assert.match(b,/throw 'D01_HOST_RECEIPT_MISSING'/);
   const runner=read('experiments/stack-trace/probe/tools/d01-host.mjs');
-  for(const source of ['d01-ntfs-veto/host_test.c','d01-ntfs-veto/hold-v2/host_test.c','stack-trace/host/dsm_trim_sdk.c']) {
+  for(const source of ['d01-ntfs-veto/host_test.c','d01-ntfs-veto/hold-v2/host_test.c','stack-trace/host/dsm_trim_sdk.c',
+    'd01-direct-open/issue-test.cpp','d01-direct-open/view-test.cpp','d01-ntfs-veto/host_extend_test.c','stack-trace/host/dsm_owner.c']) {
     assert.ok(runner.includes(source), source);
   }
   assert.doesNotMatch(runner,/\.sys\b|\.inf\b|\/kernel\b|pnputil|pending\.c|\.\/collect|CreateFile|DeviceIoControl|shell:\s*true|\/DNDEBUG/i);
+  assert.doesNotMatch(runner,/open-guest|one-lab-window|source_owner\.c|--watch|--experimental-live|\.ps1\b|StartTrace|export\.cpp|check_source_owner/);
+  assert.ok(runner.includes('/DD01_LAB_EXTEND'));
   assert.ok(runner.includes('timeout:'));
 });
 
@@ -176,8 +180,11 @@ test('D01 receipt requires exact named output for each invocation, including 0 a
   const names = ['data','disk-start','512-only','last-block','past-end','two-data','second-at-end',
     'no-file','bypass-rzat','whole','whole-list','no-range','short-table'];
   const sdk=names.map((n,i)=>n+' sdk='+Number(i<10)).join('\n')+'\n';
-  const rows=[ok(messages.join('\r\n')+'\r\n'),...Array.from({length:33},(_,i)=>ok('ok '+i+'\n')),ok(sdk)];
-  assert.equal(verifyD01Run(rows),'D01_HOST_PASS veto=6 hold=33 sdk=13');
+  const extension='D01 EXTEND: registered pre-op, six extension denials, mount/verify/query pass, both losses held\n';
+  const owner=read('experiments/stack-trace/host/dsm_owner.txt').replaceAll('\r\n','\n');
+  const rows=[ok(messages.join('\r\n')+'\r\n'),...Array.from({length:33},(_,i)=>ok('ok '+i+'\n')),ok(sdk),
+    ok('D01_ISSUER_PASS\n'),ok('D01_VIEW_VERIFIED\n'),ok(extension),ok(owner)];
+  assert.equal(verifyD01Run(rows),'D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 extend=1 owner=7');
   for(let i=0;i<rows.length;i++){
     const one=rows[i], change=to=>rows.map((r,j)=>i===j?to:r);
     assert.throws(()=>verifyD01Run(rows.filter((_,j)=>i!==j)));
@@ -188,7 +195,9 @@ test('D01 receipt requires exact named output for each invocation, including 0 a
   }
   assert.throws(()=>verifyD01Run([...rows,rows[1]]));
   assert.throws(()=>verifyD01Run(rows.map((r,i)=>i===3?rows[4]:r)));
-  assert.throws(()=>verifyD01Run([...rows.slice(0,-1),ok(sdk.replace('past-end sdk=1','past-end sdk=0'))]));
+  assert.throws(()=>verifyD01Run(rows.map(r=>r.stdout===sdk?ok(sdk.replace('past-end sdk=1','past-end sdk=0')):r)));
+  assert.throws(()=>verifyD01Run([...rows.slice(0,-1),ok(owner.replace('peer 2','peer 1'))]));
+  assert.throws(()=>verifyD01Run(rows.map(r=>r.stdout===extension?ok('D01_ISSUER_PASS\n'):r)));
 });
 
 test('the optimized D01 replay uses the same receipt on the two existing host jobs',()=>{
