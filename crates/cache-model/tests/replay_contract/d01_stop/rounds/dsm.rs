@@ -2,6 +2,8 @@
 //! No Windows API, P04 modification, kernel buffer or actual transfer.
 use cache_types::range::{ByteRange, checked_range};
 
+mod owner;
+
 const MANAGE: u32 = 0x002d_9404;
 const TRIM: u32 = 1;
 const ENTIRE: u32 = 1;

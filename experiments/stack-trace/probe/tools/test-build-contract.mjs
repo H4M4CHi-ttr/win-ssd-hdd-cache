@@ -216,6 +216,7 @@ test('a passing stale replay without a required D01 decision is not evidence for
   assert.ok(requiredD01.includes('d01_position::open_observation::prior_handling_preserves_identity_without_inventing_a_create_access_sample'));
   assert.ok(requiredD01.includes('d01_position::open_observation::both_the_open_and_the_query_must_settle_their_own_effects'));
   assert.ok(requiredD01.includes('d01_stop::windows_source::completed_source_and_returned_send_reference_are_independent'));
+  assert.ok(requiredD01.includes('d01_stop::rounds::dsm::owner::only_the_held_incarnation_and_bytes_may_reach_the_model_recipient'));
   assert.ok(requiredD01.includes('d01_stop::rounds::effects::each_sync_requires_its_own_prefix_even_after_a_partial_error'));
   assert.ok(requiredD01.includes('d01_stop::rounds::dsm::a_competing_claim_cannot_turn_a_stale_approval_into_a_transfer'));
   const report=names=>names.map(n=>'test '+n+' ... ok\r\n').join('')+
