@@ -264,10 +264,11 @@ struct Issuer:Handles {
         if(step==opened||step==queried||step==copied||step==closed||step==released)action.reset();
     }
     void go(const Binding b,GUID nonce) {
-        prepare(b);
+        const auto widths=prepare(b);
         lease.start(nonce);
         lease.verify();
-        check(std::fputs("D01_OPEN_READY\n",stdout)>=0&&!std::fflush(stdout),"ready signal");
+        check(std::printf("D01_OPEN_READY %u %u\n",widths.interface_bytes,widths.numbered_bytes)>0&&
+              !std::fflush(stdout),"ready signal");
         session=accept_begin(child,started,nonce);
         try{
             observe(*this,b);

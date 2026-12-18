@@ -70,6 +70,15 @@ void selector(){
         check(!matches_instance(13,digest)&&!identity.lookups,"changed full instance");
     }
 }
+void serial_shape(){
+    const std::string fixed="P04NTFS-LAB-01";
+    const std::string padded=std::string(22,' ')+fixed;
+    check(fixture_serial(fixed)&&fixture_serial(padded),"supported unit serial form");
+    for(const auto& invalid:{padded.substr(1)," "+padded,padded+" ",fixed+" ",std::string("\t")+padded.substr(1),
+                            fixed.substr(1),fixed+"X",fixed.substr(0,13)+"2",std::string(36,' ')}){
+        check(!fixture_serial(invalid),"other unit serial accepted");
+    }
+}
 void retirement(int failure,bool interrupt){
     directory={};
     directory.fail_at=failure;
@@ -88,6 +97,7 @@ void retirement(int failure,bool interrupt){
 }
 void test() {
     selector();
+    serial_shape();
     Handles h;
     h.guard.h=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     Unique source,copy;
@@ -108,7 +118,7 @@ void test() {
     retirement(0,true);
     check(directory.callback(nullptr,nullptr,CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL,nullptr,0)==ERROR_SUCCESS,
           "late callback uses process state only");
-    std::puts("D01_HANDLE_EVENT_ONLY fixed identity and reverse lookup, distinct same grant lifetime and mock notification retirement");
+    std::puts("D01_HANDLE_EVENT_ONLY serial forms, fixed node, distinct same grant lifetime and mock notification retirement");
 }
 }
 int main(){

@@ -31,7 +31,11 @@ class PipeRehearsal {
         return 5;
     }
     static int Agent(){
-        Console.WriteLine("D01_OPEN_READY");
+        if(File.Exists("bad.serial.width")){
+            Console.WriteLine("D01_OPEN_READY 36 15");
+            return Console.OpenStandardInput().ReadByte()<0?4:10;
+        }
+        Console.WriteLine("D01_OPEN_READY 36 14");
         var source=Console.OpenStandardInput();
         var go=ReadExact(source,240);
         Need(BitConverter.ToUInt64(go,208)!=0&&go[0]==87&&go[32]==7);
@@ -64,10 +68,18 @@ class PipeRehearsal {
             if(String.Join(" ",a)==P04BeginReceipt.Arguments)return Collector();
             Need(a.Length==0);
             var report=new Window();report.Measure("synthetic-only");
+            if(File.Exists("bad.serial.width")){
+                Need(report.Armed&&report.IssuerStarted&&!report.CollectorStarted&&!report.Complete&&
+                    report.StartQpc==0&&!report.Sent&&report.Phase=="actor"&&report.Error!=null&&
+                    report.InterfaceSerialBytes==0&&report.NumberedSerialBytes==0&&File.Exists("open.abort"));
+                Console.WriteLine("bad serial width held before collector launch");
+                return 0;
+            }
             bool hold=File.Exists("hold.on.seven");
             Console.WriteLine("{0} begin={1}, sent={2}, actor={3}, exit={4}, bytes={5}, complete={6}",
                 report.Phase,report.CleanBegin,report.Sent,report.IssuerExit,report.CollectorExit,report.StdoutBytes,report.Complete);
             Need(report.Armed&&report.CleanBegin&&report.Complete!=hold);
+            Need(report.InterfaceSerialBytes==36&&report.NumberedSerialBytes==14);
             Need(report.Sent!=hold);
             if(Directory.Exists("open.abort"))Need(report.NotificationError!=null);
             Need(report.CollectorExit==4&&report.ErrorComplete&&report.CopyComplete&&report.StdoutBytes==new FileInfo("marker-test.bin").Length);

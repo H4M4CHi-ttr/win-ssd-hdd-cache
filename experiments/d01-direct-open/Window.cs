@@ -14,6 +14,8 @@ namespace D01Open {
         public int? WatchExit, IssuerExit, CollectorExit;
         public bool Armed, CleanBegin, Sent, Complete, CopyComplete, ErrorComplete;
         public bool IssuerStarted, CollectorStarted, TraceStopped;
+        // Exact descriptor field lengths on read-only prechecks, never identifier bytes.
+        public int InterfaceSerialBytes, NumberedSerialBytes;
         public long StartQpc, EndQpc, StdoutBytes;
         public string Phase = "initial";
         public string Error, NotificationError;
@@ -30,6 +32,11 @@ namespace D01Open {
 #endif
         private static void Need(bool ok,string error){
             if(!ok)throw new InvalidOperationException(error);
+        }
+        private static int Width(string token){
+            if(token=="14")return 14;
+            if(token=="36")return 36;
+            throw new InvalidOperationException("unrecognized serial width");
         }
         private static string Location(string name){return Path.Combine(Home,name);}
         private static void Save(string name,byte[] bytes){
@@ -111,7 +118,13 @@ namespace D01Open {
                 actor=Start(Program,Run,true);IssuerStarted=true;
                 ae=actor.StandardError.ReadToEndAsync();
                 var ready=actor.StandardOutput.ReadLineAsync();
-                Need(ready.Wait(5000)&&ready.Result=="D01_OPEN_READY"&&!watch.HasExited&&!actor.HasExited,"no ready");
+                Need(ready.Wait(5000)&&ready.Result!=null,"no ready");
+                var fields=ready.Result.Split(' ');
+                Need(fields.Length==3&&fields[0]=="D01_OPEN_READY","invalid ready");
+                int first=Width(fields[1]),second=Width(fields[2]);
+                Need(!watch.HasExited&&!actor.HasExited,"issuer retired before collection");
+                InterfaceSerialBytes=first;
+                NumberedSerialBytes=second;
                 Phase="collector";
                 StartQpc=Stopwatch.GetTimestamp();
                 var age=Stopwatch.StartNew();

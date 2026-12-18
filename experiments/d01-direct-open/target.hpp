@@ -178,6 +178,16 @@ inline std::wstring current_link(){
     return path;
 }
 
+// The fixed LU's VPD page 80 right-aligns the unit serial in a 36-byte
+// field. Do not trim arbitrary whitespace, suffixes or partial prefixes.
+inline bool fixture_serial(std::string_view field) {
+    constexpr std::string_view fixed="P04NTFS-LAB-01";
+    static_assert(fixed.size()==14);
+    return field==fixed||(field.size()==36&&field.substr(22)==fixed&&
+           field.find_first_not_of(' ')==22);
+}
+struct SerialWidths { unsigned interface_bytes{},numbered_bytes{}; };
+
 class Handles {
 public:
     using Owned=Unique;
@@ -238,7 +248,7 @@ public:
             throw std::runtime_error("scope number unconfirmed");
         }
     }
-    void verify_parent(Binding scope,Route role,const Owned& parent,bool after)const{
+    unsigned verify_parent(Binding scope,Route role,const Owned& parent,bool after)const{
         check_number(scope,role,parent,after);
         GET_LENGTH_INFORMATION len{};DWORD n{};
         check(DeviceIoControl(parent.h,IOCTL_DISK_GET_LENGTH_INFO,nullptr,0,&len,sizeof(len),&n,nullptr)
@@ -250,22 +260,40 @@ public:
           &&n>=sizeof(STORAGE_DEVICE_DESCRIPTOR)&&n<=sizeof(buf),"guard response");
         STORAGE_DEVICE_DESCRIPTOR desc{};std::memcpy(&desc,buf,sizeof(desc));
         check(desc.BusType==BusTypeiScsi&&desc.Size<=n&&desc.Size>=sizeof(desc),"guard bus");
-        auto field=[&](DWORD offset,std::string_view expected){
-            check(offset>=offsetof(STORAGE_DEVICE_DESCRIPTOR,RawDeviceProperties)&&offset<desc.Size,"descriptor offset");
+        auto reject=[&](const char* field,const char* reason,std::string_view raw={}){
+            size_t left=0,right=0;
+            while(left<raw.size()&&raw[left]==' ')++left;
+            while(right<raw.size()&&raw[raw.size()-1-right]==' ')++right;
+            std::fprintf(stderr,"D01_DESCRIPTOR phase=%s role=%u field=%s reason=%s bytes=%zu left_spaces=%zu right_spaces=%zu\n",
+                after?"after":"before",static_cast<unsigned>(role),field,reason,raw.size(),left,right);
+            throw std::runtime_error("descriptor mismatch");
+        };
+        auto field=[&](DWORD offset,const char* label){
+            if(offset<offsetof(STORAGE_DEVICE_DESCRIPTOR,RawDeviceProperties)||offset>=desc.Size)
+                reject(label,"offset");
             const auto p=reinterpret_cast<const char*>(buf+offset);
             const size_t max=desc.Size-offset;
-            const size_t length=strnlen_s(p,max);check(length<max,"descriptor length");
-            std::string_view v(p,length);
-            while(!v.empty()&&v.back()==' ')v.remove_suffix(1);
-            check(v==expected,"descriptor mismatch");
+            const size_t length=strnlen_s(p,max);
+            if(length==max)reject(label,"unterminated");
+            return std::string_view(p,length);
         };
-        field(desc.VendorIdOffset,"P04LAB");field(desc.ProductIdOffset,"WINCACHEPROBE");
-        field(desc.SerialNumberOffset,"P04NTFS-LAB-01");
+        auto check_text=[&](DWORD offset,const char* label,std::string_view expected){
+            const auto raw=field(offset,label);
+            auto v=raw;
+            while(!v.empty()&&v.back()==' ')v.remove_suffix(1);
+            if(v!=expected)reject(label,"value",raw);
+        };
+        check_text(desc.VendorIdOffset,"vendor","P04LAB");
+        check_text(desc.ProductIdOffset,"product","WINCACHEPROBE");
+        const auto serial=field(desc.SerialNumberOffset,"serial");
+        if(!fixture_serial(serial))reject("serial","value",serial);
+        return static_cast<unsigned>(serial.size());
     }
-    void recheck(Binding scope,bool after){
+    SerialWidths recheck(Binding scope,bool after){
         stable();
         check(scope.disk==1&&scope.os==0&&scope.ordinal==1&&Targets::resolve()==target,"changed binding");
-        verify_parent(scope,Route::disk_alias,guard,after);
+        SerialWidths widths;
+        widths.interface_bytes=verify_parent(scope,Route::disk_alias,guard,after);
         // Bind the actual DOS name in this caller's namespace before RW.
         // Never assume number equality from a separate process is enough.
         for(auto route:{Route::numbered,Route::child}){
@@ -275,7 +303,7 @@ public:
             h.h=CreateFileW(target.path(route),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
                 nullptr,OPEN_EXISTING,FILE_FLAG_NO_BUFFERING,nullptr);
             check(h.valid(),"unavailable probe entrance");
-            if(route==Route::numbered)verify_parent(scope,route,h,after);
+            if(route==Route::numbered)widths.numbered_bytes=verify_parent(scope,route,h,after);
             else {
                 check_number(scope,route,h,after);
                 PARTITION_INFORMATION_EX info{};DWORD bytes{};
@@ -287,8 +315,9 @@ public:
             check(close(h).ok,"check handle");
         }
         stable();
+        return widths;
     }
-    void prepare(Binding scope){
+    SerialWidths prepare(Binding scope){
         check(scope.disk==1&&scope.os==0&&scope.ordinal==1,"binding");
         instance.arm();
         target=Targets::resolve();
@@ -296,7 +325,8 @@ public:
         stable();
         guard.h=CreateFileW(target.disk.name.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
             nullptr,OPEN_EXISTING,FILE_FLAG_NO_BUFFERING,nullptr);
-        check(guard.valid(),"preexisting guard");recheck(scope,false);
+        check(guard.valid(),"preexisting guard");
+        return recheck(scope,false);
     }
 };
 }
