@@ -182,11 +182,11 @@ test('the named user-mode WDK/SDK fixtures run after kit validation and before n
   const i=b.indexOf(call);
   assert.ok(i>b.indexOf('P04_KIT_COLLISION') && i<b.indexOf('$kernelCompilerArguments ='));
   assert.equal(i,b.lastIndexOf(call));
-  assert.match(b,/D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 topology=1 extend=3 owner=7 ranges=1 unload=3/);
+  assert.match(b,/D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 topology=1 extend=3 owner=7 ranges=1 unload=3 parent=1/);
   assert.match(b,/throw 'D01_HOST_RECEIPT_MISSING'/);
   const runner=read('experiments/stack-trace/probe/tools/d01-host.mjs');
   for(const source of ['d01-ntfs-veto/host_test.c','d01-ntfs-veto/hold-v2/host_test.c','stack-trace/host/dsm_trim_sdk.c',
-    'd01-direct-open/issue-test.cpp','d01-direct-open/view-test.cpp','d01-direct-open/topology-test.cpp',
+    'd01-direct-open/parent-window-test.cpp','d01-direct-open/issue-test.cpp','d01-direct-open/view-test.cpp','d01-direct-open/topology-test.cpp',
     'd01-ntfs-veto/host_unload.c',
     'd01-ntfs-veto/host_extend_pass.c','d01-ntfs-veto/host_extend_test.c','stack-trace/host/dsm_owner.c','stack-trace/host/test_dsm_range.c']) {
     assert.ok(runner.includes(source), source);
@@ -214,8 +214,9 @@ test('D01 receipt requires exact named output for each invocation, including 0 a
     ok('D01_ISSUER_PASS\n'),ok('D01_VIEW_VERIFIED\n'),ok('PASS: synthetic partition relations and filter-name visibility\n'),
     ok(extension),ok('D01 pass: unprotected extension and loss held\n'),
     ok('D01 lower: independent passive receipt and loss held\n'),ok(owner),ok('D01 DSM range: bounded private projection, no transfer authority\n'),
-    ...[4,6,5].map(id=>ok(`D01 unload ${id}: seven edges, failed write marked lost\n`))];
-  assert.equal(verifyD01Run(rows),'D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 topology=1 extend=3 owner=7 ranges=1 unload=3');
+    ...[4,6,5].map(id=>ok(`D01 unload ${id}: seven edges, failed write marked lost\n`)),
+    ok(read('experiments/d01-direct-open/parent-fixture.hex').replaceAll('\r\n','\n'))];
+  assert.equal(verifyD01Run(rows),'D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 topology=1 extend=3 owner=7 ranges=1 unload=3 parent=1');
   for(let i=0;i<rows.length;i++){
     const one=rows[i], change=to=>rows.map((r,j)=>i===j?to:r);
     assert.throws(()=>verifyD01Run(rows.filter((_,j)=>i!==j)));
