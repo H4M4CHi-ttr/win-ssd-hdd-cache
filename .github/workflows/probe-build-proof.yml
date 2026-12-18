@@ -25,7 +25,7 @@
         { "name": "Record toolchain and source", "run": "rustc --version --verbose\ncargo --version\nnode --version\ncc --version\ngit rev-parse HEAD\ngit rev-parse 'HEAD^{tree}'" },
         {
           "name": "D01 offline receipt tests",
-          "run": "set -euo pipefail\nfor suite in d01-ntfs-veto/test_pending d01-ntfs-veto/test_hold_evidence d01-ntfs-veto/test_extend_evidence d01-ntfs-veto/test_extend_pair d01-ntfs-veto/test_extend_media d01-ntfs-veto/test_extend_bundle d01-ntfs-veto/test_extend_history d01-ntfs-veto/test_extend_overlap d01-ntfs-veto/test_bypass_query stack-trace/probe/tools/test_disk_model_scope; do\n  log=\"$RUNNER_TEMP/${suite##*/}.log\"\n  python3 -I -B \"experiments/$suite.py\" 2>&1 | tee \"$log\"\n  grep -Eq '^Ran [1-9][0-9]* tests? in ' \"$log\"\n  grep -Eq '^OK[[:space:]]*$' \"$log\"\ndone"
+          "run": "set -euo pipefail\nfor suite in d01-ntfs-veto/test_pending d01-ntfs-veto/test_hold_evidence d01-ntfs-veto/test_extend_evidence d01-ntfs-veto/test_extend_pair d01-ntfs-veto/test_extend_media d01-ntfs-veto/test_extend_bundle d01-ntfs-veto/test_extend_history d01-ntfs-veto/test_extend_overlap d01-ntfs-veto/test_unload_lifetime d01-ntfs-veto/test_bypass_query stack-trace/probe/tools/test_disk_model_scope; do\n  log=\"$RUNNER_TEMP/${suite##*/}.log\"\n  python3 -I -B \"experiments/$suite.py\" 2>&1 | tee \"$log\"\n  grep -Eq '^Ran [1-9][0-9]* tests? in ' \"$log\"\n  grep -Eq '^OK[[:space:]]*$' \"$log\"\ndone"
         },
         {
           "name": "Test fixed build policy and same-source fake DDI schedules",
@@ -62,7 +62,7 @@
         },
         {
           "name": "D01 synthetic extension issuer",
-          "run": "$proof = @(python -I -B experiments/d01-ntfs-veto/check_extend_window.py)\nif ($LASTEXITCODE -ne 0 -or $proof.Count -ne 1 -or $proof[0] -cne 'D01_EXTEND_SYNTHETIC_ONLY pass=1 deny=1 faults=15') { throw 'D01_EXTEND_TEST_MISSING' }\n$proof"
+          "run": "$proof = @(python -I -B experiments/d01-ntfs-veto/check_extend_window.py)\nif ($LASTEXITCODE -ne 0 -or $proof.Count -ne 1 -or $proof[0] -cne 'D01_EXTEND_SYNTHETIC_ONLY pass=1 deny=1 faults=15 token=1') { throw 'D01_EXTEND_TEST_MISSING' }\n$proof"
         },
         {
           "name": "D01 synthetic extension image receipts",

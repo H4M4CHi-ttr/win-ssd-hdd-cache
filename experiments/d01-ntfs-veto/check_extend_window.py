@@ -62,7 +62,20 @@ def main():
         for fault in ('gap','identity','badpost','disks','early','geometry','mode','short',
                       'stackchanged','otherframe','middle','truncated','duplicate','remote','wrongalt'):
             invoke(exe, fault)
-    print('D01_EXTEND_SYNTHETIC_ONLY pass=1 deny=1 faults=15')
+        # Separate executable. This build excludes the native token sampler.
+        token = Path(tmp)/'UnloadTokenTest.exe'
+        build = subprocess.run([str(csc), '/nologo', '/warnaserror+', '/platform:x64',
+                                '/define:D01_TOKEN_TEST', '/out:'+str(token),
+                                str(HERE/'UnloadTokenTest.cs'), str(HERE/'UnloadToken.cs')],
+                               cwd=tmp, capture_output=True, timeout=60)
+        if build.returncode:
+            sys.stderr.buffer.write(build.stdout+build.stderr)
+            raise RuntimeError("Synthetic token compiler failed")
+        receipt_token = subprocess.run([str(token)], cwd=tmp, capture_output=True, timeout=10)
+        check(receipt_token.returncode == 0 and not receipt_token.stderr and
+              receipt_token.stdout.splitlines() ==
+              [b'D01 token: synthetic buffers and no-token fallback only'])
+    print('D01_EXTEND_SYNTHETIC_ONLY pass=1 deny=1 faults=15 token=1')
 
 
 if __name__ == '__main__':
