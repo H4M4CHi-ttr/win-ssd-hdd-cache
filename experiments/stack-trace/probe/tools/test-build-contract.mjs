@@ -56,7 +56,8 @@ test('D01 runs only the named offline checks, with evidence of nonempty executio
   const linux=step('host-linux','D01 offline receipt tests');
   assert.match(linux,/^set -euo pipefail\n/);
   assert.ok(linux.includes('for suite in d01-ntfs-veto/test_pending d01-ntfs-veto/test_hold_evidence '+
-    'd01-ntfs-veto/test_extend_evidence d01-ntfs-veto/test_extend_pair d01-ntfs-veto/test_extend_media d01-ntfs-veto/test_extend_bundle d01-ntfs-veto/test_bypass_query stack-trace/probe/tools/test_disk_model_scope; do'));
+    'd01-ntfs-veto/test_extend_evidence d01-ntfs-veto/test_extend_pair d01-ntfs-veto/test_extend_media d01-ntfs-veto/test_extend_bundle '+
+    'd01-ntfs-veto/test_extend_history d01-ntfs-veto/test_extend_overlap d01-ntfs-veto/test_bypass_query stack-trace/probe/tools/test_disk_model_scope; do'));
   assert.match(linux,/python3 -I -B "experiments\/\$suite\.py"/);
   assert.ok(linux.includes('Ran [1-9][0-9]* tests?'));
   assert.doesNotMatch(linux,/--query|--flush|--two|\|\|/);
