@@ -1,6 +1,6 @@
 # #112　ディスクと子区画の直接オープンを照合する実験契約
 
-2026-12-17　[ADR-022](../adr/0022-d01-direct-open-compatibility.md) の開発方針に沿ったホスト対照と[隔離Windows用の観測候補](../adr/0023-d01-windows-open-observation.md)。P04の公開形式、装着先、製品のABI、受入条件を変更しない。直接オープンの実測は未実施で、実行には別途承認が必要。
+2026-12-18　[ADR-022](../adr/0022-d01-direct-open-compatibility.md) の開発方針に沿ったホスト対照と[隔離Windows用の観測候補](../adr/0023-d01-windows-open-observation.md)。P04の公開形式、装着先、製品のABI、受入条件を変更しない。[親2経路の発行](../evidence/P04.md#dec-open-9da405ea)と[子の列挙対照](../evidence/P04.md#dec-topology-b8f6ea21)を別起動で実施。子の直接オープンと最初の作用位置は未確認。追加実測には個別の承認が必要。
 
 ## 何を先に決めるか
 
@@ -49,7 +49,25 @@
 
 [Microsoftの参照実装](https://github.com/microsoft/perfview/blob/60db56b23ebf8995fcd202012c5ff070f1fb52ef/src/TraceEvent/Parsers/KernelTraceEventParser.cs#L5830-L5836)はファイル作成の `IrpPtr` を `FLT_CALLBACK_DATA` と注記する。ドライバーの[要求識別フィールド](https://github.com/microsoft/perfview/blob/60db56b23ebf8995fcd202012c5ff070f1fb52ef/src/TraceEvent/Parsers/kerneltraceeventparser.mof#L1123-L1152)と数値が等しくても、発行・受信・処理の共通番号にはならない。片側の記録が使えないときは、同じ発行スレッドと操作区間に限った `window_only` を独立に残す。これだけで照合判定を格上げしない。
 
-**ここでの終了点。** 親の二つの名前と子について、各CREATEと後続照会の標本を上の区分で記録すれば、今回の観測可否を判定できる。`Crossed`、`BeforeCandidate`、`LocalRefusal` をWindowsで認定するには、独立した元要求・対象・受け手の終端と処理能力の根拠が別途要る。上位入口の拒否や保留の実証と、[#113の停止完了](io-coverage.md#d01-stop-model)も別の終了条件とする。
+[第4試行の追加表示](../evidence/P04.md#dec-open-9da405ea)では、ドライバー側に発行PID・TIDがない標本を `unattributed_intervals` に分離した。開始マーカーのETW時刻より後、復帰マーカーの発行側採時より前の呼出しを数える。番号照会区間で呼出し・復帰・追跡完了がそろっても、復帰時刻の同値は順序不明、処理者への帰属は保留。CREATEのFileIo上の生存記録と混ぜない。ここに現れる順序だけでは上表の同期呼出しに関する反証は成立しない。
+
+<a id="d01-topology-exclusion"></a>
+### 有効化前の除外条件
+
+[別起動のP04未配備対照](../evidence/P04.md#dec-topology-b8f6ea21)では、区画が実在しても現在のインターフェースの列挙が0件だった。[固定診断](../../experiments/d01-direct-open/README.md#separate-topology-check)の目的は、既存の比較方法で子の標本が得られるかを判別すること。**この構成では、列挙済みの子と親の完全一致名を前提にする方式は使えない。** 親子関係の条件を緩めても空の候補集合からは選べない。P04配備時の件数は未記録のまま残す。
+
+| [保存記録の判定](../../crates/cache-probe-core/examples/d01_open/topology.rs) | 許される結論と処置 |
+| --- | --- |
+| `empty_present_set` | [現在の列挙集合](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupdigetclassdevsw)が空。子の直接オープンを発行しない。区画を保護対象から消さない |
+| `no_direct_match` | 集合はあるが、撤去・無効・同じノード・別の親などで直下を確認できない。装置番号や文字列で補わない |
+| `direct_candidate_only` | 候補1件。実際に開く対象と権限、最初の受け手の実証が必要。この結果単独では発行不可 |
+| `flt_name_only` | 親のDOS名の現在の参照先と[列挙された名前](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltuserstructures/ns-fltuserstructures-_filter_volume_standard_information)の比較だけ。今回は `no_exact_name`。完全一致0件と照会不能を分ける。名前が一致しても装着証明にならず、子の不足は補えない |
+
+**次に必要な証拠。** 同一ブート・同一世代で、保護すべき親や子の入口を独立に識別し、変更可能な元要求を権限成立・変換より前の受信と終端に結ぶ。到達不能を根拠にするなら、対象構成でその経路を使えないことを独立に確認する。どちらも得られない入口が一つでも残れば有効化しない。[ボリュームの物理範囲](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddvol/ns-ntddvol-_disk_extent)が区画と完全に一致しても、ボリューム宛てのCREATEは子区画の直接オープンを観測したことにならない。
+
+先の `fltmgr` 入りの標本も発行元は未確定。[RAWの型](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltuserstructures/ne-fltuserstructures-_flt_filesystem_type)の存在、[NTFS専用実験](../../experiments/d01-ntfs-veto/D01Veto.c)の成功や前後の名前だけでは足りない。[ボリュームとストレージ装置の対応](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltgetdiskdeviceobject)を裏付けても、実際の元CREATEの受信、既存の権限、別の宛先、[特定のインスタンスより下から始まる要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltcreatefile)は個別に扱う。
+
+**ここでの終了点。** 今回の構成で現行の子の選択方法を使えるかの判定は完了した。親の両名は発行側の成立に限る。`Crossed`、`BeforeCandidate`、`LocalRefusal` をWindowsで認定するには、独立した元要求・対象・受け手の終端と処理能力の根拠が別途要る。上位入口の拒否や保留の実証と、[#113の停止完了](io-coverage.md#d01-stop-model)も別の終了条件とする。
 
 ## ホストで検証する判定
 
@@ -65,6 +83,8 @@
 制御番号のみの照合では入力の同一性や内容を認定しない。生存期間の対照は成功したCREATE 1件、複製最大1件、後続制御1件と、規定の終端順だけを扱う。CREATEと照会から派生した処理には要求ごとの解消記録が必要で、照会の終端でCREATEの解消を代用しない。最後に照合する2件の解消記録の順序は問わない。両方が成功した場合は、対象と権限を照合できても、先行する処理者を確認した操作の反証は残す。ほかの正当な順序や結果もこの比較の外。アクセスビットが必要なユーザー制御と矛盾する権限の記録は結合しない。権限不明のまま結合できた番号上の要求権限が0の標本からも、権限上限や適合性を推定しない。識別用照会の合成入力は、区画を持つディスクで全体の番号を0、子を既知の正の番号とした限定例。
 
 [compatibility.rs](../../crates/cache-model/tests/replay_contract/d01_position/compatibility.rs) は、必要な入口と強制条件を外部から完全に与えた場合に限り、[4案](../adr/0022-d01-direct-open-compatibility.md)を順に比較する。通常動作の維持を前提に、アクセスの二つのデータビットの全組合せと必須の開き方の全ての部分集合を別の許可表と照合する。オープン拒否時だけアクセス指定0へ戻る例では、残る権限と照会内容も調べる。NVMeの二つの初回入力は形式を区別するだけで、どちらも許可しない。有限の例から構成の完全性は得られない。
+
+**3経路を取り違えないためのホスト対照。** あらかじめ固定した親通常名・親インターフェース・子インターフェースの組合せについて、件数だけを確認した旧対照は、同じ親を別の親名の代わりにもう一度渡しても方式候補を返した。現在は[各経路の識別](../../crates/cache-model/tests/replay_contract/d01_position/open_observation.rs)を照合してから、親2件の共通方針と子1件の方針を比較する。列の並びは問わず、起動・所有者・親・対象物・世代・入口・別名が揃った各1件を要求する。別起動の子、区画と同じ範囲のボリューム、別媒体、OS対象では補えない。合成入力に限る。現実に入口が3個だけという根拠や、各行の証明自体の真正性はこの対照から得られない。
 
 ## 実機選定への依存を分ける
 

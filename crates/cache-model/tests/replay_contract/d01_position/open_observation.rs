@@ -9,7 +9,7 @@ enum Alias {
     PartitionInterface,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Route {
+pub(super) struct Route {
     boot: u16,
     owner: u16,
     parent: u16,
@@ -144,6 +144,126 @@ fn route(who: Subject, alias: Alias) -> Route {
             instance,
         },
     }
+}
+
+// The expected set comes from this fixed synthetic fixture, never from
+// the list of interfaces that happened to be visible to the caller.
+pub(super) fn fixture_routes(who: Subject) -> [Route; 3] {
+    [
+        Alias::NumberedDisk,
+        Alias::DiskInterface,
+        Alias::PartitionInterface,
+    ]
+    .map(|alias| route(who, alias))
+}
+
+// Return observations in parent-name, parent-interface, child order.
+// The three expected keys are distinct. Exact cardinality plus one
+// match for every key rules out duplicate and unexpected rows as well.
+pub(super) fn match_routes<T: std::marker::Copy>(
+    who: Subject,
+    rows: &[(Route, T)],
+) -> Option<[T; 3]> {
+    if who == Subject::System || rows.len() != 3 {
+        return None;
+    }
+    let [numbered, interface, child] = fixture_routes(who);
+    let get = |key| {
+        rows.iter()
+            .find(|(r, _)| *r == key)
+            .map(|(_, proof)| *proof)
+    };
+    Some([get(numbered)?, get(interface)?, get(child)?])
+}
+
+#[test]
+fn coverage_requires_the_same_owner_boot_and_object_at_every_alias() {
+    for who in [Subject::Hdd, Subject::Ssd] {
+        let [n, i, c] = fixture_routes(who);
+        let good = [(n, 1), (i, 2), (c, 3)];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            assert_eq!(match_routes(who, &order.map(|k| good[k])), Some([1, 2, 3]));
+        }
+        for k in 0..3 {
+            let r = good[k].0;
+            let bad = [
+                Route {
+                    boot: r.boot + 1,
+                    ..r
+                },
+                Route {
+                    owner: r.owner + 1,
+                    ..r
+                },
+                Route {
+                    parent: r.parent + 1,
+                    ..r
+                },
+                Route {
+                    object: Object {
+                        generation: r.object.generation + 1,
+                        ..r.object
+                    },
+                    ..r
+                },
+                Route {
+                    object: Object {
+                        instance: r.object.instance + 1,
+                        ..r.object
+                    },
+                    ..r
+                },
+                Route {
+                    object: Object {
+                        door: Door::Volume,
+                        ..r.object
+                    },
+                    ..r
+                },
+                Route {
+                    object: Object {
+                        subject: Subject::System,
+                        ..r.object
+                    },
+                    ..r
+                },
+                route(Subject::System, r.alias),
+                good[(k + 1) % 3].0,
+            ];
+            for wrong in bad {
+                let mut input = good;
+                input[k].0 = wrong;
+                assert_eq!(match_routes(who, &input), None, "{k} {wrong:?}");
+            }
+        }
+        // A whole coherent set from a different boot still cannot
+        // complete the intended observation.
+        let stale = good.map(|(r, x)| {
+            (
+                Route {
+                    boot: r.boot + 1,
+                    ..r
+                },
+                x,
+            )
+        });
+        assert_eq!(match_routes(who, &stale), None);
+        let other = if who == Subject::Hdd {
+            Subject::Ssd
+        } else {
+            Subject::Hdd
+        };
+        assert_eq!(match_routes(other, &good), None);
+    }
+    let os = fixture_routes(Subject::System).map(|r| (r, 0));
+    assert_eq!(match_routes(Subject::System, &os), None);
 }
 
 fn key(path: Route) -> Key {
