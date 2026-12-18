@@ -179,7 +179,7 @@ The separate `python -I -B check_source_owner.py --late-cancel` case writes one 
 <a id="registered-extend"></a>
 ### #114. Paired NTFS extension and refusal
 
-**Build and mock results only.** [ADR-021](../../docs/adr/0021-d01-ntfs-veto-experiment.md) defines two simultaneous service instances on one disposable volume. No installation or live call belongs to a host check. The [original host-only alternative](#extension-refusal-candidate-in-the-host-fixture-only) is insufficient for this decision.
+For the subsequent [measured A and offline reanalysis](../../docs/evidence/2026-12-18-extend-replay.md), distinguish prefix observations from an accepted control. [ADR-021](../../docs/adr/0021-d01-ntfs-veto-experiment.md) defines two simultaneous service instances on one disposable volume. No installation or live call belongs to a host check. The [original host-only alternative](#extension-refusal-candidate-in-the-host-fixture-only) is insufficient for this decision.
 
 | Role | Add to the native C17 command above | Image, private ETW event, template |
 | --- | --- | --- |
@@ -191,13 +191,15 @@ Use separate empty output directories. For the witness change both the object an
 
 #### Building and checking without a lab
 
-From this directory in an x64 developer shell with the pinned kit and the .NET Framework 4 compiler, use the following commands with a private output directory for the two build-only files. Linux can run all four Python test suites. The simulated issuer compiles its own test executable with `D01_EXTEND_FAKE` only.
+From this directory in an x64 developer shell with the pinned kit and the .NET Framework 4 compiler, use the following commands with a private output directory for the two build-only files. Linux can run the Python test suites. The simulated issuer compiles its own test executable with `D01_EXTEND_FAKE` only.
 
 ```text
 python -I -B test_extend_evidence.py
 python -I -B test_extend_pair.py
 python -I -B test_extend_media.py
 python -I -B test_extend_bundle.py
+python -I -B test_extend_history.py
+python -I -B test_extend_overlap.py
 python -I -B check_extend_window.py
 cl /nologo /TC /std:c17 /MT /W4 /WX /O2 /DD01_LAB_EXTEND /DD01_LAB_PAIR_READER /Fe:read-extend.exe hold-v2\read-hold.c /link /Brepro advapi32.lib
 csc /nologo /target:library /warnaserror+ /optimize+ /platform:x64 /define:D01_EXTEND_GUEST /out:ExtendWindow.dll ExtendWindow.cs ExtendInstances.cs
