@@ -76,10 +76,15 @@ inline bool timely(U launch,U asked,U ack,U now,U qpf) {
     return qpf>=1000&&qpf<=10'000'000'000ULL&&launch!=0&&launch<=asked&&asked<=ack&&ack<=now
         &&now-launch<qpf*5/2&&now-asked<qpf/4;
 }
+inline bool sequential_system(DWORD mode){
+    constexpr DWORD wanted=EVENT_TRACE_SYSTEM_LOGGER_MODE|EVENT_TRACE_FILE_MODE_SEQUENTIAL;
+    constexpr DWORD mask=wanted|EVENT_TRACE_FILE_MODE_CIRCULAR|
+                         EVENT_TRACE_FILE_MODE_APPEND|EVENT_TRACE_FILE_MODE_NEWFILE;
+    static_assert(mask==0x0200000f);
+    return (mode&mask)==wanted;
+}
 inline bool healthy(const EVENT_TRACE_PROPERTIES& q) {
-    return (q.LogFileMode&EVENT_TRACE_SYSTEM_LOGGER_MODE)!=0 &&
-        (q.LogFileMode&EVENT_TRACE_FILE_MODE_SEQUENTIAL)!=0 &&
-        !(q.LogFileMode&(EVENT_TRACE_FILE_MODE_CIRCULAR|EVENT_TRACE_FILE_MODE_NEWFILE)) &&
+    return sequential_system(q.LogFileMode) &&
         q.MaximumFileSize==trace_mib && (q.EnableFlags&flags)==flags &&
         !q.EventsLost&&!q.LogBuffersLost&&!q.RealTimeBuffersLost;
 }
@@ -89,10 +94,26 @@ inline bool query_owner(const Ownership& o,Properties& q) {
     if(!o.handle||o.handle==INVALID_PROCESSTRACE_HANDLE)return false;
     return ControlTraceW(o.handle,nullptr,&q.p,EVENT_TRACE_CONTROL_QUERY)==ERROR_SUCCESS&&ours(o,q);
 }
-inline bool stop_owned(const Ownership& o,Properties& closed) {
+inline bool stop_owned(const Ownership& o,Properties& closed,Properties* snapshot=nullptr) {
     Properties q;
     if(!query_owner(o,q))return false;
+    if(snapshot)*snapshot=q;
     return ControlTraceW(o.handle,nullptr,&closed.p,EVENT_TRACE_CONTROL_STOP)==ERROR_SUCCESS;
+}
+// STOP can return zero EnableFlags for a retired session. Preserve that
+// reply separately from the last successful same-handle ownership query.
+inline Row stop_row(const Ownership& o,U elapsed,const EVENT_TRACE_PROPERTIES& before,
+                    const EVENT_TRACE_PROPERTIES& after){
+    Row row{0xd011,2,elapsed,after.EventsLost,after.LogBuffersLost,after.RealTimeBuffersLost,
+            after.BuffersWritten,after.EnableFlags,after.MaximumFileSize,after.LogFileMode,
+            0,0,before.EnableFlags,before.MaximumFileSize,before.LogFileMode,healthy(before)?1u:0u};
+    std::memcpy(&row[10],&o.guid,16);
+    return row;
+}
+inline bool finish_ok(const EVENT_TRACE_PROPERTIES& before,const EVENT_TRACE_PROPERTIES& after){
+    return healthy(before) && (!after.EnableFlags||after.EnableFlags==before.EnableFlags) &&
+        after.MaximumFileSize==trace_mib && sequential_system(after.LogFileMode) &&
+        !after.EventsLost&&!after.LogBuffersLost&&!after.RealTimeBuffersLost&&after.BuffersWritten>0;
 }
 inline bool active(const Ownership& o){
     Properties q;

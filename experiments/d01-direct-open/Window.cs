@@ -14,6 +14,8 @@ namespace D01Open {
         public int? WatchExit, IssuerExit, CollectorExit;
         public bool Armed, CleanBegin, Sent, Complete, CopyComplete, ErrorComplete;
         public bool IssuerStarted, CollectorStarted, TraceStopped;
+        // Exact descriptor field lengths on read-only prechecks, never identifier bytes.
+        public int InterfaceSerialBytes, NumberedSerialBytes;
         public long StartQpc, EndQpc, StdoutBytes;
         public string Phase = "initial";
         public string Error, NotificationError;
@@ -30,6 +32,11 @@ namespace D01Open {
 #endif
         private static void Need(bool ok,string error){
             if(!ok)throw new InvalidOperationException(error);
+        }
+        private static int Width(string token){
+            if(token=="14")return 14;
+            if(token=="36")return 36;
+            throw new InvalidOperationException("unrecognized serial width");
         }
         private static string Location(string name){return Path.Combine(Home,name);}
         private static void Save(string name,byte[] bytes){
@@ -60,7 +67,13 @@ namespace D01Open {
             }
             return false;
         }
-        private bool Retire(Process p,Task<string> error,string role,out int? status){
+        // Redirected .NET Framework pipes can tie up a pool worker until
+        // EOF. Keep the four lifetime reads off the permit reader's queue.
+        private static Task<string> Drain(StreamReader reader){
+            return Task.Factory.StartNew<string>(reader.ReadToEnd,CancellationToken.None,
+                TaskCreationOptions.LongRunning,TaskScheduler.Default);
+        }
+        private bool Retire(Process p,Task<string> error,string role,out int? status,Task<string> silent=null){
             status=null;
             if(p==null)return false;
             try{
@@ -69,11 +82,13 @@ namespace D01Open {
                 }
                 if(!p.WaitForExit(role=="watch"?14000:2500))return false;
                 status=p.ExitCode;
-                if(error==null||!error.Wait(1500))return false;
+                if(error==null)return false;
+                bool drained=silent==null?error.Wait(1500):Task.WaitAll(new Task[]{error,silent},1500);
+                if(!error.IsCompleted)return false;
                 byte[] bytes=Encoding.UTF8.GetBytes(error.Result);
                 Need(bytes.Length<=65536,"stderr limit");
                 Save(role+".stderr.txt",bytes);
-                return bytes.Length==0;
+                return drained&&bytes.Length==0&&(silent==null||silent.Result.Length==0);
             }catch(Exception){return false;}
             finally{p.Dispose();}
         }
@@ -85,7 +100,7 @@ namespace D01Open {
             if(Phase!="initial")throw new InvalidOperationException("already used");
             var nonce=Guid.NewGuid();
             Process watch=null,actor=null,proc=null;
-            Task<string> we=null,ae=null,ce=null;
+            Task<string> we=null,wo=null,ae=null,ce=null;
             P04BeginReceipt receipt=null;
             var archive=new MemoryStream();
             try{
@@ -103,20 +118,26 @@ namespace D01Open {
                 Save("open.admit",ticket);
                 Phase="watch";
                 watch=Start(Program,Watch,false);
-                we=watch.StandardError.ReadToEndAsync();
-                watch.StandardOutput.ReadToEndAsync();
+                we=Drain(watch.StandardError);
+                wo=Drain(watch.StandardOutput);
                 Need(WaitWatch(watch,nonce),"watch receipt");
                 Armed=true;
                 Phase="actor";
                 actor=Start(Program,Run,true);IssuerStarted=true;
-                ae=actor.StandardError.ReadToEndAsync();
+                ae=Drain(actor.StandardError);
                 var ready=actor.StandardOutput.ReadLineAsync();
-                Need(ready.Wait(5000)&&ready.Result=="D01_OPEN_READY"&&!watch.HasExited&&!actor.HasExited,"no ready");
+                Need(ready.Wait(5000)&&ready.Result!=null,"no ready");
+                var fields=ready.Result.Split(' ');
+                Need(fields.Length==3&&fields[0]=="D01_OPEN_READY","invalid ready");
+                int first=Width(fields[1]),second=Width(fields[2]);
+                Need(!watch.HasExited&&!actor.HasExited,"issuer retired before collection");
+                InterfaceSerialBytes=first;
+                NumberedSerialBytes=second;
                 Phase="collector";
                 StartQpc=Stopwatch.GetTimestamp();
                 var age=Stopwatch.StartNew();
                 proc=Start(Collector,P04BeginReceipt.Arguments,false);CollectorStarted=true;
-                ce=proc.StandardError.ReadToEndAsync();
+                ce=Drain(proc.StandardError);
                 receipt=new P04BeginReceipt(proc,age,archive);
                 Need(receipt.TakeOnce()&&!watch.HasExited,"no begin");
                 CleanBegin=true;
@@ -150,7 +171,7 @@ namespace D01Open {
                         }catch(Exception){}
                     }
                     ErrorComplete=Retire(proc,ce,"collector",out CollectorExit);
-                    bool okWatch=Retire(watch,we,"watch",out WatchExit);
+                    bool okWatch=Retire(watch,we,"watch",out WatchExit,wo);
                     try{
                         if(receipt!=null){
                             try{CopyComplete=receipt.Copy.Wait(1500);}catch(Exception){}

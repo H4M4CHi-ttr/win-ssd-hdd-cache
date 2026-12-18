@@ -141,16 +141,12 @@ struct Lease {
     void finish() {
         if(events){EventUnregister(events);events=0;}
         if(!started)return;
-        Properties p;
-        check(stop_owned(owner,p),"owned stop unavailable");
+        Properties before,p;
+        check(stop_owned(owner,p,&before),"owned stop unavailable");
         started=false;
         const U elapsed=GetTickCount64()-since;
-        Row ended{0xd011,1,elapsed,p.p.EventsLost,p.p.LogBuffersLost,p.p.RealTimeBuffersLost,
-            p.p.BuffersWritten,p.p.EnableFlags,p.p.MaximumFileSize,p.p.LogFileMode};
-        std::memcpy(&ended[10],&owner.guid,16);
-        save(L"open.stopped",ended);
-        check(elapsed<stop_limit_ms&&p.p.EventsLost==0&&p.p.LogBuffersLost==0&&
-            p.p.RealTimeBuffersLost==0&&p.p.BuffersWritten>0,"trace stop incomplete");
+        save(L"open.stopped",stop_row(owner,elapsed,before.p,p.p));
+        check(elapsed<stop_limit_ms&&finish_ok(before.p,p.p),"trace stop incomplete");
     }
     ~Lease() {
         try {finish();}catch(...) { /* independent owner check remains armed */ }
@@ -166,7 +162,7 @@ int watch(){
         while(GetTickCount64()<deadline&&!exists(L"open.abort")){
             if(exists(L"open.stopped")){
                 const auto end=take<Row>(L"open.stopped");
-                return end[0]==0xd011&&end[1]==1&&!std::memcmp(&end[10],&a.nonce,16);
+                return end[0]==0xd011&&end[1]==2&&!std::memcmp(&end[10],&a.nonce,16);
             }
             Sleep(25);
         }
@@ -244,11 +240,22 @@ struct Issuer:Handles {
         ++asks;
         check(std::printf("D01_PERMIT %llu\n",asks)>0&&!std::fflush(stdout),"permit request");
         const auto ack=receive<std::array<U,2>>();
+        const U received=tick();
         lease.verify();
         stable();
-        check(ack[0]==asks&&WaitForSingleObject(child.h,0)==WAIT_TIMEOUT&&
-              WaitForSingleObject(lease.watchdog.h,0)==WAIT_TIMEOUT&&GetTickCount64()<lease.owner.until&&
-              timely(started,sent,ack[1],tick(),frequency()),"collector retired");
+        const auto consumer=WaitForSingleObject(child.h,0);
+        const auto guard_state=WaitForSingleObject(lease.watchdog.h,0);
+        const U now_ms=GetTickCount64(),qpf=frequency(),verified=tick();
+        if(ack[0]!=asks||consumer!=WAIT_TIMEOUT||guard_state!=WAIT_TIMEOUT||now_ms>=lease.owner.until||
+           ack[1]>received||received>verified||!timely(started,sent,ack[1],verified,qpf)){
+            // No nonce, handles or raw device identity. A timeout, clock
+            // ordering failure and retired process must remain distinct.
+            std::fprintf(stderr,"D01_PERMIT_HELD step=%llu index_ok=%u collector_wait=%lu watch_wait=%lu deadline_ok=%u "
+                "qpf=%llu launch=%llu ask=%llu ack=%llu received=%llu checked=%llu\n",
+                asks,static_cast<unsigned>(ack[0]==asks),consumer,guard_state,
+                static_cast<unsigned>(now_ms<lease.owner.until),qpf,started,sent,ack[1],received,verified);
+            throw std::runtime_error("permit rejected");
+        }
     }
     void record(Route alias,Step step,U a=0,U b=0,U c=0,U d=0,U e=0) {
         check(used<records.size(),"actor capacity");
@@ -264,10 +271,11 @@ struct Issuer:Handles {
         if(step==opened||step==queried||step==copied||step==closed||step==released)action.reset();
     }
     void go(const Binding b,GUID nonce) {
-        prepare(b);
+        const auto widths=prepare(b);
         lease.start(nonce);
         lease.verify();
-        check(std::fputs("D01_OPEN_READY\n",stdout)>=0&&!std::fflush(stdout),"ready signal");
+        check(std::printf("D01_OPEN_READY %u %u\n",widths.interface_bytes,widths.numbered_bytes)>0&&
+              !std::fflush(stdout),"ready signal");
         session=accept_begin(child,started,nonce);
         try{
             observe(*this,b);

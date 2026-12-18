@@ -31,7 +31,11 @@ class PipeRehearsal {
         return 5;
     }
     static int Agent(){
-        Console.WriteLine("D01_OPEN_READY");
+        if(File.Exists("bad.serial.width")){
+            Console.WriteLine("D01_OPEN_READY 36 15");
+            return Console.OpenStandardInput().ReadByte()<0?4:10;
+        }
+        Console.WriteLine("D01_OPEN_READY 36 14");
         var source=Console.OpenStandardInput();
         var go=ReadExact(source,240);
         Need(BitConverter.ToUInt64(go,208)!=0&&go[0]==87&&go[32]==7);
@@ -40,9 +44,13 @@ class PipeRehearsal {
             if(i==7&&File.Exists("hold.on.seven")){
                 Store("open.incomplete",new byte[]{1});Store("open.stopped",new byte[]{2});return 4;
             }
+            long asked=Stopwatch.GetTimestamp();
             Console.WriteLine("D01_PERMIT "+i);
             var a=ReadExact(source,16);
-            Need(BitConverter.ToInt64(a,0)==i&&BitConverter.ToInt64(a,8)>=BitConverter.ToInt64(go,216));
+            long seen=Stopwatch.GetTimestamp(),ack=BitConverter.ToInt64(a,8);
+            long launch=BitConverter.ToInt64(go,216),freq=Stopwatch.Frequency;
+            Need(BitConverter.ToInt64(a,0)==i&&launch<=asked&&asked<=ack&&ack<=seen);
+            Need(seen-launch<freq*5/2&&seen-asked<freq/4);
         }
         Store("open.issuer",new byte[]{1});
         Store("open.stopped",new byte[]{1});
@@ -53,9 +61,31 @@ class PipeRehearsal {
         var bytes=File.ReadAllBytes("marker-test.bin");
         var sink=Console.OpenStandardOutput();
         sink.Write(bytes,0,208);sink.Flush();
-        Thread.Sleep(File.Exists("hold.on.seven")?2600:650);
+        Thread.Sleep(File.Exists("four.workers")?5000:File.Exists("hold.on.seven")?2600:650);
         sink.Write(bytes,208,bytes.Length-208);sink.Flush();
         return 4;
+    }
+    // Only the disposable rehearsal parent. Neither a guest setting nor
+    // a production pool-size adjustment. Bound even a failed rehearsal.
+    static void FourAvailable(ManualResetEvent release){
+        int previous,ports;
+        ThreadPool.GetMaxThreads(out previous,out ports);
+        int limit=Math.Max(4,Environment.ProcessorCount);
+        Need(limit<=64&&ThreadPool.SetMaxThreads(limit,ports));
+        int min,io;
+        ThreadPool.GetMinThreads(out min,out io);
+        Need(ThreadPool.SetMinThreads(limit,io));
+        var waiting=new CountdownEvent(limit-4);
+        for(int j=4;j<limit;++j)
+            Need(ThreadPool.QueueUserWorkItem(delegate{waiting.Signal();release.WaitOne(15000);}));
+        Need(waiting.Wait(4000));
+        var elapsed=Stopwatch.StartNew();
+        int free;
+        do{
+            Thread.Sleep(30);
+            ThreadPool.GetAvailableThreads(out free,out io);
+        }while(free!=4&&elapsed.ElapsedMilliseconds<2000);
+        Need(free==4);
     }
     static int Main(string[] a){
         try{
@@ -63,11 +93,24 @@ class PipeRehearsal {
             if(a.Length==1&&a[0]=="--one-lab-window")return Agent();
             if(String.Join(" ",a)==P04BeginReceipt.Arguments)return Collector();
             Need(a.Length==0);
-            var report=new Window();report.Measure("synthetic-only");
+            var release=new ManualResetEvent(false);
+            var report=new Window();
+            try{
+                if(File.Exists("four.workers"))FourAvailable(release);
+                report.Measure("synthetic-only");
+            }finally{release.Set();}
+            if(File.Exists("bad.serial.width")){
+                Need(report.Armed&&report.IssuerStarted&&!report.CollectorStarted&&!report.Complete&&
+                    report.StartQpc==0&&!report.Sent&&report.Phase=="actor"&&report.Error!=null&&
+                    report.InterfaceSerialBytes==0&&report.NumberedSerialBytes==0&&File.Exists("open.abort"));
+                Console.WriteLine("bad serial width held before collector launch");
+                return 0;
+            }
             bool hold=File.Exists("hold.on.seven");
             Console.WriteLine("{0} begin={1}, sent={2}, actor={3}, exit={4}, bytes={5}, complete={6}",
                 report.Phase,report.CleanBegin,report.Sent,report.IssuerExit,report.CollectorExit,report.StdoutBytes,report.Complete);
             Need(report.Armed&&report.CleanBegin&&report.Complete!=hold);
+            Need(report.InterfaceSerialBytes==36&&report.NumberedSerialBytes==14);
             Need(report.Sent!=hold);
             if(Directory.Exists("open.abort"))Need(report.NotificationError!=null);
             Need(report.CollectorExit==4&&report.ErrorComplete&&report.CopyComplete&&report.StdoutBytes==new FileInfo("marker-test.bin").Length);
