@@ -25,7 +25,7 @@
         { "name": "Record toolchain and source", "run": "rustc --version --verbose\ncargo --version\nnode --version\ncc --version\ngit rev-parse HEAD\ngit rev-parse 'HEAD^{tree}'" },
         {
           "name": "D01 offline receipt tests",
-          "run": "set -euo pipefail\nfor suite in d01-ntfs-veto/test_pending d01-ntfs-veto/test_hold_evidence d01-ntfs-veto/test_extend_evidence d01-ntfs-veto/test_bypass_query stack-trace/probe/tools/test_disk_model_scope; do\n  log=\"$RUNNER_TEMP/${suite##*/}.log\"\n  python3 -I -B \"experiments/$suite.py\" 2>&1 | tee \"$log\"\n  grep -Eq '^Ran [1-9][0-9]* tests? in ' \"$log\"\n  grep -Eq '^OK[[:space:]]*$' \"$log\"\ndone"
+          "run": "set -euo pipefail\nfor suite in d01-ntfs-veto/test_pending d01-ntfs-veto/test_hold_evidence d01-ntfs-veto/test_extend_evidence d01-ntfs-veto/test_extend_pair d01-ntfs-veto/test_extend_media d01-ntfs-veto/test_extend_bundle d01-ntfs-veto/test_bypass_query stack-trace/probe/tools/test_disk_model_scope; do\n  log=\"$RUNNER_TEMP/${suite##*/}.log\"\n  python3 -I -B \"experiments/$suite.py\" 2>&1 | tee \"$log\"\n  grep -Eq '^Ran [1-9][0-9]* tests? in ' \"$log\"\n  grep -Eq '^OK[[:space:]]*$' \"$log\"\ndone"
         },
         {
           "name": "Test fixed build policy and same-source fake DDI schedules",
@@ -55,6 +55,18 @@
         {
           "name": "P04 synthetic BEGIN receipt",
           "run": "$proof = @(& ./experiments/stack-trace/probe/tools/test-begin-receipt.ps1)\nif ($proof.Count -ne 1 -or $proof[0] -cne 'P04_BEGIN_RECEIPT_PASS') { throw 'P04_BEGIN_TEST_MISSING' }\n$proof"
+        },
+        {
+          "name": "D01 synthetic pair inventory",
+          "run": "$ErrorActionPreference = 'Stop'\n$expected = @(\n  'PAIR_INVENTORY_SYNTHETIC_ONLY identifier joins, ambiguity, OS exclusion and holds verified. No qualification.'\n  'PAIR_TRIAGE_SYNTHETIC_ONLY missing counters, wrong device and health warnings held.'\n  'PAIR_SCOPE_SYNTHETIC_ONLY private ACL, no commands at import, no native command-line identifiers.'\n)\n$proof = @(& ./experiments/stack-trace/tools/test-pair-inventory.ps1)\nif ($proof.Count -ne $expected.Count) { throw 'D01_PAIR_TEST_MISSING' }\nfor ($i=0; $i -lt $expected.Count; $i++) {\n  if ($proof[$i] -cne $expected[$i]) { throw 'D01_PAIR_TEST_RESULT' }\n}\n$proof"
+        },
+        {
+          "name": "D01 synthetic extension issuer",
+          "run": "$proof = @(python -I -B experiments/d01-ntfs-veto/check_extend_window.py)\nif ($LASTEXITCODE -ne 0 -or $proof.Count -ne 1 -or $proof[0] -cne 'D01_EXTEND_SYNTHETIC_ONLY pass=1 deny=1 faults=15') { throw 'D01_EXTEND_TEST_MISSING' }\n$proof"
+        },
+        {
+          "name": "D01 synthetic extension image receipts",
+          "run": "$proof = @(& \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -File experiments/d01-ntfs-veto/test-image.ps1)\nif ($LASTEXITCODE -ne 0 -or $proof.Count -ne 29) { throw 'D01_IMAGE_TEST_FAILED' }\nforeach ($name in 'paired lower observer ok','paired upper veto ok','duplicate lower load ok','no lower load ok','wrong lower path ok','oversize ok') {\n  if (@($proof | Where-Object {$_ -ceq $name}).Count -ne 1) { throw 'D01_IMAGE_RECEIPT_MISSING' }\n}\n$proof"
         },
         { "name": "Run simulated DDI tests; link observer and gated collector without execution", "run": "& ./experiments/stack-trace/probe/tools/build.ps1" },
         {

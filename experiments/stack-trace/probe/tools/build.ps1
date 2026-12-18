@@ -135,7 +135,7 @@ try {
     # has already passed the pinned digest, signature and collision checks.
     $d01 = Invoke-Recorded 'node' @('tools/d01-host.mjs', '--kit', $kit) 'd01-host-receipts.txt'
     $d01Receipts = @($d01.Lines | Where-Object { $_ -cmatch '^D01_HOST_PASS' })
-    if ($d01Receipts.Count -ne 1 -or $d01Receipts[0] -cne 'D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 extend=1 owner=7' -or
+    if ($d01Receipts.Count -ne 1 -or $d01Receipts[0] -cne 'D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 topology=1 extend=3 owner=7 ranges=1' -or
         $d01.Lines[-1] -cne $d01Receipts[0]) { throw 'D01_HOST_RECEIPT_MISSING' }
 
     $km = Join-Path $kit "Include\$($pins.kitVersion)\km"
