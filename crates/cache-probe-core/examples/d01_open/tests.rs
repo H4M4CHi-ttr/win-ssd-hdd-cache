@@ -762,3 +762,108 @@ fn direct_dispatch_may_have_no_file_activity_or_a_different_object() {
     let v = t.check().unwrap();
     assert!(v["routes"][0]["window_only"]["create"]["active_ancestors"].is_null());
 }
+
+// A raw system logger may report no issuer for *all* driver events.
+// Keep clock samples for inspection without binding them to the caller.
+#[test]
+fn missing_sender_is_diagnostic_even_with_unambiguous_matching_labels() {
+    let mut t = Test::transcript();
+    for r in &mut t.etw {
+        if matches!(r[0], 34 | 35 | 37 | 52 | 53) {
+            r[2..4].fill(u64::from(u32::MAX));
+        }
+    }
+    for row in t.etw.iter_mut().filter(|r| r[0] == 34 && r[4] == 3) {
+        row[5] = 99;
+    }
+    // Return times tie in one sample. Never recover an order from row order.
+    let first = t.etw.iter().position(|r| r[0] == 35 && r[4] == 3).unwrap();
+    t.etw[first + 1][1] = t.etw[first][1];
+    let v = t.check().unwrap();
+    let outer = &v["routes"][0];
+    assert_eq!(outer["query"]["position"], "unknown");
+    assert!(!outer["cleanup_and_close"].as_bool().unwrap());
+    assert_eq!(
+        outer["window_only"]["query"]["reason"],
+        "no_matching_dispatch"
+    );
+    let s = &outer["unattributed_intervals"];
+    assert_eq!(s["bound_to_issuer_operation"], false);
+    assert_eq!(s["query"]["major_calls"], 3);
+    assert_eq!(s["query"]["all_ones_sender"], 3);
+    assert_eq!(s["query"]["p04_entries"], 1);
+    assert_eq!(
+        s["query"]["bracket"]["entries"],
+        json!(["partmgr", "p04_dispatch", "classpnp"])
+    );
+    assert_eq!(s["query"]["bracket"]["tied_returns"], true);
+    assert_eq!(s["query"]["bracket"]["same_label_as_create"], false);
+    assert_eq!(s["file_cleanup_close_sample"], true);
+    assert_eq!(v["projection"], "partial");
+    assert_eq!(v["native_assignment"], "not_established");
+    assert_eq!(v["cross_source_request_id_proven"], false);
+    assert_eq!(v["product_qualified"], false);
+    let mut reversed = t.clone();
+    reversed.etw.swap(first, first + 1);
+    assert_eq!(
+        reversed.check().unwrap()["routes"][0]["unattributed_intervals"],
+        *s
+    );
+    // Contradictions must suppress even the unassigned bracket.
+    for (op, id, field, bad) in [
+        (34, 1, 3, 80),
+        (34, 1, 4, 400),
+        (34, 1, 5, 0),
+        (34, 1, 8, 0),
+        (34, 2, 6, 1),
+        (34, 2, 1, 603),
+        (34, 2, 1, 601),
+        (34, 3, 7, 1),
+        (35, 1, 1, 605),
+        (35, 2, 6, 42),
+        (35, 1, 1, 608),
+        (37, 9, 7, 6),
+        (37, 9, 6, 77),
+        (52, 9, 4, 88),
+        (53, 9, 1, 603),
+    ] {
+        let mut bad_input = t.clone();
+        let r = bad_input
+            .etw
+            .iter_mut()
+            .find(|r| r[4] == 3 && r[0] == op && r[6] == id)
+            .unwrap();
+        r[field] = bad;
+        let report = bad_input.check().unwrap();
+        assert!(
+            report["routes"][0]["unattributed_intervals"]["query"]["bracket"].is_null(),
+            "op {op} id {id} field {field}"
+        );
+        assert_eq!(report["projection"], "partial");
+    }
+    let mut rival = t.clone();
+    let mut extra = rival.etw[first];
+    extra[0] = 34;
+    extra[4] = 902;
+    extra[8] = 14;
+    extra[5] = 99;
+    extra[7] = 6;
+    rival.etw.insert(first, extra);
+    rival.etw.last_mut().unwrap()[9] += 1;
+    let report = rival.check().unwrap();
+    assert_eq!(
+        report["routes"][0]["unattributed_intervals"]["query"]["major_calls"],
+        4
+    );
+    assert!(report["routes"][0]["unattributed_intervals"]["query"]["bracket"].is_null());
+    let mut early = t.clone();
+    early
+        .etw
+        .iter_mut()
+        .find(|r| r[0] == 65 && r[5] == 11)
+        .unwrap()[1] = 2104;
+    assert_eq!(
+        early.check().unwrap()["routes"][1]["unattributed_intervals"]["file_cleanup_close_sample"],
+        false
+    );
+}

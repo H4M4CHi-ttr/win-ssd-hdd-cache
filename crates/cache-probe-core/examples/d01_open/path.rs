@@ -4,6 +4,9 @@ use super::{Attempt, Check, Row, need};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+#[path = "interval.rs"]
+mod interval;
+
 const AMBIG: &str = "ambiguous_or_missing_event";
 
 fn one<'a>(mut rows: impl Iterator<Item = &'a Row>) -> Check<&'a Row> {
@@ -379,6 +382,7 @@ pub(super) fn project(issued: &[Attempt], rows: &[Row], pid: u64, tid: u64) -> (
             "create":show(&create,rows,a.open,pid,tid,0),"query":show(&query,rows,a.query,pid,tid,14),"cleanup_and_close":closed,
             "unassigned_p04_completions_in_calls":extra,
             "window_only":window_only(rows,a,pid,tid),
+            "unattributed_intervals":interval::describe(rows,a,pid,tid,end),
             "first_effect":"unknown",
         }));
     }
