@@ -19,6 +19,7 @@
 | [portable継続境界の監査](portable-boundary-audit-2026-11-03.md) | F11の限定scopeと、解除しないWindows/lab gate |
 | [portable受入・次の観測準備](evidence/2026-11-03-portable-integration.md) | F07/F11 main統合とP01の限定scope・契約review |
 | [Windows工程への引き継ぎ](handoff/2026-11-03-windows-next-step.md) | 12月の配置保持・サービス登録保持の起動結果、保全・復旧、実構成の資格審査の残件 |
+| [#115 初回のHDD・SSD評価候補](handoff/2026-12-17-d01-device-pair.md) | ST3500413ASとBC501の公開資料、到着後の読取り手順、健康基準、仮想化の限界、検証用区画案。実機未照合 |
 | [main統合・D02受入履歴](evidence/2026-11-02-main-integration.md) | PR54〜67、CI、公開範囲、残るlab/owner gate |
 | [host基盤の受入履歴](evidence/2026-11-02-host-foundation.md) | 統合前の10実装、独立レビュー、Linux/Windows実行結果 |
 | [D01捕捉境界](adr/0004-interception-boundary.md) | [経路別の証拠と未受入条件](contracts/io-coverage.md)を比較。捕捉位置は未採択 |
