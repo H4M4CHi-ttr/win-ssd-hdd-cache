@@ -141,16 +141,12 @@ struct Lease {
     void finish() {
         if(events){EventUnregister(events);events=0;}
         if(!started)return;
-        Properties p;
-        check(stop_owned(owner,p),"owned stop unavailable");
+        Properties before,p;
+        check(stop_owned(owner,p,&before),"owned stop unavailable");
         started=false;
         const U elapsed=GetTickCount64()-since;
-        Row ended{0xd011,1,elapsed,p.p.EventsLost,p.p.LogBuffersLost,p.p.RealTimeBuffersLost,
-            p.p.BuffersWritten,p.p.EnableFlags,p.p.MaximumFileSize,p.p.LogFileMode};
-        std::memcpy(&ended[10],&owner.guid,16);
-        save(L"open.stopped",ended);
-        check(elapsed<stop_limit_ms&&p.p.EventsLost==0&&p.p.LogBuffersLost==0&&
-            p.p.RealTimeBuffersLost==0&&p.p.BuffersWritten>0,"trace stop incomplete");
+        save(L"open.stopped",stop_row(owner,elapsed,before.p,p.p));
+        check(elapsed<stop_limit_ms&&finish_ok(before.p,p.p),"trace stop incomplete");
     }
     ~Lease() {
         try {finish();}catch(...) { /* independent owner check remains armed */ }
@@ -166,7 +162,7 @@ int watch(){
         while(GetTickCount64()<deadline&&!exists(L"open.abort")){
             if(exists(L"open.stopped")){
                 const auto end=take<Row>(L"open.stopped");
-                return end[0]==0xd011&&end[1]==1&&!std::memcmp(&end[10],&a.nonce,16);
+                return end[0]==0xd011&&end[1]==2&&!std::memcmp(&end[10],&a.nonce,16);
             }
             Sleep(25);
         }

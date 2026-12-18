@@ -66,6 +66,22 @@ def main(build, reader, tmp):
     brief = json.loads(execute([reader, '--open-issuer'], root, 4, actor))
     check(brief['completed_routes'] == 3 and brief['position'] == 'unknown', 'issuer only')
     analyzed = json.loads(execute([reader, '--direct-open'], root, 4, data))
+    check(analyzed['stop_receipt']['version'] == 1, 'retained v1 layout')
+    # Pair the real retired shape (zero flags) with an independent live
+    # sample. The historical v1 reply must still fail with those flags.
+    changed = bytearray(data)
+    start = len(changed) - 2 * 128
+    flags, cap, mode = struct.unpack_from('<3Q', changed, start + 56)
+    struct.pack_into('<Q', changed, start + 56, 0)
+    execute([reader, '--direct-open'], root, 2, changed)
+    struct.pack_into('<Q', changed, start + 8, 2)
+    execute([reader, '--direct-open'], root, 2, changed)
+    struct.pack_into('<4Q', changed, start + 96, flags, cap, mode, 1)
+    v2 = json.loads(execute([reader, '--direct-open'], root, 4, changed))
+    check(v2.pop('stop_receipt') == {'version': 2, 'query_flags': flags, 'stop_flags': 0},
+          'unverified stop reply')
+    check(v2 == {k: v for k, v in analyzed.items() if k != 'stop_receipt'},
+          'stop format affected route assignment')
     check(analyzed['projection'] == 'ordered_dispatch', analyzed.get('projection'))
     check(analyzed['native_pairs'] == 12 and not analyzed['product_qualified'], 'P04 archive')
     check(analyzed['native_assignment'] == 'sequence_compatible_only', 'no independent cross-key')

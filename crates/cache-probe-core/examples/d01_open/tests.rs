@@ -231,6 +231,54 @@ fn held(t: &Test) {
     }
 }
 #[test]
+fn stop_query_is_distinct_from_the_retired_reply() {
+    let mut t = Test::transcript();
+    assert_eq!(t.check().unwrap()["stop_receipt"]["version"], 1);
+    t.stopped[7] = 0;
+    assert_eq!(t.check().err(), Some(BAD_SESSION));
+    t.stopped[12..].copy_from_slice(&[REQUIRED_FLAGS, 48, 0x0280_0001, 1]);
+    assert_eq!(t.check().err(), Some(BAD_SESSION));
+    t.stopped[1] = 2;
+    let v = t.check().unwrap();
+    assert_eq!(v["stop_receipt"]["version"], 2);
+    assert_eq!(v["stop_receipt"]["query_flags"], REQUIRED_FLAGS);
+    assert_eq!(v["stop_receipt"]["stop_flags"], 0);
+    assert_eq!(v["projection"], "ordered_dispatch");
+    assert_eq!(v["product_qualified"], false);
+    for (field, invalid) in [
+        (1, 3),
+        (3, 1),
+        (4, 1),
+        (5, 1),
+        (6, 0),
+        (7, REQUIRED_FLAGS | 2),
+        (8, 47),
+        (9, 0x0200_0002),
+        (9, 0x0200_0005),
+        (9, 0x0200_0009),
+        (10, 0),
+        (11, 0),
+        (12, REQUIRED_FLAGS ^ 1),
+        (12, 0),
+        (13, 47),
+        (14, 0x0200_0003),
+        (14, 0x0200_0005),
+        (14, 0x0200_0009),
+        (14, 1),
+        (15, 0),
+        (15, 2),
+    ] {
+        let mut bad = t.clone();
+        bad.stopped[field] = invalid;
+        assert_eq!(bad.check().err(), Some(BAD_SESSION), "word {field}");
+    }
+    t.stopped[7] = REQUIRED_FLAGS;
+    assert_eq!(t.check().unwrap()["projection"], "ordered_dispatch");
+    t.issuer.fill([0; 16]);
+    assert!(t.check().is_err());
+}
+
+#[test]
 fn unmatched_caller_session_and_early_or_missing_etw_end_are_not_usable() {
     let baseline = Test::transcript();
     for i in 0..baseline.issuer.len() {

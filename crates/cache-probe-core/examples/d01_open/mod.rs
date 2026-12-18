@@ -130,6 +130,29 @@ struct Input {
     stopped: Row,
     post: Option<Row>,
 }
+// Version 1 has no live configuration witness. A zero STOP flags word
+// still fails for that version, even if the ETL contains driver events.
+fn stop_properties(s: &Row) -> bool {
+    let sequential_system =
+        |mode: u64| mode <= u64::from(u32::MAX) && mode & 0x0200_000f == 0x0200_0001;
+    match s[1] {
+        1 => {
+            s[7] & REQUIRED_FLAGS == REQUIRED_FLAGS
+                && s[9] & 0x0200_0007 == 0x0200_0001
+                && s[12..] == [0; 4]
+        }
+        2 => {
+            s[12] & REQUIRED_FLAGS == REQUIRED_FLAGS
+                && s[12] <= u64::from(u32::MAX)
+                && s[13] == 48
+                && sequential_system(s[14])
+                && sequential_system(s[9])
+                && s[15] == 1
+                && (s[7] == 0 || s[7] == s[12])
+        }
+        _ => false,
+    }
+}
 impl Input {
     fn parse(mut read: impl Read) -> Check<Self> {
         let mut header = [0; 32];
@@ -184,15 +207,13 @@ impl Input {
             )?;
         }
         need(
-            s[..2] == [0xd011, 1]
+            s[0] == 0xd011
+                && stop_properties(&s)
                 && s[2] < 12000
                 && s[3..6] == [0; 3]
                 && s[6] != 0
-                && s[7] & REQUIRED_FLAGS == REQUIRED_FLAGS
                 && s[8] == 48
-                && s[9] & 0x02000007 == 0x02000001
-                && s[10..12] == first[4..6]
-                && s[12..] == [0; 4],
+                && s[10..12] == first[4..6],
             BAD_SESSION,
         )?;
         let qpf = first[13];
@@ -397,6 +418,8 @@ pub(super) fn analyze(reader: impl Read) -> Check<Value> {
     let joined = full && matched && native_shape;
     Ok(json!({
         "schema":"d01-direct-open-1","native":audit,"boundaries":bounds,"native_pairs":stats.pairs,
+        "stop_receipt":{"version":i.stopped[1],"stop_flags":i.stopped[7],
+            "query_flags":(i.stopped[1]==2).then_some(i.stopped[12])},
         "native_controls":stats.receipts,
         "other_candidate_controls":stats.other_candidates,"candidate_failures":stats.failures,"cross_source_request_id_proven":false,
         "native_assignment":if joined{"sequence_compatible_only"}else{"not_established"},
