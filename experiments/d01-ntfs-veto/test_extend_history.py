@@ -1,5 +1,6 @@
 """Closed fixtures for #114. No private sector contents, machine names or guest calls."""
 import hashlib
+import json
 from copy import deepcopy
 from pathlib import Path
 import struct
@@ -10,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from extend_history import mbr_history, inspect_controls, native_control, observed_prefix
 from test_extend_pair import fixture
 from extend_pair import positive
+from control_input import bind_inputs
 
 M = 1 << 20
 
@@ -143,6 +145,58 @@ def scoped():
 
 
 class Controls(unittest.TestCase):
+    def test_wdk_shape_receipts_are_scoped_and_failures_stay_separate(self):
+        m,scope,_=scoped()
+        raw=Path(__file__).with_name('synthetic-control-input.json').read_bytes()
+        m['native_session']=114
+        ledger=dict(scope=scope.copy(),native_session=114,sha256=hashlib.sha256(raw).hexdigest())
+        linked=bind_inputs(m,scope,ledger,raw)
+        q=inspect_controls(m,scope,linked)
+        self.assertEqual([x['shape'] for x in q],[
+            'no buffers','DISK_GEOMETRY','StorageDeviceProperty',
+            *(['StorageAccessAlignmentProperty']*4)])
+        self.assertEqual(native_control(m,scope,linked)['pair_count'],15)
+        for a,b in zip(m['layout']['pairs'],observed()['layout']['pairs'],strict=True):
+            a['status']=b['status']
+        q=inspect_controls(m,scope,linked)
+        self.assertEqual([x['id'] for x in q if not x['matched']],['5','7','12'])
+        self.assertTrue(all(x['effect'] is None for x in q))
+        with self.assertRaises(ValueError):
+            native_control(m,scope,linked)
+        with self.assertRaises(ValueError):
+            bind_inputs(m,scope,ledger,raw+b' ')
+        with self.assertRaises(ValueError):
+            bind_inputs(m,scope,dict(ledger,native_session=115),raw)
+        with self.assertRaises(ValueError):
+            bind_inputs(m,scope,dict(ledger,scope=dict(scope,boot=2)),raw)
+
+    def test_strict_shape_channel_never_recovers_an_unknown_input(self):
+        m,scope,_=scoped()
+        m['native_session']=114
+        rows=json.loads(Path(__file__).with_name('synthetic-control-input.json').read_bytes())
+        def attempt(v):
+            raw=json.dumps(v).encode()
+            ledger=dict(scope=scope,native_session=114,sha256=hashlib.sha256(raw).hexdigest())
+            return bind_inputs(m,scope,ledger,raw)
+        for v in [rows[1:],rows+rows[:1],rows[::-1],[],[None],rows+[rows[1]]]:
+            with self.assertRaises(ValueError):
+                attempt(v)
+        for i,value in enumerate([115,9,5,0x70000,3,11,28,4]):
+            bad=deepcopy(rows)
+            bad[2][i]=value
+            with self.assertRaises(ValueError):
+                attempt(bad)
+        for value in [True,-1,2**32,8]:
+            bad=deepcopy(rows)
+            bad[2][-1]=value
+            with self.assertRaises(ValueError):
+                attempt(bad)
+        rows[2][-1]=0
+        holds=attempt(rows)
+        self.assertFalse(inspect_controls(m,scope,holds)[2]['matched'])
+        with self.assertRaises(ValueError):
+            native_control(m,scope,holds)
+
     def test_original_missing_inputs_stay_held(self):
         m=observed()
         a=inspect_controls(m)

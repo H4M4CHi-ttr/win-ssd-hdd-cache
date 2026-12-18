@@ -218,6 +218,46 @@ The two [passive builds](host_extend_pass.c) and [refusal build](host_extend_tes
 
 #### Offline decision and inputs
 
+The [control input experiment](control_input.h) is a separate offline
+projection for the [held A window](../../docs/evidence/2026-12-18-extend-replay.md).
+The published P04 source and archive v1 are unchanged. No guest producer
+is installed or enabled. This is not a new pass condition for B.
+
+* The caller must independently own the exact current, uncompromised IRP
+  and readable buffered input, on the bound non-OS LU before forwarding.
+  The input, stack and recorder storage are disjoint and stable. Only the
+  scalar return survives the call. Sample at PASSIVE_LEVEL outside the
+  recorder spin lock. No input may be read while the lock raises IRQL,
+  after handoff or at completion. A non-null address alone proves nothing.
+  No log contains an address, arbitrary bytes, returned identifier or
+  serial number. The C routine never forwards, completes or changes the IRP.
+* [Synthetic Windows fixture](host_control_input.c) uses the kit layouts
+  and the existing recorder. The real serialized submission provides the
+  native session, accepted request ID and the attempted count immediately
+  after that exact submit, minus one. Do not infer order from an ID or
+  use the count after releasing the lock. Reject dropped or incomplete
+  histories. The fixture uses only the relative positions of the seven
+  controls. Their real input values were not recorded.
+* [Synthetic output](synthetic-control-input.json) lists the native
+  session, ID, submit sequence, public control code, stack flags, input
+  length, output capacity and shape tag per control in submit order.
+  Tag 0 is unresolved. Tags 1 and 2 require the no-input writable query
+  and geometry query with exact capacities 0 and 24 respectively. Tags
+  3 and 4 require a buffered 12-byte standard device or alignment request,
+  all four trailing bytes zero, exact property and output capacity
+  (0/4096 or 6/28). The tag covers every input byte in those two cases.
+  No output is interpreted. Other shapes remain unresolved.
+* [Join](control_input.py) only after external verification of the complete
+  decoder output, measured scope, operation lifetimes, image identity and
+  custody. Supply the bound trial scope and independently verified projection
+  digest. Compare the 64-bit native session from the audited archive
+  separately from the trial identifier. An unclassified row stays in the
+  native census without a matching witness. Use `inspect_controls` for
+  individual findings and `native_control` for the A census. Non-success
+  remains a hold even for an identified query. This does not establish the
+  actual lower effect, media state, or absence of unobserved changes.
+
+
 The external custodian must verify authorization, role and target, unique load bindings, before/after instance identity and continuity, caller/boot/trace session, raw hashes, clock and losses, passage of the markers, all transport frames and P04 records, and recovery. The input files are **not self-authenticating**. Keep them private. The checker cannot issue any operation.
 
 - Export `app.json` from `Result` as UTF-8 JSON without BOM, with no field selection. The three geometry pairs carry Base64 single extents and NTFS buffers. The ten issuer QPC values bracket attachment, the first query, EXTEND, the second query and unloading. Use the same native thread. Save every independent process result.
