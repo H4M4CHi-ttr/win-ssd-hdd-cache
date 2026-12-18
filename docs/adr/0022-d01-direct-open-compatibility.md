@@ -1,6 +1,6 @@
 # ADR-022　保護中に直接オープンをどこまで残すか
 
-2026-12-17　**比較中。開発候補として残すことのみ了承済み。** [#112](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/112) の判断資料。[ADR-004](0004-interception-boundary.md) の捕捉位置、製品要件、対応機種、D01の受入条件は変更しない。現時点で有効化できる組合せは0組。
+2026-12-17　**方式比較と優先順位を現時点の開発方針として採用。製品方式の最終採択は保留。** [#112](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/112) の判断資料。[ADR-004](0004-interception-boundary.md) の捕捉位置、製品要件、対応機種、D01の受入条件は変更しない。現時点で有効化できる組合せは0組。
 
 ## 初版で守る利用方法
 

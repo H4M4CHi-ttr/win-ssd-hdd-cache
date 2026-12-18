@@ -1,6 +1,6 @@
 # #112　ディスクと子区画の直接オープンを照合する実験契約
 
-2026-12-17　[ADR-022](../adr/0022-d01-direct-open-compatibility.md) の候補を絞るための**ホスト限定実験**。P04の公開形式、装着先、製品のABI、受入条件を変更しない。以下のWindowsでの観測は未実施で、実行の許可も含まない。
+2026-12-17　[ADR-022](../adr/0022-d01-direct-open-compatibility.md) の開発方針に沿ったホスト対照と[隔離Windows用の観測候補](../adr/0023-d01-windows-open-observation.md)。P04の公開形式、装着先、製品のABI、受入条件を変更しない。直接オープンの実測は未実施で、実行には別途承認が必要。
 
 ## 何を先に決めるか
 
@@ -34,7 +34,22 @@
 
 [FileIo_Create](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-create) と[OperationEnd](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-opend) は照合の補助候補。全ての生ディスク宛て要求の収録、候補での判断、制御点間の伝達、ハンドルに付与された権限を保証しない。候補点の受信記録がないCREATEに、その点のアクセス観測値を補わない。発行側の指定、[候補が見るDesiredAccess](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_io_security_context)、成功後の個別の権限は別の値。[NtQueryObject](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryobject) の `GrantedAccess` は取得できた場合の補助記録で、変更・削除の可能性がある。取得不能を0にせず、付与後の照会を付与前の強制に使わない。[複製](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle)の[オブジェクト一致](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles)から権限一致を推定しない。
 
-カーネルからの要求も個別に扱う。例えば [IoGetDeviceObjectPointer](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetdeviceobjectpointer) は要求アクセスとマウント状態で到達するスタックが変わり得る。これをユーザーの直接オープンの実経路とみなさない。Windowsで同一要求と処理順を独立に結合できる記録元はまだ確定していない。既存の記録元を先に評価し、足りない箇所に限って観測専用の実験契約を別途審査する。現状のP04への製品機能追加や新規lower probeは前提にしない。
+カーネルからの要求も個別に扱う。例えば [IoGetDeviceObjectPointer](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetdeviceobjectpointer) は要求アクセスとマウント状態で到達するスタックが変わり得る。これをユーザーの直接オープンの実経路とみなさない。Windowsで同一要求と最初の作用を独立に結合できる記録元はまだ確定していない。現状のP04への製品機能追加や新規lower probeは前提にしない。
+
+## Windowsの記録から判断できる範囲
+
+[SDKの発行側と取得処理](../../experiments/d01-direct-open/README.md)と[既存書庫を読む判定器](../../crates/cache-probe-core/examples/d01_open/mod.rs)を接続した。[根拠と制約](../evidence/P04.md#dec-open-implementation)は保存済みETL、合成イベント、ユーザーモードの実動を区別する。初回は使い捨てRAM LUの1区画のみ。SSD、機種、プロセス名、ホストの管理権限から通過を推定しない。
+
+| 取得できた記録 | 限定した判定 | 次に変わる判断 |
+| --- | --- | --- |
+| 同期呼出しの同じ区間で `partmgr` が未復帰のままP04のdispatchに入り、その内側で一つの直下呼出しとP04の追跡完了を識別 | その標本でP04が最初のdispatchだという仮説は不成立。復帰済みの先行呼出しを祖先に含めない | 同じ位置でGROWを繰り返さず、先行層が当該CREATEを処理・変換できる根拠を優先。仮に先に作用し得るなら、この位置だけで入口を守る案を外す |
+| P04が観測上の最初で、内側に別の受け手の呼出しを確認 | 観測した入れ子の順序のみ成立。未観測の先行処理者や旧権限は残る | 実効配置を再現できる根拠と初回からの連続管理を確認する。制限の強さはまだ決めない |
+| 観測したdispatchが1件で、その同じスレッドの呼出し内に完了処理の開始と復帰が収まる。P04標本なし | 観測範囲内の単独呼出し。局所終端、P04不通過とも判定不能 | 子だけで生じた場合は子の受信先と終端の確認に絞る。親の通過例で補わない |
+| 別名なし、オープン失敗、ファイル側記録なし、番号違い、早期終了、欠落 | 個別の発行結果、成立済みの先行区間、帰属不能な標本を分ける。OSの拒否をP04の拒否としない | 対象または証拠を追加できる見込みがなければその構成を除外候補にする。媒体変更へ進まない |
+
+[Microsoftの参照実装](https://github.com/microsoft/perfview/blob/60db56b23ebf8995fcd202012c5ff070f1fb52ef/src/TraceEvent/Parsers/KernelTraceEventParser.cs#L5830-L5836)はファイル作成の `IrpPtr` を `FLT_CALLBACK_DATA` と注記する。ドライバーの[要求識別フィールド](https://github.com/microsoft/perfview/blob/60db56b23ebf8995fcd202012c5ff070f1fb52ef/src/TraceEvent/Parsers/kerneltraceeventparser.mof#L1123-L1152)と数値が等しくても、発行・受信・処理の共通番号にはならない。片側の記録が使えないときは、同じ発行スレッドと操作区間に限った `window_only` を独立に残す。これだけで照合判定を格上げしない。
+
+**ここでの終了点。** 親の二つの名前と子について、各CREATEと後続照会の標本を上の区分で記録すれば、今回の観測可否を判定できる。`Crossed`、`BeforeCandidate`、`LocalRefusal` をWindowsで認定するには、独立した元要求・対象・受け手の終端と処理能力の根拠が別途要る。上位入口の拒否や保留の実証と、[#113の停止完了](io-coverage.md#d01-stop-model)も別の終了条件とする。
 
 ## ホストで検証する判定
 
@@ -51,7 +66,7 @@
 
 [compatibility.rs](../../crates/cache-model/tests/replay_contract/d01_position/compatibility.rs) は、必要な入口と強制条件を外部から完全に与えた場合に限り、[4案](../adr/0022-d01-direct-open-compatibility.md)を順に比較する。通常動作の維持を前提に、アクセスの二つのデータビットの全組合せと必須の開き方の全ての部分集合を別の許可表と照合する。オープン拒否時だけアクセス指定0へ戻る例では、残る権限と照会内容も調べる。NVMeの二つの初回入力は形式を区別するだけで、どちらも許可しない。有限の例から構成の完全性は得られない。
 
-## 実機選定後に残すこと
+## 実機選定への依存を分ける
 
 | 実施場所 | 判断を変える最小の作業 | 打ち切る条件 |
 | --- | --- | --- |
@@ -59,4 +74,4 @@
 | 破棄可能な隔離Windows | 上記の経路と権限の対応、開始時の競合、マウント・通常ファイルI/O・回復、必要な診断・VSSの成否を対象別に比較。配置が成立した候補に限り、別の承認下で元の変更を最初の作用前に拒否して転送0回、継続を許すものでは保留中0回・解除後1回を検証 | 対象の取り違え、制御より先の作用、通常利用の破壊、対応不能な欠落で停止。証拠保全と撤去・基準復元を確認。変更試験を照会に混ぜない |
 | 選定した物理機器でしか決まらない部分 | 仮想機器で代用できない実コントローラー、miniport、FW、機器固有の管理経路と障害・再認識の挙動。原本での診断用読取り、装置やアダプター内の処理をソースと実構成で確認する。実機固有の変更・障害試験は必要性を再判定し、専用の破棄可能機器と別承認が前提 | 制御不能な経路、実際の終端・所有権や通常動作を証明できない組合せは除外。利用中の原本で試さない |
 
-#115の選定は保留。現時点では上記3段の実行を開始しない。新規の構成変更、権限付与、署名・登録・ロード、有効化の承認は含まれない。
+#115の選定は保留。使い捨てLUによる呼出し順の観測は実機選定を待たず準備できる。新規の構成変更、権限付与、署名・登録・ロード、有効化の承認は含まれない。

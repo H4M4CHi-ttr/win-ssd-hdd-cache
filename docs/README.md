@@ -22,7 +22,8 @@
 | [main統合・D02受入履歴](evidence/2026-11-02-main-integration.md) | PR54〜67、CI、公開範囲、残るlab/owner gate |
 | [host基盤の受入履歴](evidence/2026-11-02-host-foundation.md) | 統合前の10実装、独立レビュー、Linux/Windows実行結果 |
 | [D01捕捉境界](adr/0004-interception-boundary.md) | [経路別の証拠と未受入条件](contracts/io-coverage.md)を比較。捕捉位置は未採択 |
-| [保護中の直接オープンと互換性](adr/0022-d01-direct-open-compatibility.md) | [ディスクと子区画の観測条件](contracts/d01-open-observation.md)と、通常のNTFS利用・読取りを残す4案。製品採択前の比較 |
+| [保護中の直接オープンと互換性](adr/0022-d01-direct-open-compatibility.md) | [ディスクと子区画の観測条件](contracts/d01-open-observation.md)と、通常のNTFS利用・読取りを残す4案。比較順は開発方針として採用、製品方式の最終採択は保留 |
+| [直接オープンをWindowsで観測する境界](adr/0023-d01-windows-open-observation.md) | [発行と取得記録の照合](../experiments/d01-direct-open/README.md)。発行側、ドライバーの呼出し順、最初の作用を区別。隔離Windowsでの実測前 |
 | [D01のNTFS拒否実験](adr/0021-d01-ntfs-veto-experiment.md) | 対象のロック・マウント解除を転送前に拒否する独立実験。観測専用P04と区別し、実行には別承認が必要 |
 | [D02整合性契約](adr/0013-coherence-model.md) | 受入済みportable traceと有限checkerの範囲 |
 | [D03 engine比較](adr/0005-cache-engine.md) / [境界](contracts/engine.md) / [実測](evidence/D03.md) | OCF source調査とoriginal Rust host spike。Windows/製品受入とは別 |
