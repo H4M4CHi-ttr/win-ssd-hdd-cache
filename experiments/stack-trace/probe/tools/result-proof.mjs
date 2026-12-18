@@ -57,6 +57,7 @@ export const requiredD01 = Object.freeze([
   'd01_stop::rounds::dsm::destination_coordinates_and_exact_bounds_are_not_interchangeable',
   'd01_stop::rounds::dsm::truncation_aliasing_and_unsupported_inputs_cannot_supply_authority',
   'd01_stop::windows_source::completed_source_and_returned_send_reference_are_independent',
+  'd01_stop::rounds::dsm::owner::only_the_held_incarnation_and_bytes_may_reach_the_model_recipient',
   'd01_stop::stop_seals_the_unsent_parent_not_just_the_count',
 ]);
 
