@@ -49,6 +49,10 @@
 
 [Microsoftの参照実装](https://github.com/microsoft/perfview/blob/60db56b23ebf8995fcd202012c5ff070f1fb52ef/src/TraceEvent/Parsers/KernelTraceEventParser.cs#L5830-L5836)はファイル作成の `IrpPtr` を `FLT_CALLBACK_DATA` と注記する。ドライバーの[要求識別フィールド](https://github.com/microsoft/perfview/blob/60db56b23ebf8995fcd202012c5ff070f1fb52ef/src/TraceEvent/Parsers/kerneltraceeventparser.mof#L1123-L1152)と数値が等しくても、発行・受信・処理の共通番号にはならない。片側の記録が使えないときは、同じ発行スレッドと操作区間に限った `window_only` を独立に残す。これだけで照合判定を格上げしない。
 
+[第4試行の追加表示](../evidence/P04.md#dec-open-9da405ea)では、ドライバー側に発行PID・TIDがない標本を `unattributed_intervals` に分離した。開始マーカーのETW時刻より後、復帰マーカーの発行側採時より前の呼出しを数える。番号照会区間で呼出し・復帰・追跡完了がそろっても、復帰時刻の同値は順序不明、処理者への帰属は保留。CREATEのFileIo上の生存記録と混ぜない。ここに現れる順序だけでは上表の同期呼出しに関する反証は成立しない。
+
+**次の判別点。** 子は[列挙と直親照合の内訳](../../experiments/d01-direct-open/README.md#separate-topology-check)を先に確認し、親と同じノードや別の親を代用しない。親は `fltmgr` の標本が得られたため、[Filter Managerが把握するボリューム](https://learn.microsoft.com/en-us/windows/win32/api/fltuser/nf-fltuser-filtervolumefindfirst)と当該装置の関係を調べる価値がある。[RAWの型](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltuserstructures/ne-fltuserstructures-_flt_filesystem_type)が存在しても、この標本がRAWを通った証明にはならない。名前一致は調査の手掛かりに限る。既存の[NTFS専用実験](../../experiments/d01-ntfs-veto/D01Veto.c)は別対象。候補として残すには、[実際の対象との対応](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltgetdiskdeviceobject)、同一世代の元CREATEを受けたこと、処理可能箇所と終端を独立に照合する。既存の権限、別の宛先、[指定インスタンスより下から始まる要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltcreatefile)は別途扱い、未解消なら有効化しない。
+
 **ここでの終了点。** 親の二つの名前と子について、各CREATEと後続照会の標本を上の区分で記録すれば、今回の観測可否を判定できる。`Crossed`、`BeforeCandidate`、`LocalRefusal` をWindowsで認定するには、独立した元要求・対象・受け手の終端と処理能力の根拠が別途要る。上位入口の拒否や保留の実証と、[#113の停止完了](io-coverage.md#d01-stop-model)も別の終了条件とする。
 
 ## ホストで検証する判定

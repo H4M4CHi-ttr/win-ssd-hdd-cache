@@ -81,7 +81,17 @@ struct Endpoint {
     std::wstring name;
     bool operator==(const Endpoint&)const=default;
 };
-inline Endpoint select(const GUID& kind,DEVINST parent=0) {
+// Optional counts for a separate metadata-only pass. Never use counts
+// to select an endpoint or to infer the absence of an OS partition.
+struct PartitionReport {
+    unsigned returned{},removed{},inactive{},on_disk_node{},other_parent{},direct{};
+    bool operator==(const PartitionReport&)const=default;
+};
+inline Endpoint select(const GUID& kind,DEVINST parent=0,PartitionReport* report=nullptr) {
+    if(report){
+        check(parent&&kind==children,"partition census scope");
+        *report={};
+    }
     Set set(kind);
     Endpoint matched;
     for(DWORD i=0;;++i){
@@ -89,6 +99,11 @@ inline Endpoint select(const GUID& kind,DEVINST parent=0) {
         SP_DEVICE_INTERFACE_DATA iface{};iface.cbSize=sizeof(iface);
         if(!SetupDiEnumDeviceInterfaces(set.info,nullptr,&kind,i,&iface)){
             check(GetLastError()==ERROR_NO_MORE_ITEMS,"interface enumeration");break;
+        }
+        if(report){
+            ++report->returned;
+            if(iface.Flags&SPINT_REMOVED)++report->removed;
+            else if(!(iface.Flags&SPINT_ACTIVE))++report->inactive;
         }
         if(!(iface.Flags&SPINT_ACTIVE)||(iface.Flags&SPINT_REMOVED))continue;
         alignas(SP_DEVICE_INTERFACE_DETAIL_DATA_W) std::array<unsigned char,4096> storage{};
@@ -101,6 +116,12 @@ inline Endpoint select(const GUID& kind,DEVINST parent=0) {
         if(parent){
             DEVINST found{};
             check(CM_Get_Parent(&found,dev.DevInst,0)==CR_SUCCESS,"partition ancestry");
+            if(report){
+                check(dev.DevInst&&found&&found!=dev.DevInst,"invalid devnode relation");
+                if(dev.DevInst==parent)++report->on_disk_node;
+                else if(found!=parent)++report->other_parent;
+                else ++report->direct;
+            }
             if(found!=parent)continue;
         }else if(!selected(dev.DevInst))continue;
         check(!matched.node&&dev.DevInst!=0,"ambiguous interface");
@@ -115,9 +136,9 @@ inline Endpoint select(const GUID& kind,DEVINST parent=0) {
 }
 struct Targets {
     Endpoint disk,child;
-    static Targets resolve(){
+    static Targets resolve(PartitionReport* report=nullptr){
         auto d=select(disks);
-        auto c=select(children,d.node);
+        auto c=select(children,d.node,report);
         check(c.node!=d.node&&c.name!=d.name&&d.name!=canonical&&c.name!=canonical,"interface collision");
         return {d,c};
     }
