@@ -40,6 +40,14 @@ def extension_input(anchor, before):
 
 
 def review_denial(app, rows, qpc_frequency):
+    return _upper(app, rows, qpc_frequency, deny=True)
+
+
+def review_pass(app, rows, qpc_frequency):
+    return _upper(app, rows, qpc_frequency, deny=False)
+
+
+def _upper(app, rows, qpc_frequency, *, deny):
     require(type(app) is dict and type(rows) is list and 7 <= len(rows) <= 1024, 'window')
     expected = extension_input(app['anchor'], app['before'])
     prior, after = geometry(app['before'], 33), geometry(app['after'], 33)
@@ -57,7 +65,7 @@ def review_denial(app, rows, qpc_frequency):
     for r in rows:
         require(type(r) is dict and set(r) == FIELDS and
                 all(type(x) is int and 0 <= x < 1 << 63 for x in r.values()) and
-                (r['id'], r['version'], r['size'], r['lost']) == (4, 1, 32, 0) and
+                (r['id'], r['version'], r['size'], r['lost']) == (4 if deny else 6, 1, 32, 0) and
                 r['tick'] > 0 and r['minor'] < 256, 'trace envelope')
     seq = sorted(rows, key=lambda r: r['seq'])
     require([r['seq'] for r in seq] == list(range(1, len(rows)+1)), 'missing or duplicate')
@@ -72,10 +80,16 @@ def review_denial(app, rows, qpc_frequency):
     # be silently omitted from the selected history.
     require(len(controls) == 3 and
             [(r['kind'], r['code'], r['status'], r['declared']) for r in controls] ==
-            [(3, QUERY, 0, 0), (4, EXTEND, 0xc0000022, 8), (3, QUERY, 0, 0)], 'control series')
+            [(3, QUERY, 0, 0), (4 if deny else 3, EXTEND, 0xc0000022 if deny else 0, 8),
+             (3, QUERY, 0, 0)], 'control series')
     for r, lo, hi in zip(controls, (pre_start, enter, read), (pre_end, leave, returned), strict=True):
         require((r['minor'],r['pid'],r['tid']) == (0,app['pid'],app['tid']) and
                 lo + 1 < r['tick'] < hi - 1, 'thread or clock boundary')
+    if not deny:
+        return dict(local_pass_sequence=controls[1]['seq'],
+                    api_success=app['success'] and app['error'] == app['bytes'] == 0,
+                    ntfs_grew=after[1] in (67583, 67584) and after[2] > prior[2],
+                    independent_lower_count=None, media_unchanged=None)
     return dict(local_denial_sequence=controls[1]['seq'],
                 api_denied=not app['success'] and app['error'] == 5 and app['bytes'] == 0,
                 same_ntfs_geometry=prior == after, independent_lower_count=None, media_unchanged=None)

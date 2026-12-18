@@ -72,7 +72,11 @@ static NTSTATUS Subscribe(const GUID *id,PVOID cb,PVOID context,PREGHANDLE handl
 static NTSTATUS Event(REGHANDLE handle,PCEVENT_DESCRIPTOR desc,const GUID *activity,
                       ULONG count,PEVENT_DATA_DESCRIPTOR data) {
     assert(FakeProvider && handle && desc->Version==1 && !activity && count==1);
-#ifdef D01_LAB_EXTEND
+#if defined(D01_LAB_WITNESS)
+    assert(desc->Id==5);
+#elif defined(D01_LAB_PASS)
+    assert(desc->Id==6);
+#elif defined(D01_LAB_EXTEND)
     assert(desc->Id==4);
 #else
     assert(desc->Id==3);

@@ -12,10 +12,26 @@
 DRIVER_INITIALIZE DriverEntry;
 #define EVENT_CAP 1024
 #define NAME_CAP 96
+#if (defined(D01_LAB_WITNESS) || defined(D01_LAB_PASS)) && !defined(D01_LAB_EXTEND)
+#error Extension roles require D01_LAB_EXTEND
+#endif
+#if defined(D01_LAB_PASS) && defined(D01_LAB_WITNESS)
+#error Select only one role per binary
+#endif
+#ifdef D01_LAB_WITNESS
+static const GUID Provider = {0x49c0b2d8,0x64e8,0x4868,{0x86,0x23,0x4c,0x67,0x28,0x4a,0x12,0x1d}};
+#else
 static const GUID Provider = {0x9c5fdaae,0x9bd4,0x44ac,{0x96,0xcd,0xf6,0xa4,0x73,0x8f,0x3d,0xb3}};
+#endif
 #ifdef D01_LAB_EXTEND
 _Static_assert(FSCTL_EXTEND_VOLUME == 0x900f0, "volume control");
+#if defined(D01_LAB_WITNESS)
+static const EVENT_DESCRIPTOR Descriptor = {5,1,0,4,0,0,1};
+#elif defined(D01_LAB_PASS)
+static const EVENT_DESCRIPTOR Descriptor = {6,1,0,4,0,0,1};
+#else
 static const EVENT_DESCRIPTOR Descriptor = {4,1,0,4,0,0,1};
+#endif
 #else
 static const EVENT_DESCRIPTOR Descriptor = {3,1,0,4,0,0,1};
 #endif
@@ -162,6 +178,13 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI D01Pre(PFLT_CALLBACK_DATA data,
     const UCHAR minor = data->Iopb->MinorFunction;
     if (minor == IRP_MN_USER_FS_REQUEST || minor == IRP_MN_KERNEL_CALL) {
         const ULONG code = data->Iopb->Parameters.FileSystemControl.Common.FsControlCode;
+#if defined(D01_LAB_WITNESS) || defined(D01_LAB_PASS)
+        /* Receipt only, including LOCK and DISMOUNT. Never read the input
+         * buffer. A pass is not evidence that a lower layer accepted it. */
+        const ULONG size = code == FSCTL_EXTEND_VOLUME
+            ? data->Iopb->Parameters.FileSystemControl.Common.InputBufferLength : 0;
+        RecordLength(Pass, minor, code, STATUS_SUCCESS, size);
+#else
 #ifdef D01_LAB_EXTEND
         if (code == FSCTL_EXTEND_VOLUME) {
             const ULONG size = data->Iopb->Parameters.FileSystemControl.Common.InputBufferLength;
@@ -178,6 +201,7 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI D01Pre(PFLT_CALLBACK_DATA data,
             return FLT_PREOP_COMPLETE;
         }
         Record(Pass, minor, code, STATUS_SUCCESS);
+#endif
     } else {
         Record(Pass, minor, 0, STATUS_SUCCESS);
     }
