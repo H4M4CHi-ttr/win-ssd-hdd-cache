@@ -2,11 +2,11 @@
   "name": "P04 observer source build-only proof",
   "on": {
     "pull_request": {
-      "paths": ["experiments/d01-ntfs-veto/**", "experiments/stack-trace/**", "experiments/rust-wdk/tools/**", "crates/cache-capture-core/**", "crates/cache-probe-core/**", "crates/cache-probe-collector/**", "crates/cache-types/**", "crates/cache-model/**", "tests/fixtures/capture-probe-v1/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "docs/contracts/upper-candidate-probe-v1.md", ".github/workflows/probe-build-proof.yml"]
+      "paths": ["experiments/d01-direct-open/**", "experiments/d01-ntfs-veto/**", "experiments/stack-trace/**", "experiments/rust-wdk/tools/**", "crates/cache-capture-core/**", "crates/cache-probe-core/**", "crates/cache-probe-collector/**", "crates/cache-types/**", "crates/cache-model/**", "tests/fixtures/capture-probe-v1/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "docs/contracts/upper-candidate-probe-v1.md", ".github/workflows/probe-build-proof.yml"]
     },
     "push": {
       "branches": ["main"],
-      "paths": ["experiments/d01-ntfs-veto/**", "experiments/stack-trace/**", "experiments/rust-wdk/tools/**", "crates/cache-capture-core/**", "crates/cache-probe-core/**", "crates/cache-probe-collector/**", "crates/cache-types/**", "crates/cache-model/**", "tests/fixtures/capture-probe-v1/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "docs/contracts/upper-candidate-probe-v1.md", ".github/workflows/probe-build-proof.yml"]
+      "paths": ["experiments/d01-direct-open/**", "experiments/d01-ntfs-veto/**", "experiments/stack-trace/**", "experiments/rust-wdk/tools/**", "crates/cache-capture-core/**", "crates/cache-probe-core/**", "crates/cache-probe-collector/**", "crates/cache-types/**", "crates/cache-model/**", "tests/fixtures/capture-probe-v1/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "docs/contracts/upper-candidate-probe-v1.md", ".github/workflows/probe-build-proof.yml"]
     }
   },
   "permissions": { "contents": "read" },
@@ -25,7 +25,7 @@
         { "name": "Record toolchain and source", "run": "rustc --version --verbose\ncargo --version\nnode --version\ncc --version\ngit rev-parse HEAD\ngit rev-parse 'HEAD^{tree}'" },
         {
           "name": "D01 offline receipt tests",
-          "run": "set -euo pipefail\nfor suite in d01-ntfs-veto/test_pending d01-ntfs-veto/test_hold_evidence d01-ntfs-veto/test_bypass_query stack-trace/probe/tools/test_disk_model_scope; do\n  log=\"$RUNNER_TEMP/${suite##*/}.log\"\n  python3 -I -B \"experiments/$suite.py\" 2>&1 | tee \"$log\"\n  grep -Eq '^Ran [1-9][0-9]* tests? in ' \"$log\"\n  grep -Eq '^OK[[:space:]]*$' \"$log\"\ndone"
+          "run": "set -euo pipefail\nfor suite in d01-ntfs-veto/test_pending d01-ntfs-veto/test_hold_evidence d01-ntfs-veto/test_extend_evidence d01-ntfs-veto/test_bypass_query stack-trace/probe/tools/test_disk_model_scope; do\n  log=\"$RUNNER_TEMP/${suite##*/}.log\"\n  python3 -I -B \"experiments/$suite.py\" 2>&1 | tee \"$log\"\n  grep -Eq '^Ran [1-9][0-9]* tests? in ' \"$log\"\n  grep -Eq '^OK[[:space:]]*$' \"$log\"\ndone"
         },
         {
           "name": "Test fixed build policy and same-source fake DDI schedules",
