@@ -42,14 +42,30 @@ inline std::array<unsigned char,32> hash(const std::wstring& id) {
     check(r==0,"hash input");
     return digest;
 }
-inline bool selected(DEVINST dev) {
+inline bool matches_instance(DEVINST dev,const std::array<unsigned char,32>& expected) {
     wchar_t id[MAX_DEVICE_ID_LEN]{};
     check(CM_Get_Device_IDW(dev,id,MAX_DEVICE_ID_LEN,0)==CR_SUCCESS,"instance unavailable");
-    // Same UTF-16LE instance, including its terminal NUL, as the fixed lab selector.
+    // The WMI pin is uppercase ASCII. Compare the whole opaque instance,
+    // including the UTF-16 terminator. Do not fold other characters.
+    const auto n=wcsnlen_s(id,MAX_DEVICE_ID_LEN);
+    check(n&&n<MAX_DEVICE_ID_LEN,"instance length");
+    for(size_t i=0;i<n;++i){
+        if(id[i]<L'!'||id[i]>L'~')return false;
+        if(id[i]>=L'a'&&id[i]<=L'z')id[i]-=L'a'-L'A';
+    }
+    if(hash(id)!=expected)return false;
+    // A matching pin with a failed reverse lookup aborts the enumeration.
+    // Never fall through to another interface on an identity conflict.
+    DEVINST resolved{};
+    check(dev!=0&&CM_Locate_DevNodeW(&resolved,id,CM_LOCATE_DEVNODE_NORMAL)==CR_SUCCESS&&
+          resolved==dev,"unconfirmed instance binding");
+    return true;
+}
+inline bool selected(DEVINST dev) {
     constexpr std::array<unsigned char,32> expected{
         0x94,0x7a,0x0d,0x1e,0x97,0x32,0x40,0xed,0xf1,0x5d,0x30,0xc2,0x16,0x05,0x10,0x4e,
         0x12,0x78,0xf3,0xf7,0x50,0xeb,0x98,0x4d,0x47,0x32,0x5c,0x35,0x06,0x96,0xc4,0xe1};
-    return hash(id)==expected;
+    return matches_instance(dev,expected);
 }
 struct Set {
     HDEVINFO info;

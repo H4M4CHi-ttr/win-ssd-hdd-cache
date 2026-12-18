@@ -1,9 +1,29 @@
 // The only resources in this test are two unnamed process-local events
-// and one duplicate. No SetupDi enumeration, tracing or device access.
+// and one duplicate. Instance lookup and notifications are mocked.
+// No SetupDi enumeration, tracing or device access.
 #include "records.hpp"
 #include <cfgmgr32.h>
+#include <algorithm>
 
 namespace {
+constexpr wchar_t pinned[]=L"SYNTHETIC\\FIXED\\ONE";
+struct FakeIdentity {
+    std::wstring text;
+    DEVINST reverse=13;
+    CONFIGRET status=CR_SUCCESS;
+    unsigned lookups=0;
+} identity;
+CONFIGRET read_id(DEVINST dev,PWSTR out,ULONG count,ULONG flags){
+    if(dev!=13||!out||flags||identity.text.size()>=count)return CR_FAILURE;
+    std::copy_n(identity.text.c_str(),identity.text.size()+1,out);
+    return CR_SUCCESS;
+}
+CONFIGRET locate_id(PDEVINST result,DEVINSTID_W id,ULONG flags){
+    ++identity.lookups;
+    if(!result||!id||wcscmp(id,pinned)||flags!=CM_LOCATE_DEVNODE_NORMAL)return CR_FAILURE;
+    *result=identity.reverse;
+    return identity.status;
+}
 struct FakeRegistry {
     int registered=0,removed=0,fail_at=0;
     bool interrupt=false;
@@ -27,9 +47,29 @@ CONFIGRET drop_watch(HCMNOTIFICATION watch){
 }
 #define CM_Register_Notification add_watch
 #define CM_Unregister_Notification drop_watch
+#define CM_Get_Device_IDW read_id
+#define CM_Locate_DevNodeW locate_id
 #include "target.hpp"
 namespace {
 using namespace d01;
+void selector(){
+    const auto digest=d01::hash(pinned);
+    for(auto text:{pinned,L"Synthetic\\FiXed\\One"}){
+        identity={text};
+        check(matches_instance(13,digest)&&identity.lookups==1,"unresolved parent");
+        for(auto node:{14u,0u,13u}){
+            identity={text,node,static_cast<CONFIGRET>(node==13?CR_FAILURE:CR_SUCCESS)};
+            bool stopped=false;
+            try{(void)matches_instance(13,digest);}
+            catch(const std::runtime_error&){stopped=true;}
+            check(stopped&&identity.lookups==1,"matched digest without confirmed node");
+        }
+    }
+    for(auto text:{L"SYNTHETIC\\FIXED\\TWO",L"SYNTHETIC\\FIXED\\ON",L"SYNTHETIC\\FIXED\\ONE ",L"SYNTHETIC\\F\u0131XED\\ONE"}){
+        identity={text};
+        check(!matches_instance(13,digest)&&!identity.lookups,"changed full instance");
+    }
+}
 void retirement(int failure,bool interrupt){
     directory={};
     directory.fail_at=failure;
@@ -47,6 +87,7 @@ void retirement(int failure,bool interrupt){
         "missing, duplicate or racing removal");
 }
 void test() {
+    selector();
     Handles h;
     h.guard.h=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     Unique source,copy;
@@ -67,7 +108,7 @@ void test() {
     retirement(0,true);
     check(directory.callback(nullptr,nullptr,CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL,nullptr,0)==ERROR_SUCCESS,
           "late callback uses process state only");
-    std::puts("D01_HANDLE_EVENT_ONLY distinct same grant lifetime and mock notification retirement");
+    std::puts("D01_HANDLE_EVENT_ONLY fixed identity and reverse lookup, distinct same grant lifetime and mock notification retirement");
 }
 }
 int main(){
