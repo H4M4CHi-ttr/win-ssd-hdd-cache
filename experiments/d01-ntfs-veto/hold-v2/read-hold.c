@@ -16,27 +16,48 @@ typedef struct {
 _Static_assert(sizeof(Scalar)==24 && offsetof(Scalar,paging)==16 &&
     offsetof(Scalar,stack_flags)==20,"write observation v1");
 static const GUID veto={0x9c5fdaae,0x9bd4,0x44ac,{0x96,0xcd,0xf6,0xa4,0x73,0x8f,0x3d,0xb3}};
+#ifdef D01_LAB_EXTEND
+enum { GuardId = 4, GuardVersion = 1 };
+typedef struct {
+    uint64_t seq;
+    uint32_t kind,minor,code,status,lost,declared;
+} Guard;
+_Static_assert(sizeof(Guard)==32 && offsetof(Guard,declared)==28,"extension v1");
+#else
+enum { GuardId = 3, GuardVersion = 2 };
 typedef struct {
     uint64_t seq;
     uint32_t kind,minor,code,status,lost,cookie,bytes,reserved;
 } Guard;
 _Static_assert(sizeof(Guard)==40 && offsetof(Guard,status)==20,"hold event v2");
+#endif
 static unsigned seen,bad;
 static void WINAPI consume(PEVENT_RECORD r)
 {
     const EVENT_DESCRIPTOR *d=&r->EventHeader.EventDescriptor;
     if(!memcmp(&r->EventHeader.ProviderId,&veto,sizeof(veto))){
         Guard g;
-        if(d->Id!=3 || d->Version!=2 || d->Opcode || d->Task || d->Channel ||
+        if(d->Id!=GuardId || d->Version!=GuardVersion || d->Opcode || d->Task || d->Channel ||
            d->Level!=4 || (d->Keyword & 0x0000ffffffffffffULL)!=1 ||
            !r->UserData || r->UserDataLength!=sizeof(g) || seen>=4096 ||
            r->EventHeader.TimeStamp.QuadPart<=0){bad=1;return;}
         memcpy(&g,r->UserData,sizeof(g));
+#ifdef D01_LAB_EXTEND
+        if (!g.seq || g.seq>1025 || !g.kind || g.kind>6 || g.lost || g.minor>255 ||
+            (g.declared && (g.kind!=4 || g.code!=0x900f0))) { bad=1;return; }
+        ++seen;
+        printf("{\"id\":4,\"version\":1,\"size\":32,\"seq\":%llu,\"kind\":%u,"
+               "\"minor\":%u,\"code\":%u,\"status\":%u,\"lost\":%u,\"declared\":%u,"
+               "\"tick\":%llu,\"pid\":%lu,\"tid\":%lu}\n",
+               g.seq,g.kind,g.minor,g.code,g.status,g.lost,g.declared,
+               (uint64_t)r->EventHeader.TimeStamp.QuadPart,r->EventHeader.ProcessId,r->EventHeader.ThreadId);
+#else
         if(g.seq==0 || g.seq>1025 || !g.kind || g.kind>15 || !g.cookie || g.cookie>0xffffff || g.reserved || g.lost || g.minor>255){bad=1;return;}
         ++seen;
         printf("{\"id\":3,\"version\":2,\"size\":40,\"seq\":%llu,\"kind\":%u,"
                "\"minor\":%u,\"code\":%u,\"status\":%u,\"cookie\":%u,\"bytes\":%u,\"tick\":%llu}\n",
                g.seq,g.kind,g.minor,g.code,g.status,g.cookie,g.bytes,(uint64_t)r->EventHeader.TimeStamp.QuadPart);
+#endif
         return;
     }
     if(memcmp(&r->EventHeader.ProviderId,&provider,sizeof(provider)))return;
@@ -60,7 +81,7 @@ static int vectors(const wchar_t *name,int isGuard)
     EVENT_RECORD r={0};unsigned char v[40];size_t size=isGuard?sizeof(Guard):sizeof(Scalar);
     r.EventHeader.ProviderId=isGuard?veto:provider;
     r.EventHeader.EventDescriptor=(EVENT_DESCRIPTOR){2,1,0,4,0,0,1};
-    if(isGuard){r.EventHeader.EventDescriptor.Id=3;r.EventHeader.EventDescriptor.Version=2;}
+    if(isGuard){r.EventHeader.EventDescriptor.Id=GuardId;r.EventHeader.EventDescriptor.Version=GuardVersion;}
     r.EventHeader.TimeStamp.QuadPart=1;
     r.UserData=v;
     size_t n=0;

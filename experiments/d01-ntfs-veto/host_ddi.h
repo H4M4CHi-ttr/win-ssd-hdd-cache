@@ -71,7 +71,12 @@ static NTSTATUS Subscribe(const GUID *id,PVOID cb,PVOID context,PREGHANDLE handl
 }
 static NTSTATUS Event(REGHANDLE handle,PCEVENT_DESCRIPTOR desc,const GUID *activity,
                       ULONG count,PEVENT_DATA_DESCRIPTOR data) {
-    assert(FakeProvider && handle && desc->Id==3 && desc->Version==1 && !activity && count==1);
+    assert(FakeProvider && handle && desc->Version==1 && !activity && count==1);
+#ifdef D01_LAB_EXTEND
+    assert(desc->Id==4);
+#else
+    assert(desc->Id==3);
+#endif
     ULONG v[8];
     assert(data->Size==sizeof(v));
     memcpy(v,(const void*)(ULONG_PTR)data->Ptr,sizeof(v));
