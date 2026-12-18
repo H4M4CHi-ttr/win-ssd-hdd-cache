@@ -48,6 +48,6 @@ mainからの元の10コミットをそのまま取り込まず、保存済み�
 | --- | --- | --- |
 | #112 | [親の元CREATEを追う設計](../adr/0023-d01-windows-open-observation.md#dec18-live-kd)と[代替の早期判定](../contracts/io-coverage.md#d01-fixed-volume-check) | シンボルと停止境界を確認後、1件の元要求・付与・実ハンドルの対応。既存の3経路収録は反復しない |
 | #113 | [IOCPと遅い取消し](../evidence/P04.md#dec18-cancel)。単独で審査可能 | 実サービスの終了、発行元・全child・SSDの使用終了とFLUSH順 |
-| #114 | [通過・拒否・受動受領](../evidence/P04.md#dec18-extend)と[実施条件](../../experiments/d01-ntfs-veto/README.md#registered-extend)。発行器、実際の装着順照合、収録・判定器を同じ版で扱う | 非保護時の下位受領と実拡張が最優先。成立と復旧を確認後のみ別試行で拒否を比較 |
+| #114 | [Windowsでの非保護対照A](../evidence/P04.md#dec18-extend-a)でNTFSの実拡張と独立下位受領1件を確認。保全・復元・残留確認は完了 | 解除の数値結果と両層の終端、監視境界、通信重複・MBR履歴の判定が残る。[比較条件](../../experiments/d01-ntfs-veto/README.md#registered-extend)は未充足。Bは未発行 |
 | #116 | [入力範囲の取得](../evidence/P04.md#dec18-range)。P04の形式とは独立 | 保留前後の入力、転送先・拒否を直接確認。実験の表の検査から破壊的操作を許可しない |
 | #3 CI・#115 | 先行の#114、#116と#128の後に[ホスト検査](../development.md)を接続。受入対象は合成処理の実行証跡まで | [実機候補](2026-12-17-d01-device-pair.md)は到着待ち。個体・接続先・ドライバー・健全性の取得は未実施 |
