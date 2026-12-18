@@ -174,6 +174,8 @@ The four bits after `probe` report whether the Windows record would be reusable,
 
 The buffer and OVERLAPPED stay allocated for the lifetime of the process. This measures the decision to reuse, not physical reuse. A source read holds no SSD slot. The sender can still own the request after the API returns. Completion before the API returns, cancellation races on a real device, firmware completion and DMA remain untested. Never port the lock held across this isolated pipe call to a kernel forwarding path.
 
+The separate `python -I -B check_source_owner.py --late-cancel` case writes one pattern to the local pipe after the stop. It simulates loss of the sender's authority, waits on an ordinary unsuppressed event, then checks [CancelIoEx](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex) for ERROR_NOT_FOUND. The packet must still be dequeued and the last producer reference released. The old successful result must not be copied. The checker requires an actual successful 4096-byte completion and no change claim. Other outcomes are held. This is an opt-in Windows test outside the pinned five-case receipt. It never starts or kills a management service.
+
 <a id="registered-extend"></a>
 ### #114. Independent NTFS extension candidate
 

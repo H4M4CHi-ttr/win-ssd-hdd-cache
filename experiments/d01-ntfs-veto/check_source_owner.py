@@ -30,11 +30,14 @@ def expected(case):
         middle = pending + blocked + retired + [waiting, 'cancel-request', waiting, 'packet 995 0']
     elif case == 'warm':
         middle = pending + retired + [waiting] + returned
+    elif case == 'late-cancel':
+        middle = pending + blocked + ['owner-lost', 'event', 'not-found 1168', waiting]
+        middle += returned + [waiting] + retired
     else:
         raise ValueError('case')
     if case == 'warm':
         last = ['probe 1 1 0 0', 'end 1 1 4096']
-    elif case == 'cancel':
+    elif case in ('cancel', 'late-cancel'):
         last = ['probe 1 0 0 0', 'end 1 1 0']
     else:
         last = ['probe 1 0 1 0', 'claim', 'probe 1 0 0 0',
@@ -43,7 +46,8 @@ def expected(case):
 
 
 def run():
-    check(sys.platform == 'win32' and not sys.argv[1:], 'Windows x64 with its SDK required')
+    late = sys.argv[1:] == ['--late-cancel']
+    check(sys.platform == 'win32' and (late or not sys.argv[1:]), 'Windows x64 with its SDK required')
     rows = []
     with tempfile.TemporaryDirectory(prefix='d01-source-') as folder:
         exe = Path(folder) / 'source_owner.exe'
@@ -54,14 +58,15 @@ def run():
         if build.returncode:
             sys.stderr.buffer.write(build.stdout + build.stderr)
             raise RuntimeError("SDK build failed")
-        for case in CASES:
+        for case in (('late-cancel',) if late else CASES):
             proc = subprocess.run([str(exe), case], cwd=folder, capture_output=True, timeout=15)
             text = proc.stdout.decode('ascii').replace('\r\n', '\n')
             print(text, end='', flush=True)
             check(proc.returncode == 0 and not proc.stderr, (case, proc.returncode, proc.stderr[:160]))
             check(text == expected(case), ('unexpected source history', case))
             rows.append(text)
-    check(''.join(rows) == RECEIPT.read_text(encoding='ascii'), 'different from the retained receipt')
+    if not late:
+        check(''.join(rows) == RECEIPT.read_text(encoding='ascii'), 'different from the retained receipt')
 
 
 if __name__ == '__main__':

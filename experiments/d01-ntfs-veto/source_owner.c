@@ -14,11 +14,12 @@ enum { Size = 4096, Limit = 3000, Generation = 1, Parent = 9 };
 static SRWLOCK cut = SRWLOCK_INIT;
 static HANDLE input, peer, queue, go, issued, release, dropped, leave;
 static OVERLAPPED connect_op, source;
+static HANDLE late_event;
 static const ULONG_PTR key = ((ULONG_PTR)Generation << 16) | Parent;
 static BYTE buffer[Size], fixture[Size], next_stage[Size];
 static struct {
     int stopped, sent, unsent, producer_gone, packet, success;
-    int calls, claimed, lower, staged;
+    int calls, claimed, lower, staged, abandoned;
 } job;
 
 static void fail(int line, DWORD err)
@@ -110,7 +111,7 @@ static int reusable(void)
 
 static int may_claim(void)
 {
-    return job.stopped && reusable() && (job.unsent || job.success) && !job.claimed;
+    return job.stopped && !job.abandoned && reusable() && (job.unsent || job.success) && !job.claimed;
 }
 
 static void probe(void)
@@ -178,6 +179,18 @@ static void collect(int cancel)
         probe();
     } else {
         REQUIRE(WriteFile(peer, fixture, Size, &bytes, NULL) && bytes == Size);
+        if (job.abandoned) {
+            /* An ordinary event, with no IOCP suppression bit. Observe a
+             * completed operation while its packet has yet to be consumed.
+             * Neither signal nor failed cancellation releases this context. */
+            wait_for(late_event);
+            puts("event");
+            BOOL requested = CancelIoEx(input, &source);
+            DWORD error = requested ? ERROR_SUCCESS : GetLastError();
+            REQUIRE(!requested && error == ERROR_NOT_FOUND);
+            printf("not-found %lu\n", error);
+            probe();
+        }
     }
     bytes = MAXDWORD;
     ok = GetQueuedCompletionStatus(queue, &bytes, &value, &op, Limit);
@@ -208,6 +221,7 @@ static void finish(HANDLE thread)
     REQUIRE(GetExitCodeThread(thread, &result) && !result);
     REQUIRE(!GetQueuedCompletionStatus(queue, &n, &value, &op, 0) && !op && GetLastError()==WAIT_TIMEOUT);
     REQUIRE(reusable());
+    if (late_event) REQUIRE(CloseHandle(late_event));
     for (size_t i=0; i<ARRAYSIZE(handles); ++i) REQUIRE(CloseHandle(handles[i]));
     for (int i=0; i<Size; ++i) REQUIRE(next_stage[i] == (job.staged ? fixture[i] : 0xa5));
     printf("end %d %d %d\n", job.calls, job.packet, job.staged);
@@ -218,18 +232,27 @@ int main(int argc, char **argv)
     if (argc!=2) return 2;
     const int withdraw = !strcmp(argv[1],"withdraw"), first = !strcmp(argv[1],"packet-first");
     const int cancel = !strcmp(argv[1],"cancel"), warm = !strcmp(argv[1],"warm");
-    if (!withdraw && !first && !cancel && !warm && strcmp(argv[1],"producer-first")) return 2;
+    const int late = !strcmp(argv[1],"late-cancel");
+    if (!late && !withdraw && !first && !cancel && !warm && strcmp(argv[1],"producer-first")) return 2;
     setup();
+    if (late) source.hEvent = late_event = once();
     printf("case %s\nreserve %d %d\n", argv[1], Generation, Parent);
     HANDLE thread = CreateThread(NULL, 0, producer, NULL, 0, NULL);
     REQUIRE(thread != NULL);
     if (withdraw) stop();
     start_read(withdraw);
     if (!withdraw && !warm) stop();
-    if (first) collect(0);
+    if (late) {
+        /* Service authority loss is simulated. The I/O is real. */
+        AcquireSRWLockExclusive(&cut);
+        job.abandoned = 1;
+        ReleaseSRWLockExclusive(&cut);
+        puts("owner-lost");
+    }
+    if (first || late) collect(0);
     release_producer();
-    if (!withdraw && !first) collect(cancel);
-    if (!warm && !cancel) {
+    if (!withdraw && !first && !late) collect(cancel);
+    if (!warm && !cancel && !late) {
         REQUIRE(may_claim());
         job.claimed = 1;
         puts("claim");
