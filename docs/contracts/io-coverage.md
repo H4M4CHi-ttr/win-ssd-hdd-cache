@@ -125,6 +125,8 @@ API名はqueryの実行許可でも、全OSで利用できる保証でもない�
 
 **複数回の停止。** [次のホスト対照](../evidence/P04.md#dec-rounds-113)では、要求IDを世代内だけで使い、次の空の世代では同じ番号を再利用できた。前世代の未完了I/Oを残したまま切り替えない。遅れて届く完了の複製、停止理由の解除、旧発行権を当代に適用しない。二つの管理要求と各FLUSHに順序があるときは、各自より前の処理を待ち、後続の処理を完了条件に含めない。最初のFLUSHの処理中でも受理した原本WRITEは、その後に順序付けられたFLUSHの先行集合に残す。途中の管理要求の局所取消では外さない。管理サービス再接続による再開は、全所有者の終了、全停止理由の解消、呼出し側が順序付けた全FLUSHの成功と、明示的な外部再検証を別に要求する実験案。管理要求が0件でも先行FLUSHを落とさない。元からFLUSHがないときに新たな同期を発行する試験ではない。サービスが戻っただけでは許可しない。確認と再開の間に状態が変わり得る場合、直前の状態が同じに見えても古い確認結果を再利用しない。[分割した判断の対照](../../crates/cache-model/tests/replay_contract/d01_stop/rounds/race.rs)では、確定時の再検査と外部確認の失効を区別した。
 
+**発行者の残る参照。** [Windowsの補充元対照](../evidence/P04.md#dec-issuer-ref)で、未送信の確認や子の成功終端の後も、発行処理が要求を参照し得た。試験では停止時に残る発行者を独立した停止理由として数え、最後の参照を返した時点で解除した。両者のうち先に届いた一方だけで管理要求を通さない。補充元READの制御記録・バッファとSSDの領域は別の資源。実カーネルでは同期完了を許す引渡しと、参照が残る間に解放しない根拠が要る。
+
 <a id="d01-enforcement-candidates"></a>
 ### 既存NTFSを維持する場合の具体案（2026-12-17）
 
@@ -181,7 +183,7 @@ API名はqueryの実行許可でも、全OSで利用できる保証でもない�
 | Issue・既存AC | ここまでに確定したこと | 次に必要な最小の根拠と判定 |
 | --- | --- | --- |
 | [#112](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/112) AC1・3 | [既存の登録指定](../evidence/P04.md#dec-base-level)ではpartmgrより上の順序を保証できない。単一名の保持も不足。[Windows観測用の発行・解析](../evidence/P04.md#dec-open-implementation)は準備済みで、実測前 | [各入口での対照](#d01-ingress-cut)に沿い、[照合条件](d01-open-observation.md)を用い、実構成で親・子・ボリュームそれぞれの最初の処理者と、手前の対象限定の強制点を結び付ける。登録根拠が得られた場合だけ、別名・既存ハンドルを含む処理前の保留／拒否と転送回数を独立に確認する。経路が残る構成は除外 |
-| [#113](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/113) AC3 | [第8試行](../evidence/P04.md#dec-retire-35044a67)では先行READ 1件の成功返却を抑止。[再生モデル](../evidence/P04.md#dec-flush-order)では、先行の変更を受理する前に後続FLUSHを受け付けると、その同期対象から変更が漏れた | [要求別の発行権と独立判定](#d01-stop-model)で反例を防止した範囲に限定。Windowsで同じ制御点、終端・返却の所有者、実際の競合と物理領域回収を裏付ける。D04・W03〜W05は別判定 |
+| [#113](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/113) AC3 | [第8試行](../evidence/P04.md#dec-retire-35044a67)では先行READ 1件の成功返却を抑止。[再生モデル](../evidence/P04.md#dec-flush-order)では、先行の変更を受理する前に後続FLUSHを受け付けると、その同期対象から変更が漏れた。[パイプの実READ](../evidence/P04.md#dec-issuer-ref)ではIOCP回収と発行者の参照返還が両方必要 | [要求別の発行権と独立判定](#d01-stop-model)で反例を防止した範囲に限定。Windowsで同じ制御点、終端・返却の所有者、実際の競合と物理領域回収を裏付ける。D04・W03〜W05は別判定 |
 | [#114](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/114) AC1・3 | [LOCK・DISMOUNTの拒否](../evidence/P04.md#dec-veto-89f5cd2d)だけではNTFS拡張を覆わない。[解除開始や再装着への依存](../evidence/P04.md#dec-teardown-window)も除外 | 区画内の拡張とディスクの区画変更を分ける。ロックを前提にせず、[FSCTL_EXTEND_VOLUME](../evidence/P04.md#dec-extend-scope)と再フォーマットごとに最初の変更前の処置または除外根拠を示す |
 | [#115](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/115) AC1・3 | [LU照会とHBA列挙](../evidence/P04.md#dec-control)は別経路。実構成未確定による資格保留は1件 | 同一起動で、原本・SSDと各区画、OSビルド、コントローラーとの親子関係、稼働中のport・miniport・filterの版と順序、実FW版とSFU構成の有無を1組に結び付ける。OS・特殊用途・同一媒体を除外し、実際の変更経路と事前停止の根拠を確認。構成変更時の失効・再確認条件を[D05](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/15)へ渡す。構成記録だけで認定しない |
 | [#116](https://github.com/H4M4CHi-ttr/win-ssd-hdd-cache/issues/116) AC1・3 | [既知Trimの分類](../evidence/P04.md#dec-control)は成立。[入力と対象境界の対照](../evidence/P04.md#dec-dsm-shape)で構造検査・診断値だけの許可を除外。[全要素と宛先の検査](../evidence/P04.md#dec-dsm-policy)は合成条件で成立。ODX書込みは初版非対応案 | [入力別の処置](#d01-dsm-disposition)に沿い、破壊的な既知変更を候補位置で処理・転送できる根拠と停止を示す。未対応なら事前拒否か構成除外。ODXの下位実証は対応を提案する場合のみ |

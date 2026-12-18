@@ -2,6 +2,7 @@
 mod gate;
 mod oracle;
 mod rounds;
+mod windows_source;
 
 use self::gate::{Fault, Gate};
 use self::oracle::{History, Violation};
