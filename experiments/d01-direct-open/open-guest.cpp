@@ -244,11 +244,22 @@ struct Issuer:Handles {
         ++asks;
         check(std::printf("D01_PERMIT %llu\n",asks)>0&&!std::fflush(stdout),"permit request");
         const auto ack=receive<std::array<U,2>>();
+        const U received=tick();
         lease.verify();
         stable();
-        check(ack[0]==asks&&WaitForSingleObject(child.h,0)==WAIT_TIMEOUT&&
-              WaitForSingleObject(lease.watchdog.h,0)==WAIT_TIMEOUT&&GetTickCount64()<lease.owner.until&&
-              timely(started,sent,ack[1],tick(),frequency()),"collector retired");
+        const auto consumer=WaitForSingleObject(child.h,0);
+        const auto guard_state=WaitForSingleObject(lease.watchdog.h,0);
+        const U now_ms=GetTickCount64(),qpf=frequency(),verified=tick();
+        if(ack[0]!=asks||consumer!=WAIT_TIMEOUT||guard_state!=WAIT_TIMEOUT||now_ms>=lease.owner.until||
+           ack[1]>received||received>verified||!timely(started,sent,ack[1],verified,qpf)){
+            // No nonce, handles or raw device identity. A timeout, clock
+            // ordering failure and retired process must remain distinct.
+            std::fprintf(stderr,"D01_PERMIT_HELD step=%llu index_ok=%u collector_wait=%lu watch_wait=%lu deadline_ok=%u "
+                "qpf=%llu launch=%llu ask=%llu ack=%llu received=%llu checked=%llu\n",
+                asks,static_cast<unsigned>(ack[0]==asks),consumer,guard_state,
+                static_cast<unsigned>(now_ms<lease.owner.until),qpf,started,sent,ack[1],received,verified);
+            throw std::runtime_error("permit rejected");
+        }
     }
     void record(Route alias,Step step,U a=0,U b=0,U c=0,U d=0,U e=0) {
         check(used<records.size(),"actor capacity");
