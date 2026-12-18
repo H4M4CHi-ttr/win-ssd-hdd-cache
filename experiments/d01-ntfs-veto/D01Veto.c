@@ -13,7 +13,12 @@ DRIVER_INITIALIZE DriverEntry;
 #define EVENT_CAP 1024
 #define NAME_CAP 96
 static const GUID Provider = {0x9c5fdaae,0x9bd4,0x44ac,{0x96,0xcd,0xf6,0xa4,0x73,0x8f,0x3d,0xb3}};
+#ifdef D01_LAB_EXTEND
+_Static_assert(FSCTL_EXTEND_VOLUME == 0x900f0, "volume control");
+static const EVENT_DESCRIPTOR Descriptor = {4,1,0,4,0,0,1};
+#else
 static const EVENT_DESCRIPTOR Descriptor = {3,1,0,4,0,0,1};
+#endif
 static PFLT_FILTER Registered;
 static REGHANDLE Logger;
 static WCHAR GuidBuffer[NAME_CAP], DeviceBuffer[NAME_CAP];
@@ -24,14 +29,23 @@ static volatile LONG64 Next;
 enum { Start = 1, Bind, Pass, Deny, TearDown, End };
 typedef struct {
     LONG64 Sequence;
-    ULONG Kind, Minor, Code, Status, Lost, Reserved;
+    ULONG Kind, Minor, Code, Status, Lost;
+#ifdef D01_LAB_EXTEND
+    ULONG DeclaredExtendBytes;
+#else
+    ULONG Reserved;
+#endif
 } D01Event;
 _Static_assert(sizeof(D01Event) == 32 && sizeof(WCHAR) == 2, "private event v1");
 _Static_assert(FSCTL_LOCK_VOLUME == 0x90018 && FSCTL_DISMOUNT_VOLUME == 0x90020, "FSCTLs");
 
 /* Only scalar copies enter ETW. The terminal sequence counts suppressed
- * records, too. Recording failure must never let either blocked FSCTL pass. */
+ * records, too. Recording failure must never let a blocked FSCTL pass. */
+#ifdef D01_LAB_EXTEND
+static void RecordLength(ULONG kind, ULONG minor, ULONG code, NTSTATUS status, ULONG declared)
+#else
 static void Record(ULONG kind, ULONG minor, ULONG code, NTSTATUS status)
+#endif
 {
     EVENT_DATA_DESCRIPTOR descriptor;
     D01Event event;
@@ -45,11 +59,22 @@ static void Record(ULONG kind, ULONG minor, ULONG code, NTSTATUS status)
     event.Code = code;
     event.Status = (ULONG)status;
     event.Lost = (ULONG)InterlockedCompareExchange(&Lost, 0, 0);
+#ifdef D01_LAB_EXTEND
+    event.DeclaredExtendBytes = declared;
+#else
     event.Reserved = 0;
+#endif
     EventDataDescCreate(&descriptor, &event, sizeof(event));
     if (EtwWrite(Logger, &Descriptor, NULL, 1, &descriptor) != STATUS_SUCCESS)
         InterlockedExchange(&Lost, 1);
 }
+
+#ifdef D01_LAB_EXTEND
+static void Record(ULONG kind, ULONG minor, ULONG code, NTSTATUS status)
+{
+    RecordLength(kind, minor, code, status, 0);
+}
+#endif
 
 /* PASSIVE_LEVEL, once before registration. No pointer into the registry
  * result escapes. Reject embedded terminators and truncated values. */
@@ -137,6 +162,15 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI D01Pre(PFLT_CALLBACK_DATA data,
     const UCHAR minor = data->Iopb->MinorFunction;
     if (minor == IRP_MN_USER_FS_REQUEST || minor == IRP_MN_KERNEL_CALL) {
         const ULONG code = data->Iopb->Parameters.FileSystemControl.Common.FsControlCode;
+#ifdef D01_LAB_EXTEND
+        if (code == FSCTL_EXTEND_VOLUME) {
+            const ULONG size = data->Iopb->Parameters.FileSystemControl.Common.InputBufferLength;
+            data->IoStatus.Status = STATUS_ACCESS_DENIED;
+            data->IoStatus.Information = 0;
+            RecordLength(Deny, minor, code, STATUS_ACCESS_DENIED, size);
+            return FLT_PREOP_COMPLETE;
+        }
+#endif
         if (code == FSCTL_LOCK_VOLUME || code == FSCTL_DISMOUNT_VOLUME) {
             data->IoStatus.Status = STATUS_ACCESS_DENIED;
             data->IoStatus.Information = 0;
