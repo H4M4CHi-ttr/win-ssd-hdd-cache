@@ -32,3 +32,37 @@ C++の使用は、この独立したユーザーモードのSDK境界とその�
 [ラボ条件と停止条件](../../experiments/d01-direct-open/README.md)を満たす場合だけ、別承認で隔離ゲストに一時配置する。証拠は保護された専用領域に保全し、既存のチェックポイントへの復元で撤去する。動作中のホストや実媒体に同じ観測器を入れない。
 
 対応できない親または子があれば、ディスクの上位だけに依存する案を進めず、同一の権限を与える別名と既存ハンドルをまとめて事前に制御できる別の入口を比較する。その保証と通常NTFS利用を両立できない場合は、[構成除外と固定区画提示](../contracts/io-coverage.md#d01-ingress-cut)の条件に戻る。データ移行、原本の作り直し、保守後のキャッシュ再利用は前提にしない。
+
+<a id="dec18-live-kd"></a>
+## 2026-12-18　#112　親1件を元のCREATEから追う案
+
+**次はL1からL2へのライブKDを第一候補にする。** 実行許可や製品の捕捉位置の採択には進んでいない。従来の観測器は[発行元が取れなかった試行](../evidence/P04.md#dec-open-9da405ea)でだけ不足したわけではない。[完全な場合の判定](../../crates/cache-probe-core/examples/d01_open/mod.rs)でもnativeの要求順は `sequence_compatible_only` にとどまる。同じ収録の延長、親2名の再比較、[子の列挙](../evidence/P04.md#dec-topology-b8f6ea21)の反復はしない。
+
+| 方法 | 実際に対応できるもの | 採否 |
+| --- | --- | --- |
+| L1からL2のライブ・カーネルデバッグ | 発行スレッドから同期呼出しを辿り、実体、スタック位置、入れ子、完了、成功後に保持したハンドルを同じ停止履歴で照合できる可能性がある | **条件付きで優先**。対象版のシンボルと処理境界を先に確認。停止による影響、非同期経路、見えない処理は残る |
+| L2内の[ローカルKD](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/performing-local-kernel-debugging)、ダンプ、標準ETW | その時点の状態、分離した時間標本、終端後の情報 | この問いに単独では不採用。ローカルKDには停止操作の制約があり、後から見えたオブジェクトだけで元の処理や最初の受信者を復元できない |
+| FS側の観測専用ミニフィルターを追加 | 対象インスタンスが受けたpre/postとファイル実体の局所比較 | 代替。装着対象の独立証明が先。構成が変わるうえ、それより上の消費とデバイスの権限検査は別途必要。単なる親の名前一致を根拠にしない |
+| ディスク下位／SRBの観測、一般的なハンドル通知 | 装置へ渡った要求の一部分 | この問いでは不採用。[Obの対象型](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_ob_operation_registration)に一般のFileハンドルはなく、ディスクより上で終わるCREATEは下位観測だけでは扱えない |
+
+### 刺激を出す前の成立条件
+
+- L0側にデバッガーを接続しない。将来別承認を求める対象は使い捨てL2のブート設定、L1内の専用管理者デバッガー、L2専用の[Hyper-V仮想COMとL1ローカルのパイプ](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/attaching-to-a-virtual-machine--kernel-mode-)。第2世代ではCOMが既定で存在するとは限らない。補助VMのシリアル証拠経路から分離し、外部経路を設けない。保護設定の緩和を前提にしない。実際のCOM利用可否、ツール、L2の起動・復元は未確認。
+- 既存の固定LU、OS除外、全クラス唯一性、同一ブート・装着世代、実効順、保持SYSと一度の実ロード、事前・事後の名前束縛を維持する。新たな拒否フィルターは足さない。発行側の計測は固定した親通常名の同期RW、共有R/W、OPEN_EXISTING、NO_BUFFERINGで1回。返却時の実付与値を読み、ハンドルを保持して受領確認後に閉じる。計測用の別名・子・複製・後続制御・データI/Oは0回。対象照合の読取りガードは別の既存オブジェクトとして識別する。
+- 先に対象カーネル、実際のファイルシステム、FltMgr、ストレージ各層のイメージとシンボルを**同版で**対応付ける。PDBのGUID・Age、型と必要な関数の有無を検査する。[公開シンボル](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/public-and-private-symbols)に全ての内部境界や引数があるとは仮定しない。固定P04は保持ハッシュと対応するmapを使用。デバッガーを既存の短い発行許可・ETW待ちに挿入しない。KD案ではP04の記録を開始せず、未開始時の分岐として直接追う。既存の収集中の経路との同一性は主張しない。
+- 専用の親1件の発行元を待機させた状態で、対象PID/TIDから最初の呼出しまで、完了と成功後のハンドルまでの停止位置が選べるかを確認する。シンボル不足で最初の受信又は付与を識別できない場合、その問いのためのRW操作は見送る。セッション開始の成否だけでは実施しない。試験の期限はゲスト外のL1が監視し、フリーズ中も進む独立時計を使う。KDが停止したままなら元要求を再発行せず、記録をL1で閉じてL2を停止する。
+
+### 1回の照合記録
+
+同じブート、対象世代、発行プロセス・スレッド、操作通番に固定。停止地点ごとにL1側で順番を付ける。アドレスと完全なオブジェクト名は非公開、外へ出すのはその生存期間内だけ有効なラベル。実ポインターへの参照をユーザーモードやP04へ渡さない。
+
+1. **発行。** 対象名の解決前後、要求アクセス、オプション、戻り値を書き込む場所を発行側から追う。別の呼出し、再解析、リトライ、関連しない内部オープンが混じれば独立に枝を分ける。実体を解決するためだけに[追加でオープンする処理](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetdeviceobjectpointer)はマウント状態を変え得るため入れない。
+2. **最初の配送。** I/Oマネージャーから最初の配送まで連続して辿った元IRPを、生存中に [!irp](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/-irp) で識別。MajorFunction、各 [IO_STACK_LOCATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_io_stack_location) のFileObject、対象DEVICE_OBJECT、実際の呼出し先を記録する。存在する場合のOriginalFileObjectは補助値。最初にヒットしたアドレスだけでは先頭とは認定しない。
+3. **FSと装置を別に辿る。** [!fileobj](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/-fileobj) で作成中の実体を、[!devstack](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/-devstack) で各対象の所属を確認する。FS側のデバイス、ボリュームとストレージ側の対象を別々に記録し、実際に遷移した呼出しのみを結ぶ。ミニフィルターのコールバックデータとIRPは別識別子。別IRPへの変換は元操作を保持して子を作った証拠と子の終端を要求する。FSだけで完了したという結論にも局所消費の積極的な記録が必要。
+4. **許可判断。** [DesiredAccess](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/irp-mj-create) は希望値。[ACCESS_STATE](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_access_state) が当該要求のものと確認できる間だけ、OriginalDesiredAccess、PreviouslyGrantedAccess、RemainingDesiredAccessの変化、その判断を返した処理と適用対象を記録する。[共有検査](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocheckshareaccess)、デバイスのアクセス検査、ファイルシステムの可否、最終ハンドル付与を別々に判定する。権利の一部は配送前に成立し得る。既に許されたビットを見つけても、その場で誰が許したかまでは分からない。
+5. **引渡しと終端。** 同じIRPの各層について渡す直前と次の受信、同期復帰またはpending、完了ルーチン、最終IoStatusと呼出し結果を記録する。同期完了時は復帰より先にIRPが解放され得るため、終了後にそのアドレスを読み直さない。別スレッドで完了しても同じ生存期間を追う。渡さなかったという結論には局所完了と未観測区間なしの両方を要する。
+6. **実ハンドルへの結合。** 返却直後、閉鎖前に指定プロセスの [!handle](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/-handle) でFile型、オブジェクトとGrantedAccessを確認。生存中のCREATEのFILE_OBJECT、発行側のオブジェクト基本情報、実付与ビットを突き合わせる。値の再利用や作り直しを除外できなければ保留。実付与から権限決定の命令位置を逆算しない。
+
+**判定を変える条件。** 元要求への一意な結合に成功し、権限や変更を先に成立させ得る処理が候補より先に実際に作用した場合、その作用を当該位置で事前に防ぐ仮説を外す。事前のアクセス検査だけで後段の局所拒否が無効とは判定しない。候補が先で引渡しと終端まで一致しても、本件の順序まで。拒否能力、既存ハンドル、複製、親の別名、子区画、ボリューム、別宛先、内部発行とSSDは独立して未確認。最初の処理・許可のいずれかだけが不明なら、その項目を保留し、他の積極的な観測は残す。
+
+**復旧。** L1側の記録と対象版情報のハッシュを先に保全し、所有するデバッグ接続だけを終了する。ゲスト停止・補助資源の撤去・既存の基準復元後、COMの接続先と起動設定を開始前と照合し、一時ドライバーと接続の残留を確認。停止・保全が不明なときは復元を保留する。本提案は設定変更やUACの許可を含まない。
