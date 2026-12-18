@@ -57,7 +57,7 @@ test('D01 runs only the named offline checks, with evidence of nonempty executio
   assert.match(linux,/^set -euo pipefail\n/);
   assert.ok(linux.includes('for suite in d01-ntfs-veto/test_pending d01-ntfs-veto/test_hold_evidence '+
     'd01-ntfs-veto/test_extend_evidence d01-ntfs-veto/test_extend_pair d01-ntfs-veto/test_extend_media d01-ntfs-veto/test_extend_bundle '+
-    'd01-ntfs-veto/test_extend_history d01-ntfs-veto/test_extend_overlap d01-ntfs-veto/test_bypass_query stack-trace/probe/tools/test_disk_model_scope; do'));
+    'd01-ntfs-veto/test_extend_history d01-ntfs-veto/test_extend_overlap d01-ntfs-veto/test_unload_lifetime d01-ntfs-veto/test_bypass_query stack-trace/probe/tools/test_disk_model_scope; do'));
   assert.match(linux,/python3 -I -B "experiments\/\$suite\.py"/);
   assert.ok(linux.includes('Ran [1-9][0-9]* tests?'));
   assert.doesNotMatch(linux,/--query|--flush|--two|\|\|/);
@@ -72,6 +72,10 @@ test('D01 runs only the named offline checks, with evidence of nonempty executio
   assert.ok(ext.includes('D01_EXTEND_SYNTHETIC_ONLY'));
   assert.doesNotMatch(ext,/D01_EXTEND_GUEST|Invoke-Command|Start-Process|Get-Disk/i);
   const stage=read('experiments/d01-ntfs-veto/check_extend_window.py');
+  assert.ok(ext.includes('faults=15 token=1'));
+  for(const name of ['/define:D01_TOKEN_TEST','UnloadTokenTest.cs','UnloadToken.cs','token=1'])
+    assert.ok(stage.includes(name),name);
+  assert.doesNotMatch(stage,/D01_GUEST_TOKEN|fltmc/i);
   assert.match(stage,/\/define:D01_EXTEND_FAKE/);
   assert.doesNotMatch(stage,/D01_EXTEND_GUEST|PowerShell|cmd\.exe|shell=True/i);
   const pair=step('wdk-source-proof','D01 synthetic pair inventory');
@@ -178,11 +182,12 @@ test('the named user-mode WDK/SDK fixtures run after kit validation and before n
   const i=b.indexOf(call);
   assert.ok(i>b.indexOf('P04_KIT_COLLISION') && i<b.indexOf('$kernelCompilerArguments ='));
   assert.equal(i,b.lastIndexOf(call));
-  assert.match(b,/D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 topology=1 extend=3 owner=7 ranges=1/);
+  assert.match(b,/D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 topology=1 extend=3 owner=7 ranges=1 unload=3/);
   assert.match(b,/throw 'D01_HOST_RECEIPT_MISSING'/);
   const runner=read('experiments/stack-trace/probe/tools/d01-host.mjs');
   for(const source of ['d01-ntfs-veto/host_test.c','d01-ntfs-veto/hold-v2/host_test.c','stack-trace/host/dsm_trim_sdk.c',
     'd01-direct-open/issue-test.cpp','d01-direct-open/view-test.cpp','d01-direct-open/topology-test.cpp',
+    'd01-ntfs-veto/host_unload.c',
     'd01-ntfs-veto/host_extend_pass.c','d01-ntfs-veto/host_extend_test.c','stack-trace/host/dsm_owner.c','stack-trace/host/test_dsm_range.c']) {
     assert.ok(runner.includes(source), source);
   }
@@ -208,8 +213,9 @@ test('D01 receipt requires exact named output for each invocation, including 0 a
   const rows=[ok(messages.join('\r\n')+'\r\n'),...Array.from({length:33},(_,i)=>ok('ok '+i+'\n')),ok(sdk),
     ok('D01_ISSUER_PASS\n'),ok('D01_VIEW_VERIFIED\n'),ok('PASS: synthetic partition relations and filter-name visibility\n'),
     ok(extension),ok('D01 pass: unprotected extension and loss held\n'),
-    ok('D01 lower: independent passive receipt and loss held\n'),ok(owner),ok('D01 DSM range: bounded private projection, no transfer authority\n')];
-  assert.equal(verifyD01Run(rows),'D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 topology=1 extend=3 owner=7 ranges=1');
+    ok('D01 lower: independent passive receipt and loss held\n'),ok(owner),ok('D01 DSM range: bounded private projection, no transfer authority\n'),
+    ...[4,6,5].map(id=>ok(`D01 unload ${id}: seven edges, failed write marked lost\n`))];
+  assert.equal(verifyD01Run(rows),'D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 topology=1 extend=3 owner=7 ranges=1 unload=3');
   for(let i=0;i<rows.length;i++){
     const one=rows[i], change=to=>rows.map((r,j)=>i===j?to:r);
     assert.throws(()=>verifyD01Run(rows.filter((_,j)=>i!==j)));

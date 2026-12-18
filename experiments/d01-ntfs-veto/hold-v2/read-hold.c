@@ -16,13 +16,20 @@ typedef struct {
 _Static_assert(sizeof(Scalar)==24 && offsetof(Scalar,paging)==16 &&
     offsetof(Scalar,stack_flags)==20,"write observation v1");
 static const GUID veto={0x9c5fdaae,0x9bd4,0x44ac,{0x96,0xcd,0xf6,0xa4,0x73,0x8f,0x3d,0xb3}};
+#if defined(D01_LAB_LIFECYCLE) && !defined(D01_LAB_PAIR_READER)
+#error Lifecycle receipts require the paired extension reader
+#endif
 #ifdef D01_LAB_EXTEND
-enum { GuardId = 4, GuardVersion = 1 };
+#ifdef D01_LAB_LIFECYCLE
+enum { GuardId = 4, GuardVersion = 2, LastKind = 9 };
+#else
+enum { GuardId = 4, GuardVersion = 1, LastKind = 6 };
+#endif
 typedef struct {
     uint64_t seq;
     uint32_t kind,minor,code,status,lost,declared;
 } Guard;
-_Static_assert(sizeof(Guard)==32 && offsetof(Guard,declared)==28,"extension v1");
+_Static_assert(sizeof(Guard)==32 && offsetof(Guard,declared)==28,"extension event");
 #else
 enum { GuardId = 3, GuardVersion = 2 };
 typedef struct {
@@ -63,14 +70,14 @@ static void WINAPI consume(PEVENT_RECORD r)
         Guard g;
         memcpy(&g,r->UserData,sizeof(g));
 #ifdef D01_LAB_EXTEND
-        if (!g.seq || g.seq>1025 || !g.kind || g.kind>6 || g.lost || g.minor>255 ||
+        if (!g.seq || g.seq>1025 || !g.kind || g.kind>LastKind || g.lost || g.minor>255 ||
             (g.declared && (g.kind!=(d->Id==4?4u:3u) || g.code!=0x900f0)) ||
             (d->Id!=4 && g.kind==4)) { bad=1;return; }
         ++seen;
-        printf("{\"id\":%u,\"version\":1,\"size\":32,\"seq\":%llu,\"kind\":%u,"
+        printf("{\"id\":%u,\"version\":%u,\"size\":32,\"seq\":%llu,\"kind\":%u,"
                "\"minor\":%u,\"code\":%u,\"status\":%u,\"lost\":%u,\"declared\":%u,"
                "\"tick\":%llu,\"pid\":%lu,\"tid\":%lu}\n",
-               (unsigned)d->Id,g.seq,g.kind,g.minor,g.code,g.status,g.lost,g.declared,
+               (unsigned)d->Id,(unsigned)d->Version,g.seq,g.kind,g.minor,g.code,g.status,g.lost,g.declared,
                (uint64_t)r->EventHeader.TimeStamp.QuadPart,r->EventHeader.ProcessId,r->EventHeader.ThreadId);
 #else
         if(g.seq==0 || g.seq>1025 || !g.kind || g.kind>15 || !g.cookie || g.cookie>0xffffff || g.reserved || g.lost || g.minor>255){bad=1;return;}

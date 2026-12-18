@@ -38,7 +38,8 @@ export function verifyD01Run(rows) {
     'D01 EXTEND: registered pre-op, six extension denials, mount/verify/query pass, both losses held',
     'D01 pass: unprotected extension and loss held',
     'D01 lower: independent passive receipt and loss held', owner.slice(0,-1),
-    'D01 DSM range: bounded private projection, no transfer authority'];
+    'D01 DSM range: bounded private projection, no transfer authority',
+    ...[4,6,5].map(id=>'D01 unload '+id+': seven edges, failed write marked lost')];
   if (rows.length !== expected.length) throw new Error('D01_HOST_COUNT');
   for (const [i, text] of expected.entries()) {
     const r = rows[i];
@@ -46,7 +47,7 @@ export function verifyD01Run(rows) {
       throw new Error('D01_HOST_RESULT '+i);
     }
   }
-  return 'D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 topology=1 extend=3 owner=7 ranges=1';
+  return 'D01_HOST_PASS veto=6 hold=33 sdk=13 open=2 topology=1 extend=3 owner=7 ranges=1 unload=3';
 }
 
 function run(kit) {
@@ -76,9 +77,11 @@ function run(kit) {
     if(cpp)flags.push('/TP','/std:c++20','/EHsc','/permissive-','/DUNICODE','/D_UNICODE',
       '/D_WIN32_WINNT=0x0A00','/DNTDDI_VERSION=0x0A00000C');
     else flags.push('/TC','/std:c17');
-    if(['extend','pass','witness'].includes(name))flags.push('/DD01_LAB_EXTEND');
-    if(name==='pass')flags.push('/DD01_LAB_PASS');
-    if(name==='witness')flags.push('/DD01_LAB_WITNESS');
+    const role=name.replace(/^unload-/, '');
+    if(['extend','pass','witness'].includes(role))flags.push('/DD01_LAB_EXTEND');
+    if(role!==name)flags.push('/DD01_LAB_LIFECYCLE');
+    if(role==='pass')flags.push('/DD01_LAB_PASS');
+    if(role==='witness')flags.push('/DD01_LAB_WITNESS');
     if (!cpp && name !== 'sdk') {
       flags.push('/D_AMD64_', '/DAMD64', '/D_WIN32_WINNT=0x0A00', '/DNTDDI_VERSION=0x0A00000C',
         '/D_CRT_SECURE_NO_WARNINGS','/I'+path.join(include,'km'));
@@ -137,6 +140,10 @@ function run(kit) {
       [include,'km/ntddk.h'],[include,'shared/ntddstor.h'],
     ]);
     results.push(invoke(ranges,[],10000));
+    for(const role of ['extend','pass','witness']) {
+      const check=compile('unload-'+role,'d01-ntfs-veto/host_unload.c',ddi('d01-ntfs-veto'));
+      results.push(invoke(check,[],10000));
+    }
     const proof=verifyD01Run(results);
     for (const row of results) process.stdout.write(row.stdout);
     return proof;

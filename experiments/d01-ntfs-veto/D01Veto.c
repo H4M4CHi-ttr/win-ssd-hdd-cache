@@ -12,7 +12,7 @@
 DRIVER_INITIALIZE DriverEntry;
 #define EVENT_CAP 1024
 #define NAME_CAP 96
-#if (defined(D01_LAB_WITNESS) || defined(D01_LAB_PASS)) && !defined(D01_LAB_EXTEND)
+#if (defined(D01_LAB_WITNESS) || defined(D01_LAB_PASS) || defined(D01_LAB_LIFECYCLE)) && !defined(D01_LAB_EXTEND)
 #error Extension roles require D01_LAB_EXTEND
 #endif
 #if defined(D01_LAB_PASS) && defined(D01_LAB_WITNESS)
@@ -25,12 +25,17 @@ static const GUID Provider = {0x9c5fdaae,0x9bd4,0x44ac,{0x96,0xcd,0xf6,0xa4,0x73
 #endif
 #ifdef D01_LAB_EXTEND
 _Static_assert(FSCTL_EXTEND_VOLUME == 0x900f0, "volume control");
-#if defined(D01_LAB_WITNESS)
-static const EVENT_DESCRIPTOR Descriptor = {5,1,0,4,0,0,1};
-#elif defined(D01_LAB_PASS)
-static const EVENT_DESCRIPTOR Descriptor = {6,1,0,4,0,0,1};
+#ifdef D01_LAB_LIFECYCLE
+enum { ExtensionVersion = 2 };
 #else
-static const EVENT_DESCRIPTOR Descriptor = {4,1,0,4,0,0,1};
+enum { ExtensionVersion = 1 };
+#endif
+#if defined(D01_LAB_WITNESS)
+static const EVENT_DESCRIPTOR Descriptor = {5,ExtensionVersion,0,4,0,0,1};
+#elif defined(D01_LAB_PASS)
+static const EVENT_DESCRIPTOR Descriptor = {6,ExtensionVersion,0,4,0,0,1};
+#else
+static const EVENT_DESCRIPTOR Descriptor = {4,ExtensionVersion,0,4,0,0,1};
 #endif
 #else
 static const EVENT_DESCRIPTOR Descriptor = {3,1,0,4,0,0,1};
@@ -43,6 +48,9 @@ static volatile LONG Attached, Lost;
 static volatile LONG64 Next;
 
 enum { Start = 1, Bind, Pass, Deny, TearDown, End };
+#ifdef D01_LAB_LIFECYCLE
+enum { UnloadEnter = 7, UnregisterBegin, UnregisterReturn };
+#endif
 typedef struct {
     LONG64 Sequence;
     ULONG Kind, Minor, Code, Status, Lost;
@@ -52,7 +60,7 @@ typedef struct {
     ULONG Reserved;
 #endif
 } D01Event;
-_Static_assert(sizeof(D01Event) == 32 && sizeof(WCHAR) == 2, "private event v1");
+_Static_assert(sizeof(D01Event) == 32 && sizeof(WCHAR) == 2, "private scalar event");
 _Static_assert(FSCTL_LOCK_VOLUME == 0x90018 && FSCTL_DISMOUNT_VOLUME == 0x90020, "FSCTLs");
 
 /* Only scalar copies enter ETW. The terminal sequence counts suppressed
@@ -216,8 +224,16 @@ static VOID FLTAPI D01Teardown(PCFLT_RELATED_OBJECTS objects, FLT_INSTANCE_TEARD
 
 static NTSTATUS FLTAPI D01Unload(FLT_FILTER_UNLOAD_FLAGS flags)
 {
+#ifdef D01_LAB_LIFECYCLE
+    Record(UnloadEnter, 0, flags, STATUS_SUCCESS);
+    Record(UnregisterBegin, 0, 0, STATUS_SUCCESS);
+#else
     UNREFERENCED_PARAMETER(flags);
+#endif
     FltUnregisterFilter(Registered);
+#ifdef D01_LAB_LIFECYCLE
+    Record(UnregisterReturn, 0, 0, STATUS_SUCCESS);
+#endif
     Record(End, 0, 0, STATUS_SUCCESS);
     (void)EtwUnregister(Logger);
     return STATUS_SUCCESS;
