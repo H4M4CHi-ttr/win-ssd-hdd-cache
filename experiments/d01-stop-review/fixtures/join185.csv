@@ -1,0 +1,49 @@
+result,events,mode,effects,retired_at,record_present,old_pinned,trace
+Data(66),EEE,timer,1,1,false,true,E10 E10 E10
+Data(66),EEE,local_terminal,1,0,true,true,E11 E11 E11
+Data(66),EEE,closed,1,0,true,true,E11 E11 E11
+Data(66),EED,timer,2,1,true,true,E10 E10 D21
+Data(66),EED,local_terminal,1,0,true,true,E11 E11 D11
+Data(66),EED,closed,1,0,true,true,E11 E11 D11
+Data(66),EDTB,timer,2,1,true,false,E10 D21 T21 B21
+Data(66),EDTB,local_terminal,1,3,false,false,E11 D11 T10 B10
+Data(66),EDTB,closed,1,4,false,false,E11 D11 T11 B10
+Data(66),DTERRB,timer,2,3,true,false,D11 T11 E10 R21 R21 B21
+Data(66),DTERRB,local_terminal,2,2,true,false,D11 T10 E10 R21 R21 B21
+Data(66),DTERRB,closed,1,6,false,false,D11 T11 E11 R11 R11 B10
+Data(66),DTRB,timer,1,0,true,false,D11 T11 R11 B11
+Data(66),DTRB,local_terminal,2,2,true,false,D11 T10 R21 B21
+Data(66),DTRB,closed,1,4,false,false,D11 T11 R11 B10
+Data(66),DTE,timer,1,3,false,false,D11 T11 E10
+Data(66),DTE,local_terminal,1,2,false,false,D11 T10 E10
+Data(66),DTE,closed,1,0,true,false,D11 T11 E11
+Data(66),DEB,timer,1,2,false,true,D11 E10 B10
+Data(66),DEB,local_terminal,1,0,true,true,D11 E11 B11
+Data(66),DEB,closed,1,3,false,true,D11 E11 B10
+Data(66),EX,timer,1,1,false,false,E10 X10
+Data(66),EX,local_terminal,1,2,false,false,E11 X10
+Data(66),EX,closed,1,2,false,false,E11 X10
+Failed,EEE,timer,1,1,false,true,E10 E10 E10
+Failed,EEE,local_terminal,1,0,true,true,E11 E11 E11
+Failed,EEE,closed,1,0,true,true,E11 E11 E11
+Failed,EED,timer,2,1,true,true,E10 E10 D21
+Failed,EED,local_terminal,1,0,true,true,E11 E11 D11
+Failed,EED,closed,1,0,true,true,E11 E11 D11
+Failed,EDTB,timer,2,1,true,false,E10 D21 T21 B21
+Failed,EDTB,local_terminal,1,3,false,false,E11 D11 T10 B10
+Failed,EDTB,closed,1,4,false,false,E11 D11 T11 B10
+Failed,DTERRB,timer,2,3,true,false,D11 T11 E10 R21 R21 B21
+Failed,DTERRB,local_terminal,2,2,true,false,D11 T10 E10 R21 R21 B21
+Failed,DTERRB,closed,1,6,false,false,D11 T11 E11 R11 R11 B10
+Failed,DTRB,timer,1,0,true,false,D11 T11 R11 B11
+Failed,DTRB,local_terminal,2,2,true,false,D11 T10 R21 B21
+Failed,DTRB,closed,1,4,false,false,D11 T11 R11 B10
+Failed,DTE,timer,1,3,false,false,D11 T11 E10
+Failed,DTE,local_terminal,1,2,false,false,D11 T10 E10
+Failed,DTE,closed,1,0,true,false,D11 T11 E11
+Failed,DEB,timer,1,2,false,true,D11 E10 B10
+Failed,DEB,local_terminal,1,0,true,true,D11 E11 B11
+Failed,DEB,closed,1,3,false,true,D11 E11 B10
+Failed,EX,timer,1,1,false,false,E10 X10
+Failed,EX,local_terminal,1,2,false,false,E11 X10
+Failed,EX,closed,1,2,false,false,E11 X10

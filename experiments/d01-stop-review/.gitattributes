@@ -1,0 +1,2 @@
+fixtures/*.csv text eol=lf linguist-generated=true
+results/*.csv text eol=lf linguist-generated=true
