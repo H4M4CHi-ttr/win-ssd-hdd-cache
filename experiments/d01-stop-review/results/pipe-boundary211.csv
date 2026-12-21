@@ -1,0 +1,6 @@
+"history","mode","lists","log","stamps_SOCE","at_close_oracle","decision"
+"S O a A C E","unlinked","empty/empty","issue-A terminal-A","unknown","empty","hold_unaligned"
+"S O a A C E","stamps","empty/empty","issue-A terminal-A","0/0/2/2","empty","all_terminal"
+"S b O a A C B E","unlinked","empty/empty","issue-A terminal-A","unknown","B","hold_unaligned"
+"S b O a A C B E","stamps","empty/empty","issue-A terminal-A","0/1/3/4","B","hold_gap"
+"S b O a A C B E","bridge","empty/empty","issue-A terminal-A","0/1/3/4","B","outstanding_B"

@@ -1,0 +1,5 @@
+"oracle_history","evidence","rows","start","end","rows_complete","population","scope","decision","rows_only_false_positive"
+"open issue:A terminal:A close","rows_only","issue:A terminal:A","unknown","unknown","True","unknown","unproven","hold","False"
+"open issue:A terminal:A close","both_bounds","issue:A terminal:A","empty","empty","True","1","verified_in_fixture","all_terminal","False"
+"issue:B open issue:A terminal:A close terminal:B","rows_only","issue:A terminal:A","unknown","unknown","True","unknown","unproven","hold","True"
+"issue:B open issue:A terminal:A close terminal:B","both_bounds","issue:A terminal:A","B","B","True","2","verified_in_fixture","outstanding","False"

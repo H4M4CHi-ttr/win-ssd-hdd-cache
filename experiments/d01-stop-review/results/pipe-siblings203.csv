@@ -1,0 +1,4 @@
+"case","C1","C2","all_children_confirmed","parent_return_observed"
+"complete","confirmed","confirmed","True","True"
+"missing_C2_binding","confirmed","inference_only","False","True"
+"missing_C2_terminal","confirmed","terminal_unconfirmed","False","True"

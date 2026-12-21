@@ -1,0 +1,6 @@
+"case","old","new","visible","flat_contiguous","segments_from_one","handoff","source_end","source_start","oracle_lost","verdict"
+"hidden_reset",,,"1,2,3,4","True","False","False",,,"2","hold_epoch"
+"epoch_only","E7","E8","1,2,1,2","False","True","False",,,"0","hold_no_handoff"
+"clean","E7","E8","1,2,1,2","False","True","True","102","102","0","continuous_in_fixture"
+"missing_prefix","E7","E8","1,2,3,4","True","False","True","102","102","2","hold_local_gap"
+"blind_interval","E7","E8","1,2,1,2","False","True","True","102","104","2","hold_source_gap"
