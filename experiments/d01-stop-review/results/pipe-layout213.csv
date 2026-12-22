@@ -1,0 +1,4 @@
+"case","completion_offsets","child_mismatches","sample_mismatches","first_difference","bound","layout"
+"by_offset","4096/0","0","0","-1","True","match"
+"by_arrival","4096/0","0","8192","0","True","mismatch"
+"unbound","4096/0","0","0","-1","False","hold"

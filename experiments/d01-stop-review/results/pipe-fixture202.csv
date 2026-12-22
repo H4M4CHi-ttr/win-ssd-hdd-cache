@@ -1,0 +1,5 @@
+"case","direct","inference_only","terminal_by_notice","child_confirmed","private_release_supported","parent_return_confirmed"
+"complete","True","False","True","True","True","True"
+"no_binding","False","True","True","False","False","True"
+"no_child_terminal","True","False","False","False","False","True"
+"no_parent_return","True","False","True","True","True","False"

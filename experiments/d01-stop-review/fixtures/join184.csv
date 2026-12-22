@@ -1,0 +1,49 @@
+result,events,mode,completions,confirmed,old_pinned,waiting_polls,trace
+Data(66),FQQ,fence_only,1,true,false,0,F000 Q110 Q110
+Data(66),FQQ,wait,1,true,false,0,F000 Q110 Q110
+Data(66),FQQ,dedup,1,true,false,0,F000 Q110 Q110
+Data(66),IFQDTQ,fence_only,2,true,false,0,I001 F001 Q111 D211 T210 Q210
+Data(66),IFQDTQ,wait,1,true,false,1,I001 F001 Q001 D101 T100 Q110
+Data(66),IFQDTQ,dedup,1,true,false,0,I001 F001 Q111 D111 T110 Q110
+Data(66),IFDQTQ,fence_only,1,true,false,0,I001 F001 D101 Q111 T110 Q110
+Data(66),IFDQTQ,wait,1,true,false,1,I001 F001 D101 Q101 T100 Q110
+Data(66),IFDQTQ,dedup,1,true,false,0,I001 F001 D101 Q111 T110 Q110
+Data(66),IFQXQ,fence_only,1,true,false,0,I001 F001 Q111 X110 Q110
+Data(66),IFQXQ,wait,1,true,false,1,I001 F001 Q001 X000 Q110
+Data(66),IFQXQ,dedup,1,true,false,0,I001 F001 Q111 X110 Q110
+Data(66),IFQQ,fence_only,1,true,true,0,I001 F001 Q111 Q111
+Data(66),IFQQ,wait,0,false,true,2,I001 F001 Q001 Q001
+Data(66),IFQQ,dedup,1,true,true,0,I001 F001 Q111 Q111
+Data(66),IFQDQ,fence_only,2,true,true,0,I001 F001 Q111 D211 Q211
+Data(66),IFQDQ,wait,1,false,true,2,I001 F001 Q001 D101 Q101
+Data(66),IFQDQ,dedup,1,true,true,0,I001 F001 Q111 D111 Q111
+Data(66),IFDQQ,fence_only,1,true,true,0,I001 F001 D101 Q111 Q111
+Data(66),IFDQQ,wait,1,false,true,2,I001 F001 D101 Q101 Q101
+Data(66),IFDQQ,dedup,1,true,true,0,I001 F001 D101 Q111 Q111
+Data(66),IFDTQQ,fence_only,1,true,false,0,I001 F001 D101 T100 Q110 Q110
+Data(66),IFDTQQ,wait,1,true,false,0,I001 F001 D101 T100 Q110 Q110
+Data(66),IFDTQQ,dedup,1,true,false,0,I001 F001 D101 T100 Q110 Q110
+Failed,FQQ,fence_only,1,true,false,0,F000 Q110 Q110
+Failed,FQQ,wait,1,true,false,0,F000 Q110 Q110
+Failed,FQQ,dedup,1,true,false,0,F000 Q110 Q110
+Failed,IFQDTQ,fence_only,2,true,false,0,I001 F001 Q111 D211 T210 Q210
+Failed,IFQDTQ,wait,1,true,false,1,I001 F001 Q001 D101 T100 Q110
+Failed,IFQDTQ,dedup,1,true,false,0,I001 F001 Q111 D111 T110 Q110
+Failed,IFDQTQ,fence_only,1,true,false,0,I001 F001 D101 Q111 T110 Q110
+Failed,IFDQTQ,wait,1,true,false,1,I001 F001 D101 Q101 T100 Q110
+Failed,IFDQTQ,dedup,1,true,false,0,I001 F001 D101 Q111 T110 Q110
+Failed,IFQXQ,fence_only,1,true,false,0,I001 F001 Q111 X110 Q110
+Failed,IFQXQ,wait,1,true,false,1,I001 F001 Q001 X000 Q110
+Failed,IFQXQ,dedup,1,true,false,0,I001 F001 Q111 X110 Q110
+Failed,IFQQ,fence_only,1,true,true,0,I001 F001 Q111 Q111
+Failed,IFQQ,wait,0,false,true,2,I001 F001 Q001 Q001
+Failed,IFQQ,dedup,1,true,true,0,I001 F001 Q111 Q111
+Failed,IFQDQ,fence_only,2,true,true,0,I001 F001 Q111 D211 Q211
+Failed,IFQDQ,wait,1,false,true,2,I001 F001 Q001 D101 Q101
+Failed,IFQDQ,dedup,1,true,true,0,I001 F001 Q111 D111 Q111
+Failed,IFDQQ,fence_only,1,true,true,0,I001 F001 D101 Q111 Q111
+Failed,IFDQQ,wait,1,false,true,2,I001 F001 D101 Q101 Q101
+Failed,IFDQQ,dedup,1,true,true,0,I001 F001 D101 Q111 Q111
+Failed,IFDTQQ,fence_only,1,true,false,0,I001 F001 D101 T100 Q110 Q110
+Failed,IFDTQQ,wait,1,true,false,0,I001 F001 D101 T100 Q110 Q110
+Failed,IFDTQQ,dedup,1,true,false,0,I001 F001 D101 T100 Q110 Q110

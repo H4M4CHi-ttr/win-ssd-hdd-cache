@@ -1,0 +1,4 @@
+"case","parent_reported","parent_return_seen","children_ended","child_bytes","sum_matches","unique_bytes","missing","full_range"
+"duplicate_head","8192","True","2","8192","True","4096","[4096,8192)","False"
+"reverse_full","8192","True","2","8192","True","8192","","True"
+"short_tail","8192","True","2","6144","False","6144","[6144,8192)","False"

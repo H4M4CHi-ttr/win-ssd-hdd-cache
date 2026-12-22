@@ -1,0 +1,6 @@
+"case","C1","C2","parent_return","declared","dispatch_count","manifest_count","legacy_all","all_children"
+"complete","confirmed","confirmed","True","2","2","2","True","confirmed"
+"unlisted_child","confirmed","confirmed","True","2","3","3","True","hold_roster_mismatch"
+"shared_loss","confirmed","confirmed","True","2","2","3","True","hold_manifest_mismatch"
+"unknown_closure","confirmed","confirmed","True","2","2","unknown","True","hold_no_closure"
+"missing_dispatch","confirmed","confirmed","True","2","unknown","2","True","hold_no_dispatch"

@@ -1,0 +1,3 @@
+"layout","source_to_destination","swapped","equal214_mismatches","distinct213_saved_mismatches"
+"by_offset","4096>4096|0>0","False","0","0"
+"by_arrival","4096>0|0>4096","True","0","8192"

@@ -1,0 +1,5 @@
+now,deadline,processed,private_charge_returns,local_applications,fifo_advances
+7,8,false,1,1,1
+7,8,true,1,1,1
+8,8,false,0,0,0
+8,8,true,1,0,0

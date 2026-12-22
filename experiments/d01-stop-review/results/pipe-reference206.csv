@@ -1,0 +1,3 @@
+"first","second","full_range","same_reference","assembled","matches_fixture_image","freshness"
+"LU-A/3/S1","LU-A/3/S1","True","True","AB","True","not_assessed"
+"LU-A/3/S1","LU-A/3/S2","True","False","AD","False","not_assessed"

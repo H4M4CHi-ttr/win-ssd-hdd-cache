@@ -1,0 +1,8 @@
+order,start,notification,completed,oracle_durable,late_only,late_with_drain,start_bound
+SBN,7,7,7,7,true,true,true
+ACSBN,8,8,8,8,true,true,true
+SABN,7,8,7,7,true,false,false
+SBAN,7,8,7,7,true,false,false
+SABCN,7,8,8,7,true,true,false
+SBACN,7,8,8,7,true,true,false
+SACBN,7,8,8,8,true,true,false

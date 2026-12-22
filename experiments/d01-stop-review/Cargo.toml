@@ -1,0 +1,28 @@
+[package]
+name = "d01-stop-review"
+version = "0.0.0"
+edition = "2024"
+publish = false
+autotests = false
+
+[workspace]
+
+[lib]
+name = "cache_model"
+test = false
+doctest = false
+
+[dependencies]
+cache-types = { path = "../../crates/cache-types" }
+
+[[test]]
+name = "flush_boundary"
+path = "tests/flush_boundary.rs"
+
+[[test]]
+name = "stop"
+path = "tests/stop/offline.rs"
+
+[profile.test]
+debug = 0
+incremental = false
