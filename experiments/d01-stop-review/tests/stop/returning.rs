@@ -87,13 +87,12 @@ fn first_early(events: &[(Event, Effect)]) -> Option<Action> {
     for (i, &(e, r)) in events.iter().enumerate() {
         if let (Step(a @ (Claim | Forward)), Accepted) = (e, r) {
             for (j, &(op, result)) in events[..i].iter().enumerate() {
-                if let (Step(Publish(Hit(id))), Accepted) = (op, result) {
-                    if !events[j + 1..i]
+                if let (Step(Publish(Hit(id))), Accepted) = (op, result)
+                    && !events[j + 1..i]
                         .iter()
                         .any(|&(x, y)| matches!(x,ReturnedToCaller(k) if k==id) && y == Accepted)
-                    {
-                        return Some(a);
-                    }
+                {
+                    return Some(a);
                 }
             }
         }

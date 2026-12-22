@@ -106,12 +106,12 @@ fn finite_resync_progress_and_origin_read() {
                 ] {
                     let mut p = Proof {
                         binding: Some(EXPECTED),
-                        writes: Some(vec![0..1]),
+                        writes: Some(std::iter::once(0..1).collect::<Vec<_>>()),
                         stable_until_return: true,
                         ordered: true,
                     };
                     match case {
-                        "overlap" => p.writes = Some(vec![0..2]),
+                        "overlap" => p.writes = Some(std::iter::once(0..2).collect::<Vec<_>>()),
                         "unknown_scope" => p.writes = None,
                         "unknown_target" => p.binding = None,
                         "unstable" => p.stable_until_return = false,

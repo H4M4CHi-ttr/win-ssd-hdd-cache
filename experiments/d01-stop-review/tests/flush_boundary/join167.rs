@@ -25,10 +25,11 @@ impl Work {
         let Some(p) = self.parent.as_mut() else {
             return;
         };
-        if self.expired && ownership == Ownership::Private {
-            if let Some(c) = p.live.take() {
-                self.retained = Some(c);
-            }
+        if self.expired
+            && ownership == Ownership::Private
+            && let Some(c) = p.live.take()
+        {
+            self.retained = Some(c);
         }
         if p.live.is_some() {
             return;

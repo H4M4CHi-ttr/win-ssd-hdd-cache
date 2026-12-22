@@ -14,10 +14,10 @@ fn event_eq(a: Event, b: Event) -> bool {
 fn merge(existing: &[Row], incoming: &[Row]) -> Option<Vec<Row>> {
     let mut records = BTreeMap::new();
     for r in existing.iter().chain(incoming) {
-        if let Some(previous) = records.insert(r.n, r.event) {
-            if !event_eq(previous, r.event) {
-                return None;
-            }
+        if let Some(previous) = records.insert(r.n, r.event)
+            && !event_eq(previous, r.event)
+        {
+            return None;
         }
     }
     Some(

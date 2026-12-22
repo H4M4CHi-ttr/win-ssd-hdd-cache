@@ -2,8 +2,11 @@
 use super::*;
 
 fn ready_barrier() -> Barrier {
-    let mut b = Barrier::default();
-    b.closed = [true, true];
+    let mut b = Barrier {
+        closed: [true, true],
+        ..Barrier::default()
+    };
+
     b.confirm(0, LIVE);
     b.confirm(1, LIVE);
     b

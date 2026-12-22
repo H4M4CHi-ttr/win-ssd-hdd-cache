@@ -496,7 +496,7 @@ fn parent_cancel_cut_vs_reservation_claim_and_dispatch() {
                     if cut >= 2 {
                         vec![256..512, 1024..1536]
                     } else {
-                        vec![256..512]
+                        std::iter::once(256..512).collect::<Vec<_>>()
                     }
                 );
                 assert_eq!(summary.terminals.len(), if cut >= 2 { 2 } else { 1 });

@@ -39,7 +39,7 @@ impl Cycle {
     fn phase(&mut self, n: usize) {
         let t = self.g.next;
         assert_eq!(t.cursor, n / 2);
-        if n % 2 == 0 {
+        if n.is_multiple_of(2) {
             assert!(ensure(&mut self.g, t));
         } else {
             assert!(acknowledge(&mut self.g, t));

@@ -190,7 +190,8 @@ pub(super) fn audit(
     reordered.swap(1, 2);
     let mut other = clean;
     other[2].event = Event::Add(unrelated);
-    let cases: [(&str, Option<Seal>, &[Row], Option<u64>, Result141); 14] = [
+    type Case<'a> = (&'a str, Option<Seal>, &'a [Row], Option<u64>, Result141);
+    let cases: [Case<'_>; 14] = [
         ("complete_quiet", Some(seal), &clean, Some(104), New),
         ("restored_only", None, &[], None, Hold),
         ("missing_enter", Some(seal), &clean[1..], Some(104), Hold),

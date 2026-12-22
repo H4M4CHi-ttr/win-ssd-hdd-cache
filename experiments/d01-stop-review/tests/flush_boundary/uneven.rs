@@ -127,8 +127,8 @@ fn fits(c: Case55, k: u8, extra: &[Edge], o: Order) -> bool {
     scaled.error = c.error.map(|x| x.checked_mul(4).unwrap());
     scaled.correction = c.correction.map(|(a, b)| (4 * a, 4 * b));
     let mut bounds = [0; 2];
-    for j in 0..2 {
-        bounds[j] = (i32::from(c.display[j + 1]) - i32::from(c.display[j])) * i32::from(k);
+    for (j, bound) in bounds.iter_mut().enumerate() {
+        *bound = (i32::from(c.display[j + 1]) - i32::from(c.display[j])) * i32::from(k);
     }
     possible_steps(scaled, bounds, extra, o)
 }
@@ -190,10 +190,10 @@ fn all_elapsed_bounds_match_feasible_histories() {
                                 assert_eq!(previous & !bits, 0);
                                 previous = bits;
                                 let got = decide(c, Some(k), extra);
-                                for i in 0..2 {
-                                    assert_eq!(got[i], reference(&valid, i));
+                                for (i, &value) in got.iter().enumerate() {
+                                    assert_eq!(value, reference(&valid, i));
                                     if k == 0 {
-                                        assert_eq!(got[i], judge(c, extra, i));
+                                        assert_eq!(value, judge(c, extra, i));
                                     }
                                 }
                                 println!(

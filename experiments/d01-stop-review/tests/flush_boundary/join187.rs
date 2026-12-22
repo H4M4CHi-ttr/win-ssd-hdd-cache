@@ -54,10 +54,11 @@ fn compete_for_terminal_headroom() {
                     assert!(!done.contains(&old));
                     assert!(pool.terminal(msg(old)));
                     done.push(old);
-                    if mode != "lost_wake" && mode != "barging_stream" {
-                        if let Some(next) = waiting.pop_front() {
-                            owners.push(next);
-                        }
+                    if mode != "lost_wake"
+                        && mode != "barging_stream"
+                        && let Some(next) = waiting.pop_front()
+                    {
+                        owners.push(next);
                     }
                     if mode.ends_with("_stream") {
                         // External barrier for old only; 91 remains pinned.

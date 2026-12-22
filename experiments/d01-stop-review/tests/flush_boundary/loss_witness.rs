@@ -195,8 +195,8 @@ fn minimum_recovery_and_witnesses() {
                     );
                 }
             }
-            for i in 0..9 {
-                assert_eq!(counts[i], num(12 + i));
+            for (i, &count) in counts.iter().enumerate() {
+                assert_eq!(count, num(12 + i));
             }
             assert_eq!(held == 0, n == 0);
             println!(

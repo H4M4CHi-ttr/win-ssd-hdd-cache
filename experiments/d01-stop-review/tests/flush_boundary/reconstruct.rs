@@ -115,9 +115,10 @@ fn compile(input: Input) -> Option<(Rows, [u8; 13])> {
     Some((rows, nodes))
 }
 
+type ExpectedPlan = ([u8; 13], usize, bool);
 #[derive(Default)]
 pub(super) struct Audit {
-    expected: BTreeMap<(usize, usize, Rows), ([u8; 13], usize, bool)>,
+    expected: BTreeMap<(usize, usize, Rows), ExpectedPlan>,
 }
 impl Audit {
     pub(super) fn record(
@@ -210,11 +211,10 @@ impl Audit {
                             if let Some((_, plan)) = compile(Input {
                                 cuts: other,
                                 ..input
-                            }) {
-                                if plan[0] != nodes[0] {
-                                    collision = Some((input, nodes[0], other, plan[0]));
-                                    break;
-                                }
+                            }) && plan[0] != nodes[0]
+                            {
+                                collision = Some((input, nodes[0], other, plan[0]));
+                                break;
                             }
                         }
                     }

@@ -120,7 +120,7 @@ impl Catalog {
         let mut direction = [0usize; 2];
         let mut cover = [[0usize; 64]; 2];
         for ((target, rows), (id, weight)) in self.entries {
-            for lost in 1usize..63 {
+            for (lost, covered) in cover[target].iter_mut().enumerate().take(63).skip(1) {
                 if lost & 7 == 0 || lost & 56 == 0 {
                     continue;
                 }
@@ -140,7 +140,7 @@ impl Catalog {
                     let n = sets[0].count_ones() as usize;
                     budget_stats.verify(&group, lost, n, target, weight);
                     totals[target][n] += weight;
-                    cover[target][lost] += weight;
+                    *covered += weight;
                     let mut single = vec![];
                     for k in 0..6 {
                         let bit = 1 << k;

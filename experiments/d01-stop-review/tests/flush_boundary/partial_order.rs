@@ -159,7 +159,7 @@ fn every_partial_order_vs_concrete_replay() {
                             _ => unreachable!(),
                         }
                     }
-                    for byte in 0..2 {
+                    for byte in [0, 1] {
                         let latest = (0..2)
                             .filter(|&w| mask & (1 << (2 * w + byte)) != 0)
                             .map(|w| versions[w][byte])

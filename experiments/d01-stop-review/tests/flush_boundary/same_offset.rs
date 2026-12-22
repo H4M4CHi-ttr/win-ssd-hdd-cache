@@ -109,18 +109,17 @@ impl Audit {
             return Held;
         }
         // A later receipt may not erase an earlier durable version.
-        if let Some(prev) = self.evidence[1 - i] {
-            if !prev.loss
-                && !self.conflicting[1 - i]
-                && prev.at < at
-                && self.terminal[1 - i].is_some_and(|(t, _)| t == prev.at)
-                && prev.members == witness(1 - i, prev.at, [None, None]).members
-                && prev.persisted.iter().zip(e.persisted).any(|(&old, new)| {
-                    old != new.filter(|&when| when < prev.at) || new == Some(prev.at)
-                })
-            {
-                return Held;
-            }
+        if let Some(prev) = self.evidence[1 - i]
+            && !prev.loss
+            && !self.conflicting[1 - i]
+            && prev.at < at
+            && self.terminal[1 - i].is_some_and(|(t, _)| t == prev.at)
+            && prev.members == witness(1 - i, prev.at, [None, None]).members
+            && prev.persisted.iter().zip(e.persisted).any(|(&old, new)| {
+                old != new.filter(|&when| when < prev.at) || new == Some(prev.at)
+            })
+        {
+            return Held;
         }
         if e.members.iter().flatten().all(|v| v.applied <= newest) {
             Established
@@ -189,7 +188,7 @@ fn match_each_actual_terminal_to_its_own_versions() {
                                 if let Some(i) = times.iter().position(|&t| t == tick) {
                                     let expected = if !ok[i] {
                                         Held
-                                    } else if durable >= i + 1 {
+                                    } else if durable > i {
                                         Established
                                     } else {
                                         Contradiction

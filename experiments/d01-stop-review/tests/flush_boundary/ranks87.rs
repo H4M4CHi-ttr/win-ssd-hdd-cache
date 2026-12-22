@@ -50,7 +50,7 @@ fn exact_ranks_replay_and_coarsened_keys_hold() {
         union88::check(obj, &exact, &merged);
         let mut visits = 0;
         let mut cost = 0;
-        for (&(ticks, target, lost, visible), _) in &raw {
+        for &(ticks, target, lost, visible) in raw.keys() {
             let i = Input {
                 ticks,
                 target,

@@ -164,7 +164,7 @@ fn joint_minimal_observations() {
                 .join("+");
             // A single direction may settle both without being a universal set.
             let mut shortcuts = vec![];
-            for k in 0..6 {
+            for (k, key_name) in KEYS.iter().enumerate() {
                 for before in [true, false] {
                     let outcomes = cases
                         .iter()
@@ -174,7 +174,7 @@ fn joint_minimal_observations() {
                         let name = ["GG", "PG", "GP", "PP"][outcomes.trailing_zeros() as usize];
                         shortcuts.push(format!(
                             "{}{}={}",
-                            KEYS[k],
+                            key_name,
                             if before { "-before" } else { "-after" },
                             name
                         ));

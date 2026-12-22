@@ -104,10 +104,10 @@ impl Book {
         } else {
             return Held;
         }
-        if let [Some((a, _)), Some((b, _))] = self.done {
-            if a >= b {
-                return Held;
-            }
+        if let [Some((a, _)), Some((b, _))] = self.done
+            && a >= b
+        {
+            return Held;
         }
         let mut seen = 0;
         let mut prev = 0;

@@ -186,11 +186,11 @@ fn every_timing_claim_matches_the_concrete_orders() {
                     precedes[a][b] |= 1 << k;
                 }
             }
-            for i in 0..2 {
+            for (i, bits) in good.iter_mut().enumerate() {
                 let pass = replay47(&p, order, i);
                 assert_eq!(exact(order, i) == Check::Covered, pass);
                 if pass {
-                    good[i] |= 1 << k;
+                    *bits |= 1 << k;
                 }
             }
         }

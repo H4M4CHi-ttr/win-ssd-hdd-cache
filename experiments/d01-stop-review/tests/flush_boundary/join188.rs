@@ -93,13 +93,13 @@ fn stopped_terminal_owner_fifo() {
                         stale += 1;
                         if tick == 0 {
                             assert_eq!(q.service(next, proof.take().unwrap(), result), known);
-                        } else if known && (wake == "notify" || (wake == "lost_poll" && tick >= 2))
+                        } else if known
+                            && (wake == "notify" || (wake == "lost_poll" && tick >= 2))
+                            && let Some(token) = q.owner
                         {
-                            if let Some(token) = q.owner {
-                                let evidence =
-                                    q.pool.cells[&token.0].inspect("authoritative", msg(token.0));
-                                assert!(q.service(token, evidence, result));
-                            }
+                            let evidence =
+                                q.pool.cells[&token.0].inspect("authoritative", msg(token.0));
+                            assert!(q.service(token, evidence, result));
                         }
                         if tick > 0 {
                             assert!(!q.handoff(old));

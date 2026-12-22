@@ -96,11 +96,11 @@ impl Evidence {
                 if uncovered & (1 << i) == 0 {
                     continue;
                 }
-                if let Some(last) = spans.last_mut() {
-                    if last.2 == start {
-                        last.2 = end;
-                        continue;
-                    }
+                if let Some(last) = spans.last_mut()
+                    && last.2 == start
+                {
+                    last.2 = end;
+                    continue;
                 }
                 spans.push((IDS[i], start, end));
             }
@@ -392,7 +392,7 @@ fn interrupted_write_matches_byte_versions_and_flush_replay() {
                         _ => unreachable!(),
                     }
                 }
-                for byte in 0..2 {
+                for byte in [0, 1] {
                     let latest = (0..2)
                         .filter(|&w| mask & (1 << (2 * w + byte)) != 0)
                         .map(|w| version[w][byte])

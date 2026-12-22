@@ -114,11 +114,11 @@ fn attribute(e: &Evidence) -> Option<Map> {
             1 => Known(maxima.trailing_zeros() as usize),
             _ => Unknown,
         };
-        if let Some((previous, w)) = result.last_mut() {
-            if *w == winner {
-                previous.end = span.end;
-                continue;
-            }
+        if let Some((previous, w)) = result.last_mut()
+            && *w == winner
+        {
+            previous.end = span.end;
+            continue;
         }
         result.push((span, winner));
     }

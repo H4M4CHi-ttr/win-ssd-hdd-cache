@@ -126,33 +126,33 @@ fn analyze(
         }
         let row = &mut stats[lost];
         row.cases[status] += 1;
-        for j in 0..3 {
-            row.groups[j] += counts[j];
+        for (group, count) in row.groups.iter_mut().zip(counts) {
+            *group += count;
         }
         codes.push(['A', 'S', 'N'][status]);
-        if row.example.is_none() {
-            if let Some((a, b)) = sample {
-                let p = representatives[a].unwrap();
-                let g = representatives[b].unwrap();
-                assert_eq!(p.sig & visible, g.sig & visible);
-                assert!(p.ok && !g.ok);
-                assert_eq!(exact(p.o, i), Check::Covered);
-                assert!(matches!(exact(g.o, i), Check::Missing(_)));
-                row.example = Some(format!(
-                    "{}-{}-{}-{}-{};{};{};{};{};{};{}",
-                    t[0],
-                    t[1],
-                    t[2],
-                    t[3],
-                    t[4],
-                    mask,
-                    a & visible,
-                    p.cut + 1,
-                    name(p.o),
-                    g.cut + 1,
-                    name(g.o)
-                ));
-            }
+        if row.example.is_none()
+            && let Some((a, b)) = sample
+        {
+            let p = representatives[a].unwrap();
+            let g = representatives[b].unwrap();
+            assert_eq!(p.sig & visible, g.sig & visible);
+            assert!(p.ok && !g.ok);
+            assert_eq!(exact(p.o, i), Check::Covered);
+            assert!(matches!(exact(g.o, i), Check::Missing(_)));
+            row.example = Some(format!(
+                "{}-{}-{}-{}-{};{};{};{};{};{};{}",
+                t[0],
+                t[1],
+                t[2],
+                t[3],
+                t[4],
+                mask,
+                a & visible,
+                p.cut + 1,
+                name(p.o),
+                g.cut + 1,
+                name(g.o)
+            ));
         }
     }
     codes

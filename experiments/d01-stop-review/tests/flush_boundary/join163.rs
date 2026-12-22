@@ -59,14 +59,15 @@ fn fresh_barrier_after_mid_sync_admission() {
                     'S' => {}
                     'O' | 'N' | 'F' => {
                         let id = if e == 'O' { old_id } else { new_id };
-                        if let Some((bound, serial)) = issued {
-                            if !finished && id == bound {
-                                finished = true;
-                                if e != 'F' {
-                                    let mut fresh = receipt(serial);
-                                    fresh.evidence.rechecked.clear();
-                                    proof = Some(fresh);
-                                }
+                        if let Some((bound, serial)) = issued
+                            && !finished
+                            && id == bound
+                        {
+                            finished = true;
+                            if e != 'F' {
+                                let mut fresh = receipt(serial);
+                                fresh.evidence.rechecked.clear();
+                                proof = Some(fresh);
                             }
                         }
                     }

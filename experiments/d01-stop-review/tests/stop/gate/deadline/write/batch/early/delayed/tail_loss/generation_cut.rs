@@ -180,7 +180,7 @@ fn common_loss_must_hold() {
                 &lost.lower,
                 &events,
                 Some(&witness),
-                Audit::MissingEffect(vec![768..1024]),
+                Audit::MissingEffect(std::iter::once(768..1024).collect::<Vec<_>>()),
             );
             let (v, mut ok) = assess(
                 &honest.lower,
@@ -231,7 +231,7 @@ fn later_overwrite_erases_latest_only_evidence() {
         &b.lower,
         &input,
         Some(&at_terminal),
-        Audit::MissingEffect(vec![768..1024]),
+        Audit::MissingEffect(std::iter::once(768..1024).collect::<Vec<_>>()),
     );
 }
 
@@ -252,7 +252,7 @@ fn missing_or_ambiguous_identity_and_coverage_never_release() {
             5 => w.issue += 1,
             6 => w.cut = Cut::BeforeTerminal,
             7 => w.exclusive = false,
-            8 => w.before.truncate(0),
+            8 => w.before.clear(),
             9 => w.after.truncate(768),
             10 => w.before[768] = ISSUE,
             11 => w.after[768] = OLD - 1,

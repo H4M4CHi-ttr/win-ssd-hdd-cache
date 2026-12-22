@@ -66,12 +66,12 @@ pub(super) fn inspect(
 ) {
     let mut states = [0u8; 64];
     let mut assignment = [0u8; 64];
-    for k in 0..4 {
+    for (k, &possible) in feasible.iter().enumerate() {
         if mask & (1 << k) == 0 {
             continue;
         }
         for (j, &(o, r)) in truth.iter().enumerate() {
-            if feasible[k] & (1 << j) == 0 {
+            if possible & (1 << j) == 0 {
                 continue;
             }
             let sig = side(k) | (signature(o, i) << 3);

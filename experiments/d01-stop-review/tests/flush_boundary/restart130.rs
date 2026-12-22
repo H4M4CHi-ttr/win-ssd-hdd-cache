@@ -27,10 +27,10 @@ fn restart(expected: Ticket, j: Image) -> State {
     if e.key != expected || e.revision != w {
         return State::Hold;
     }
-    if let Some(r) = j.receipt {
-        if r.id.grant.request != expected || !e.consumed || r.result == Evidence129::Conflict {
-            return State::Hold;
-        }
+    if let Some(r) = j.receipt
+        && (r.id.grant.request != expected || !e.consumed || r.result == Evidence129::Conflict)
+    {
+        return State::Hold;
     }
     if e.consumed {
         State::Spent

@@ -40,13 +40,13 @@ impl Audit {
         }
         let mut n = 0;
         let mut detail = String::new();
-        for k in 0..4 {
+        for (k, &recorded) in v.iter().enumerate() {
             let Some(rows) = (Input {
                 cuts: 1 << k,
                 ..input
             })
             .derive() else {
-                assert_eq!(v[k], 0);
+                assert_eq!(recorded, 0);
                 continue;
             };
             n += rows.len();
@@ -62,7 +62,7 @@ impl Audit {
                 (None, Some(_)) => 2,
                 _ => unreachable!(),
             };
-            assert_eq!(answer, v[k]);
+            assert_eq!(answer, recorded);
             a[2 + usize::from(answer)] += 1;
             detail.push_str(&format!(" cut{}={rows:?}", k + 1));
         }

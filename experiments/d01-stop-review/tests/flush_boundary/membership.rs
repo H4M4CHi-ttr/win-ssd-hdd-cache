@@ -86,7 +86,8 @@ fn timing(
             ["H", "T", "N"]
                 .iter()
                 .enumerate()
-                .filter_map(|(j, x)| (m & (1 << j) != 0).then(|| format!("{x}{}", target + 1)))
+                .filter(|&(j, _)| m & (1 << j) != 0)
+                .map(|(_, x)| format!("{x}{}", target + 1))
                 .collect::<Vec<_>>()
                 .join("+")
         },

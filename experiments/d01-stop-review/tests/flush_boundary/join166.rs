@@ -87,7 +87,7 @@ fn finite_retry_of_discarded_origin_read() {
         for event in events.chars() {
             let mut start = fresh();
             if event == 'B' {
-                start.writes = Some(vec![1..2]);
+                start.writes = Some(std::iter::once(1..2).collect::<Vec<_>>());
             }
             let Some(c) = p.issue(start, rev, byte) else {
                 break;

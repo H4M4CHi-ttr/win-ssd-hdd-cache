@@ -91,11 +91,11 @@ impl Joint {
             assert_eq!(ordinary, label);
             spent += n;
             let mut all = true;
-            for k in 0..6 {
+            for (k, &guarantee) in base.iter().enumerate() {
                 let (answer, _) = simulate(&tree.nodes, rows, lost, s, k);
                 assert!(answer == label || answer == 3);
                 all &= answer == label;
-                if base[k] & (1 << s) != 0 {
+                if guarantee & (1 << s) != 0 {
                     assert_eq!(answer, label);
                 } else if answer == label {
                     assert_eq!(k, 5);

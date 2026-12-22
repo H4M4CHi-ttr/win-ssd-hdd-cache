@@ -87,7 +87,7 @@ fn repeated_interference_before_install() {
                                 live.epoch += 1;
                             }
                             assert!(store.state.intake.frozen.is_none());
-                            assert_eq!(store.state.intake.members.contains(&a.id), true);
+                            assert!(store.state.intake.members.contains(&a.id));
                             assert_eq!(
                                 store.state.work.contains(&live),
                                 !(last && matches!(idx, 0 | 1 | 4))

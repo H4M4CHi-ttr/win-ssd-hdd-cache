@@ -184,10 +184,10 @@ fn bounded_clock_sweep_matches_concrete_replay() {
                                 .copied()
                                 .filter(|(o, _)| feasible(c, *o, extra))
                                 .collect();
-                            for i in 0..2 {
+                            for (i, tally) in counts.iter_mut().enumerate() {
                                 let got = judge(c, extra, i);
                                 assert_eq!(got, reference(&valid, i));
-                                counts[i][match got {
+                                tally[match got {
                                     Pass => 0,
                                     Mixed => 1,
                                     GapOnly => 2,
